@@ -139,6 +139,28 @@ fn many_panes_switch_the_sidebar_to_compact_cards() {
 }
 
 #[test]
+fn the_more_line_does_not_cover_a_card() {
+    let mut d = deck();
+    for _ in 0..5 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    // 12 rows of sidebar: four compact cards would fill it, leaving no row for "+N more".
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 14), &d);
+    let sidebar = frames.sidebar.expect("sidebar");
+    assert!(frames.cards.len() < 5);
+    assert!(
+        frames
+            .cards
+            .iter()
+            .all(|(_, r, _)| r.y + r.height < sidebar.y + sidebar.height),
+        "a card reaches the last sidebar row: {:?}",
+        frames.cards
+    );
+    let text = screen(&mut d, 120, 14);
+    assert!(text.contains("+2 more"), "screen:\n{text}");
+}
+
+#[test]
 fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
     let mut d = deck();
     for _ in 0..4 {

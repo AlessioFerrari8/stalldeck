@@ -66,7 +66,13 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         } else {
             CARD_COMPACT
         };
-        let fit = (s.height / h) as usize;
+        // When some cards do not fit, the last row is kept for the "+N more" line.
+        let rows = if n as u16 * h <= s.height {
+            s.height
+        } else {
+            s.height.saturating_sub(1)
+        };
+        let fit = (rows / h) as usize;
         for i in 0..n.min(fit) {
             cards.push((
                 i,
