@@ -1,0 +1,108 @@
+//! A signal that ends the deck must still hand the terminal back, not only a normal quit.
+
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use std::io::Read;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
+const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
+const MOUSE_OFF: &[u8] = b"\x1b[?1000l";
+const MAIN_SCREEN: &[u8] = b"\x1b[?1049l";
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs the deck on a pty, sends it `signal` once it is drawing and returns what it printed.
+fn printed_until_killed_by(signal: &str) -> Vec<u8> {
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
+    cmd.args(["--no-notify", "--no-bell", "--home", "/nonexistent"]);
+    cmd.env("TERM", "xterm-256color");
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    drop(pty.slave);
+
+    let printed = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let sink = printed.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+
+    // Bracketed paste is the last mode the deck switches on.
+    wait_for("the deck to start drawing", || {
+        has(&printed.lock().unwrap(), BRACKETED_PASTE_ON)
+    });
+    let pid = child.process_id().unwrap();
+    let sent = Command::new("sh")
+        .args(["-c", &format!("kill -{signal} {pid}")])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+
+    let mut exited = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exited && Instant::now() < deadline {
+        exited = child.try_wait().unwrap().is_some();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    assert!(exited, "the deck is still running after {signal}");
+    // Whatever it wrote last may still be on its way through the pty.
+    std::thread::sleep(Duration::from_millis(200));
+    printed.lock().unwrap().clone()
+}
+
+fn assert_terminal_restored(signal: &str) {
+    let out = printed_until_killed_by(signal);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        has(&out, BRACKETED_PASTE_OFF),
+        "bracketed paste left on after {signal}: {text:?}"
+    );
+    assert!(has(&out, MOUSE_OFF), "mouse reporting left on after {signal}: {text:?}");
+    assert!(
+        has(&out, MAIN_SCREEN),
+        "alternate screen left on after {signal}: {text:?}"
+    );
+}
+
+#[test]
+fn sigterm_restores_the_terminal() {
+    assert_terminal_restored("TERM");
+}
+
+#[test]
+fn sighup_restores_the_terminal() {
+    assert_terminal_restored("HUP");
+}
+
+#[test]
+fn sigint_restores_the_terminal() {
+    assert_terminal_restored("INT");
+}

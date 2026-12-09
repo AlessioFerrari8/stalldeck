@@ -44,7 +44,7 @@ and each pane's `exited` flag.
 | `ui/sidebar.rs` | the cards | draws |
 | `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
 | `ui/overlay.rs` | new pane, quit, help, the empty state | draws |
-| `main.rs` | flags, terminal setup, event loop, mouse, panic hook | — |
+| `main.rs` | flags, signals, terminal setup, event loop, mouse, panic hook | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
 `keys`, `link` and `ui/theme` interpret data and are pure functions with unit tests next to
@@ -195,6 +195,14 @@ program. `ratatui::try_init` also installs a panic hook, but that hook restores 
 and the alternate screen. `main` adds a hook that first switches off bracketed paste and
 mouse capture, so a panic does not leave the user's shell printing mouse reports.
 
+A signal takes the same road out. Raw mode hides Ctrl-C from the kernel (it is just a byte for
+the focused pane), so `SIGTERM`, `SIGHUP` and `SIGINT` come from `kill`, a closing terminal or
+a shutdown, and by default they would end the process with the terminal still in raw mode, on
+the alternate screen and reporting the mouse. `main` registers them first (`signal-hook`
+raises a flag) and the loop returns when it sees the flag, so the normal exit above runs. A
+second signal ends the process at once, in case the first finds the loop stuck on a blocked
+terminal; that one does not restore anything.
+
 Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal) are
 reported before the terminal is touched.
 
@@ -219,7 +227,11 @@ protocol, inline images, the clipboard escape (OSC 52).
   terminal queries, a missing program, and a 240 KB write into a program that is not reading,
   which has to return at once and arrive intact once the program reads.
 - `tests/ui.rs` renders whole frames into ratatui's `TestBackend` with real shell panes and a
-  hand-made `Update`, and checks the text on screen.
+  hand-made `Update`, and checks the text on screen. A pane's kind is only a label there: no
+  test may start a real `claude`, `gemini` or `codex` (it would use the user's account).
+- `tests/signals.rs` runs the real binary on a pty, sends it `SIGTERM`, `SIGHUP` and `SIGINT`,
+  and checks that it exits and switches off the alternate screen, the mouse and bracketed
+  paste.
 - `demo/run.sh` runs the real binary on stand-in agents that write real session files, so
   the sidebar is exercised end to end; `demo/demo.tape` records the GIF in the README.
 

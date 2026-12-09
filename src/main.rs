@@ -6,6 +6,8 @@ use crossterm::event::{
     MouseButton, MouseEventKind,
 };
 use crossterm::execute;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::flag;
 use stalldeck::app::{Action, Deck, Prefix};
 use stalldeck::pty::Kind;
 use stalldeck::stats::{self, Options};
@@ -55,6 +57,19 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf)> {
     Ok((kind, dir))
 }
 
+/// Turns true when a signal asks the deck to end. Raw mode hides Ctrl-C from the kernel, so
+/// these come from `kill`, a closing terminal or a shutdown; without a handler they would end
+/// the process with the terminal still in raw mode, on the alternate screen, reporting the mouse.
+/// A second signal ends the process at once, in case the first finds the loop stuck.
+fn stop_on_signals() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [SIGTERM, SIGHUP, SIGINT] {
+        flag::register_conditional_shutdown(sig, 1, stop.clone())?;
+        flag::register(sig, stop.clone())?;
+    }
+    Ok(stop)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let prefix =
@@ -64,6 +79,7 @@ fn main() -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail!("stalldeck needs a terminal");
     }
+    let stop = stop_on_signals().context("cannot listen for signals")?;
 
     let dirty = Arc::new(AtomicBool::new(true));
     let stats = stats::start(
@@ -100,15 +116,18 @@ fn main() -> Result<()> {
     }
     deck.focus_index(0);
 
-    let result = run(&mut terminal, &mut deck, &dirty);
+    let result = run(&mut terminal, &mut deck, &dirty, &stop);
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicBool) -> Result<()> {
+fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicBool, stop: &AtomicBool) -> Result<()> {
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         deck.poll_stats();
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
         if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
