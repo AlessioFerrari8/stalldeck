@@ -112,10 +112,14 @@ fn function(n: u8, modifier: u8) -> Vec<u8> {
 /// Wraps pasted text for programs that asked for bracketed paste.
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     // Line breaks become carriage returns, which is what Enter sends.
-    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut body = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
+        // Removing one closing sequence can join its neighbours into another: go on until none is left.
+        while body.contains("\x1b[201~") {
+            body = body.replace("\x1b[201~", "");
+        }
         let mut out = b"\x1b[200~".to_vec();
-        out.extend_from_slice(body.replace("\x1b[201~", "").as_bytes());
+        out.extend_from_slice(body.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -182,5 +186,7 @@ mod tests {
         assert_eq!(paste("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
         // A paste cannot close the bracket early.
         assert_eq!(paste("x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~");
+        // Taking the closing sequence out must not leave a new one behind.
+        assert_eq!(paste("a\x1b[20\x1b[201~1~b", true), b"\x1b[200~ab\x1b[201~");
     }
 }
