@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 /// Lines of history kept per pane for scrolling back.
@@ -66,16 +67,15 @@ impl Kind {
 /// State shared with the reader thread: answers the terminal queries agents send
 /// (cursor position, device attributes) and remembers the window title.
 struct Callbacks {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: Sender<Vec<u8>>,
     title: Arc<Mutex<String>>,
 }
 
 impl Callbacks {
+    /// Queues a reply. It never writes to the pty itself: the reader thread must keep
+    /// draining the program's output even while the program is not reading its input.
     fn reply(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        let _ = self.input.send(bytes.to_vec());
     }
 }
 
@@ -124,7 +124,8 @@ pub struct Pane {
     pub scroll: usize,
     parser: Arc<Mutex<vt100::Parser<Callbacks>>>,
     title: Arc<Mutex<String>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Bytes for the program, written to the pty by a thread of its own.
+    input: Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
@@ -171,12 +172,11 @@ impl Pane {
         drop(pair.slave);
         let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
-            pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?,
-        ));
+        let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
+        let (input, queued) = mpsc::channel::<Vec<u8>>();
         let title = Arc::new(Mutex::new(String::new()));
         let callbacks = Callbacks {
-            writer: writer.clone(),
+            input: input.clone(),
             title: title.clone(),
         };
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
@@ -187,7 +187,24 @@ impl Pane {
         )));
         let exited = Arc::new(AtomicBool::new(false));
 
-        let (p, e, d) = (parser.clone(), exited.clone(), dirty);
+        // From here on an error drops the pane, which kills the program.
+        let pane = Pane {
+            id,
+            kind,
+            cwd: cwd.to_path_buf(),
+            spawned_at: Utc::now(),
+            pid,
+            scroll: 0,
+            parser: parser.clone(),
+            title,
+            input,
+            master: pair.master,
+            child,
+            exited: exited.clone(),
+            size: (rows, cols),
+        };
+
+        let (p, e, d) = (parser, exited, dirty);
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
             .spawn(move || {
@@ -208,32 +225,32 @@ impl Pane {
             })
             .context("cannot start the pty reader thread")?;
 
-        Ok(Pane {
-            id,
-            kind,
-            cwd: cwd.to_path_buf(),
-            spawned_at: Utc::now(),
-            pid,
-            scroll: 0,
-            parser,
-            title,
-            writer,
-            master: pair.master,
-            child,
-            exited,
-            size: (rows, cols),
-        })
+        // A pty holds a few kilobytes of input. Past that, a write waits for the program
+        // to read, which could be never: it must not be the UI thread that waits.
+        // The queue is not bounded, since the person typing or pasting is its only source.
+        // If the program dies while a write is waiting, Linux does not wake that write, so
+        // the thread stays parked (no lock, no CPU) until the deck exits.
+        std::thread::Builder::new()
+            .name(format!("pane-{id}-input"))
+            .spawn(move || {
+                for bytes in queued {
+                    if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("cannot start the pty writer thread")?;
+
+        Ok(pane)
     }
 
-    /// Sends bytes to the program, as if typed.
+    /// Sends bytes to the program, as if typed. Returns at once: the bytes are queued
+    /// and a thread delivers them as fast as the program reads.
     pub fn write(&mut self, bytes: &[u8]) {
         if self.exited() || bytes.is_empty() {
             return;
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        let _ = self.input.send(bytes.to_vec());
     }
 
     /// Resizes the pty and the emulated screen. No-op when the size is unchanged.
@@ -398,6 +415,41 @@ mod tests {
         .expect("spawn");
         let text = wait_for(&mut pane, "reply=1;1");
         assert!(text.contains("reply=1;1"), "screen: {text:?}");
+    }
+
+    #[test]
+    fn writing_to_a_program_that_does_not_read_never_blocks() {
+        // A big paste into a busy program must not freeze the deck: the call has to return
+        // although the pty's input buffer fills up long before the program reads anything.
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut pane = Pane::spawn_command(
+            77,
+            Kind::Shell,
+            "/bin/sh".into(),
+            &["-c", "exec sleep 30"],
+            Path::new("/tmp"),
+            (10, 40),
+            dirty,
+        )
+        .expect("spawn");
+        let started = Instant::now();
+        pane.write(&"pasted line\r".repeat(20_000).into_bytes());
+        assert!(started.elapsed() < Duration::from_secs(1), "write blocked the caller");
+
+        // Closing the pane must be just as quick, with the paste still stuck in the queue.
+        let started = Instant::now();
+        drop(pane);
+        assert!(started.elapsed() < Duration::from_secs(1), "closing the pane blocked");
+    }
+
+    #[test]
+    fn queued_input_is_delivered_once_the_program_reads() {
+        let (mut pane, _) = run("sleep 0.3; wc -l");
+        // More than the pty can hold, followed by Ctrl-D so that wc stops.
+        pane.write(&"pasted line\r".repeat(20_000).into_bytes());
+        pane.write(&[0x04]);
+        let text = wait_for(&mut pane, "20000");
+        assert!(text.contains("20000"), "screen: {text:?}");
     }
 
     #[test]
