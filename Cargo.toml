@@ -1,0 +1,20 @@
+[package]
+name = "stalldeck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Run several AI coding agents in one terminal, with live context, cost and status for each"
+license = "MIT"
+readme = "README.md"
+keywords = ["claude-code", "gemini-cli", "codex", "tui", "agents"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+stalltop = { path = "../stalltop" }
+anyhow = "1.0.104"
+chrono = "0.4.45"
+clap = { version = "4.6.7", features = ["derive"] }
+crossterm = "0.29"
+ratatui = "0.30"
+vt100 = "0.18.1"
+portable-pty = "0.9.0"
