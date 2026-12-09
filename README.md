@@ -29,7 +29,8 @@ agents, no network access.
 ## Install
 
 From source (Rust 1.89 or newer), on Linux. stalldeck uses stalltop as a library, so the two
-repositories sit side by side:
+repositories sit side by side, and `Cargo.toml` points at `../stalltop` (change that path if
+your stalltop folder has another name):
 
 ```sh
 ls
