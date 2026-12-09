@@ -7,7 +7,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use stalltop::model::Status;
 use stalltop::providers::clip;
 
 /// Draws the pane and returns where the cursor goes, when it is shown.
@@ -56,8 +55,6 @@ pub fn render(
     let inner = super::inner(rect);
     f.render_widget(block, rect);
 
-    let focused_alert = matches!(info.status(), Some(Status::NeedsYou { .. }));
-    let _ = focused_alert;
     let cursor = pane
         .with_screen(|screen| draw_screen(f.buffer_mut(), inner, screen))
         .flatten();
