@@ -1,0 +1,221 @@
+# Architecture
+
+stalldeck is one Rust binary on top of a small library crate. Every pane is a program
+(Claude Code, Gemini CLI, Codex CLI or a shell) running on a pseudo-terminal of its own.
+The deck emulates each pane's screen and draws it next to a card with live numbers. Once a
+second a background thread asks stalltop which agent sessions exist, decides which pane each
+one belongs to, and hands the result to the UI.
+
+```
+                        ┌───────────────────────────────────────────────────────┐
+                        │ main thread                                           │
+  keys, paste, mouse ──►│ Deck ──► ui::render ──► terminal                      │
+                        └─────▲───────────────────┬───────────────────▲─────────┘
+                      Update  │           bytes   │                   │ screen
+                     (channel)│           (queue) │                   │ (mutex)
+      ┌───────────────────────┴─────────┐  ┌──────▼─────────┐  ┌──────┴─────────┐
+      │ stats thread                    │  │ writer thread  │  │ reader thread  │
+      │ collect · link · alerts         │  │                │  │                │
+      └─────────────────────────────────┘  └──────┬─────────┘  └──────▲─────────┘
+                                                  │                   │
+                                                  │                   │
+                                           ┌──────▼───────────────────┴─────────┐
+                                           │ PTY  ⇄  the program                │
+                                           └────────────────────────────────────┘
+                                           a writer, a reader and a PTY per pane
+```
+
+The stats thread also reads the panes it has to match (`PaneKey`s) from a shared `Vec` that
+the main thread keeps current, and reads transcripts and `/proc` through stalltop. Besides
+what the arrows show, the threads share a `dirty` flag, which tells the main loop to redraw,
+and each pane's `exited` flag.
+
+## Modules
+
+| File | Job | Pure? |
+|---|---|---|
+| `keys.rs` | a crossterm `KeyEvent` → the bytes a terminal sends; paste wrapping | yes |
+| `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `vt100` screen, a reader and a writer thread, resize, kill | processes, threads |
+| `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
+| `stats.rs` | the polling thread around stalltop; produces `Update`s | thread |
+| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys | state, spawns panes |
+| `ui/theme.rs` | colours, gauge, sparkline, status marks, context windows | yes |
+| `ui/mod.rs` | layout (`Frames`), tiling, header, footer, `Info` | draws |
+| `ui/sidebar.rs` | the cards | draws |
+| `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
+| `ui/overlay.rs` | new pane, quit, help, the empty state | draws |
+| `main.rs` | flags, terminal setup, event loop, mouse, panic hook | — |
+| `lib.rs` | module list, so that `tests/` can reach everything | — |
+
+`keys`, `link` and `ui/theme` interpret data and are pure functions with unit tests next to
+them. `link` knows nothing about drawing; the UI knows nothing about processes.
+
+## Threads and shared state
+
+| Thread | How many | Owns | Shares with the main thread |
+|---|---|---|---|
+| main | 1 | `Deck`, the terminal | — |
+| reader (`pane-<id>`) | 1 per pane | the read end of the PTY | the `vt100::Parser` behind a mutex, the `exited` flag, `dirty` |
+| writer (`pane-<id>-input`) | 1 per pane | the write end of the PTY | an `mpsc` queue of byte chunks |
+| stats | 1 | stalltop's providers | the pane list (mutex), an `mpsc` channel of `Update`s, `dirty` |
+
+The parser mutex is held only while the reader parses one chunk and while the main thread
+reads cells to draw a frame. The stats thread builds its providers itself, because they are
+not `Send`.
+
+## A pane
+
+**Start.** `Pane::spawn_command` opens a PTY at the size of the first frame, starts the
+program with `TERM=xterm-256color` and `COLORTERM=truecolor` in the chosen directory, and
+closes the parent's copy of the slave. Without that last step the pane would never see the
+program exit. The `Pane` is built before its threads, so a thread that fails to start drops
+it, and `Drop` kills the program.
+
+**Output.** The reader thread feeds 16 KiB chunks to a `vt100::Parser` (5000 lines of
+scrollback) and raises `dirty`. At end of file it marks the pane exited; the exit code is
+read later with `try_wait`. A pane that has exited stays on screen until it is closed.
+
+**Terminal queries.** Programs ask the terminal questions and wait for the answer. The
+parser's `Callbacks::unhandled_csi` replies to the four that matter: `CSI 6n` (cursor
+position), `CSI 5n` (status), `CSI c` and `CSI > c` (device attributes). The OSC window
+title is kept, control characters removed, and shown in the pane's border.
+
+**Input.** `keys::encode` turns a key into bytes; `Pane::write` puts them on the queue and
+returns. The writer thread delivers them. The queue exists because a PTY holds only a few
+kilobytes of input: past that, `write(2)` waits until the program reads, and a program that
+is busy (a shell running `sleep`, an agent that is thinking) may not read for minutes. A
+write from the UI thread would freeze every pane, and a reply from the reader thread would
+stop that pane's output from being drained, which can deadlock both sides. The replies to
+terminal queries use the same queue, so they stay in order behind what was typed.
+
+One consequence is documented in the code: if the program dies while a write is already
+waiting, Linux does not wake it, so that writer thread stays parked until the deck exits. It
+holds no lock and uses no CPU.
+
+**Resize.** Every frame, `ui::render` resizes each visible pane to the inside of its
+rectangle. `Pane::resize` does nothing when the size is unchanged; otherwise it resizes the
+PTY (the program gets `SIGWINCH`) and the emulated screen. `vt100` does not reflow, so
+output already on screen is cut or padded, not re-wrapped; programs that redraw on
+`SIGWINCH` (all the agents) are unaffected.
+
+**Scroll.** `Pane::scroll` is a number of lines above the live screen. `with_screen` applies
+it with `set_scrollback` before reading cells and stores the clamped value back. Typing
+resets it to zero.
+
+## Linking panes to sessions
+
+`link::assign(panes, sessions, procs)` returns `pane id → index into the sessions`. A
+session goes to at most one pane. Shells never match.
+
+1. **Exact.** The session's pid is the pane's pid or one of its descendants (the process
+   table is read once and walked until no new child appears). If several sessions qualify,
+   the newest start wins.
+2. **Fallback**, for a pane that found nothing: same agent, same directory, started no
+   earlier than two seconds before the pane was created, not dead, and not owned by the
+   process tree of *another* pane. The newest start wins.
+
+The second rule is what keeps two panes in one project apart: each takes its own session,
+and a session that belongs to one pane's process tree is never lent to its neighbour.
+
+## What the stats thread does each second
+
+`collect` (stalltop) → `assign` → the `Alerter`, fed only with the sessions linked to a pane
+→ one `Update { snapshot, links, alerts }` over the channel → `dirty`. The `Alerter` raises
+each alert once per change of state (a session needs you, hit a usage limit, can resume),
+and its first poll only records state, so a session that is already stuck when the deck
+starts stays quiet. Because only linked sessions reach it, agents running outside the deck
+never notify from here. The main thread keeps the newest `Update` and shows the text of the
+last alert in the footer for eight seconds.
+
+**Why polling.** stalltop reads only what was appended to each transcript since the last
+second, so a poll costs a few kilobytes of I/O. inotify would add debouncing, replaced files
+and watch limits for no gain at one-second granularity. The interval is `--interval`
+(200 ms or more).
+
+## Drawing
+
+`ui::layout(area, deck)` returns `Frames`: the header row, the footer row, the sidebar (only
+when the width is at least 84 columns and it is not hidden), the cards, and the rectangle of
+every visible pane. It is a pure function of the area and the deck, so the mouse handler
+calls the same code to find what was clicked.
+
+- **Cards** are six rows (border plus four lines) while they all fit and three (mark,
+  project, context %) when they do not. If some still do not fit, the last sidebar row says
+  `+N more` and no card is drawn over it.
+- **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
+  are `ceil(sqrt(n))`, rows are `ceil(n / cols)`, and the last row holds the remainder
+  (four panes make 2×2, three make 2+1, five make 3+2).
+- **A pane's cells** come from `vt100::Screen`. `ui/pane.rs` copies each cell's text and
+  style into the ratatui buffer, skips the continuation cell of a wide character so that
+  later cells stay aligned, and returns the cursor position for the focused pane.
+- **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
+  and 1M when the model name carries `[1m]` or `-1m`. The colour is green below 60 %, amber
+  below 85 % and red above that. A shell has no window and no gauge.
+- **Context size** is `Session::context_tokens`: the prompt size of the latest billed
+  message. Cumulative tokens cannot give this, because they keep growing after the context is
+  compacted.
+
+**When it redraws.** The loop in `main.rs` drains the stats channel, then draws if `dirty`
+was raised or 140 ms have passed (that tick moves the spinners and the pulse), then waits up
+to 25 ms for input and drains the events that are already queued, so a burst of keys or a
+paste draws once.
+
+## Keys, modes and the mouse
+
+`Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
+`NewDir`, `ConfirmQuit` and `Help`. In `Normal` every key goes to the focused pane, except
+the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
+prefix twice sends the prefix byte itself.
+
+The default prefix is `Ctrl-]` (byte `0x1d`). crossterm reports the bytes `0x1c`–`0x1f` as
+`Ctrl+4` to `Ctrl+7`, which `Prefix::matches` knows. `--prefix` accepts `ctrl-b`, `C-a`,
+`^a`.
+
+`keys::encode` follows xterm: the modifier parameter is `1 + shift + 2·alt + 4·ctrl`, arrows
+use `SS3` while the program has application cursor mode on, Alt prefixes `ESC`, and F1–F4 are
+`SS3`. A paste turns newlines into `\r` and, when the program asked for bracketed paste,
+wraps the text after removing any `ESC [ 2 0 1 ~` inside it, so pasted text cannot end the
+paste early.
+
+The mouse is the deck's: a click on a card or a pane focuses it, the wheel scrolls the pane
+under the pointer by three lines. Mouse events are not forwarded to the programs, which is
+why selecting text needs Shift.
+
+## Leaving
+
+On a normal exit `main` switches off bracketed paste and mouse capture, calls
+`ratatui::restore`, and returns; dropping the `Deck` drops every `Pane`, which kills its
+program. `ratatui::try_init` also installs a panic hook, but that hook restores only raw mode
+and the alternate screen. `main` adds a hook that first switches off bracketed paste and
+mouse capture, so a panic does not leave the user's shell printing mouse reports.
+
+Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal) are
+reported before the terminal is touched.
+
+## Why not tmux, and why `vt100`
+
+**Own PTYs instead of driving tmux.** tmux in control mode would keep the panes outside the
+render loop, make tmux a dependency, and turn "draw a card next to a pane" into parsing a
+protocol. With the PTYs in-process, the deck sees every pane's pid, size and title directly.
+The price is that the deck is the multiplexer: no detach, no session that outlives the
+window.
+
+**`vt100`.** Small, pure Rust, scrollback, and a `Callbacks` hook for the queries above.
+`alacritty_terminal` is heavier and aimed at GPU front ends; `termwiz` has fewer
+maintainers and no scrollback API. What `vt100` does not implement is ignored: the kitty
+keyboard protocol, images, OSC 52.
+
+## Testing
+
+- Unit tests next to the code: key encoding, matching, the deck's state machine, layout,
+  theme.
+- `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
+  terminal queries, a missing program, and a 240 KB write into a program that is not reading,
+  which has to return at once and arrive intact once the program reads.
+- `tests/ui.rs` renders whole frames into ratatui's `TestBackend` with real shell panes and a
+  hand-made `Update`, and checks the text on screen.
+- `demo/run.sh` runs the real binary on stand-in agents that write real session files, so
+  the sidebar is exercised end to end; `demo/demo.tape` records the GIF in the README.
+
+Not covered by tests: the stats thread itself (it needs real transcripts), mouse handling in
+a real terminal, and a live Gemini CLI or Codex CLI pane.
