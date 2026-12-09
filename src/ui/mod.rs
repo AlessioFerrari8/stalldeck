@@ -215,6 +215,7 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
 
 fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info]) {
     let (cost, tokens) = deck.totals();
+    let n = infos.len();
     let needs = infos.iter().filter(|i| i.needs_you()).count();
     let working = infos
         .iter()
@@ -223,7 +224,7 @@ fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info]) {
     let mut left = vec![
         Span::styled(" ◆ ", Style::new().fg(theme::accent(Kind::Claude))),
         Span::styled("stalldeck", theme::bold()),
-        Span::styled(format!("   {} panes", infos.len()), theme::muted()),
+        Span::styled(format!("   {n} pane{}", if n == 1 { "" } else { "s" }), theme::muted()),
     ];
     if working > 0 {
         left.push(Span::styled(

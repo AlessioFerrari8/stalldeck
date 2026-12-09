@@ -117,6 +117,15 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
 }
 
 #[test]
+fn the_header_counts_one_pane_in_the_singular() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("1 pane"), "{text}");
+    assert!(!text.contains("1 panes"), "{text}");
+}
+
+#[test]
 fn narrow_terminals_drop_the_sidebar() {
     let mut d = deck();
     d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
