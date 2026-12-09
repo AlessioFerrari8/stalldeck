@@ -1,0 +1,151 @@
+//! Renders whole frames on a test backend with panes that really run.
+
+use chrono::{DateTime, Utc};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use stalldeck::app::{Deck, Prefix};
+use stalldeck::pty::Kind;
+use stalldeck::stats::{Options, Update, start};
+use stalldeck::ui;
+use stalltop::model::{Activity, Agent, DayTotals, Snapshot, Status, TokenUsage, into_session};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn deck() -> Deck {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let stats = start(
+        Options {
+            home: Some(PathBuf::from("/nonexistent")),
+            desktop: false,
+            bell: false,
+            interval: Duration::from_secs(3600),
+        },
+        dirty.clone(),
+    );
+    Deck::new(Prefix(']'), stats, dirty, PathBuf::from("/tmp"))
+}
+
+fn screen(deck: &mut Deck, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| ui::render(f, deck, Utc::now())).unwrap();
+    t.backend().to_string()
+}
+
+fn session_update(pane_id: u64, status: Status, now: DateTime<Utc>) -> Update {
+    let mut act = Activity {
+        model: Some("claude-opus-5-5".into()),
+        ..Default::default()
+    };
+    act.add_usage(
+        now,
+        &TokenUsage {
+            input: 20_000,
+            cache_read: 80_000,
+            output: 500,
+            ..Default::default()
+        },
+        Some(1.25),
+    );
+    let s = into_session(
+        Agent::Claude,
+        "abc",
+        Some(1),
+        Path::new("/work/api"),
+        now,
+        status,
+        &act,
+        now,
+    );
+    Update {
+        snapshot: Snapshot {
+            at: now,
+            sessions: vec![s],
+            today: DayTotals::default(),
+            providers: vec![],
+        },
+        links: HashMap::from([(pane_id, 0)]),
+        alerts: vec![],
+    }
+}
+
+#[test]
+fn empty_deck_shows_the_welcome() {
+    let mut d = deck();
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("Several agents, one terminal"), "{text}");
+    assert!(text.contains("0 panes"), "{text}");
+}
+
+#[test]
+fn a_running_shell_is_drawn_in_its_pane() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("1 shell"), "{text}");
+    assert!(text.contains("tmp"), "{text}");
+    assert!(text.contains("$"), "the prompt should be visible: {text}");
+}
+
+#[test]
+fn stats_show_context_cost_and_status_for_a_linked_pane() {
+    let mut d = deck();
+    d.add_pane(Kind::Claude, Path::new("/tmp")).unwrap_or_else(|_| {
+        // No `claude` installed: a shell pane is enough to test the sidebar.
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    });
+    let id = d.panes[0].id;
+    d.panes[0].kind = Kind::Claude;
+    d.update = Some(session_update(
+        id,
+        Status::NeedsYou {
+            what: "Bash: rm -rf build".into(),
+            since: Utc::now(),
+        },
+        Utc::now(),
+    ));
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("needs you"), "{text}");
+    assert!(text.contains("opus-5-5"), "{text}");
+    assert!(
+        text.contains("50%") && text.contains("100k"),
+        "context 100k of 200k: {text}"
+    );
+    assert!(text.contains("$1.25"), "{text}");
+    assert!(text.contains("1 needs you"), "header counts it: {text}");
+}
+
+#[test]
+fn narrow_terminals_drop_the_sidebar() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    let text = screen(&mut d, 70, 20);
+    assert!(!text.contains("no session data"), "{text}");
+    assert!(text.contains("1 shell"), "{text}");
+}
+
+#[test]
+fn many_panes_switch_the_sidebar_to_compact_cards() {
+    let mut d = deck();
+    for _ in 0..7 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
+    assert!(frames.cards.iter().all(|(_, r, compact)| *compact && r.height == 3));
+    assert_eq!(frames.cards.len(), 7);
+}
+
+#[test]
+fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
+    let mut d = deck();
+    for _ in 0..4 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    d.grid = true;
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
+    assert_eq!(frames.panes.len(), 4);
+    let _ = screen(&mut d, 120, 30);
+}
