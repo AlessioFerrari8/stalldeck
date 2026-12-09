@@ -80,6 +80,13 @@ fn main() -> Result<()> {
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    // That hook restores raw mode and the screen, but not the two modes switched on above:
+    // without this a panic would leave the shell printing mouse reports.
+    let restore_screen = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        restore_screen(info);
+    }));
     // Panes start at the size the first frame gives them.
     let size = terminal.size()?;
     deck.pane_size = (
