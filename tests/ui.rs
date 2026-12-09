@@ -93,10 +93,8 @@ fn a_running_shell_is_drawn_in_its_pane() {
 #[test]
 fn stats_show_context_cost_and_status_for_a_linked_pane() {
     let mut d = deck();
-    d.add_pane(Kind::Claude, Path::new("/tmp")).unwrap_or_else(|_| {
-        // No `claude` installed: a shell pane is enough to test the sidebar.
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-    });
+    // A shell stands in for the agent: a test must never start a real `claude`.
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
     let id = d.panes[0].id;
     d.panes[0].kind = Kind::Claude;
     d.update = Some(session_update(
