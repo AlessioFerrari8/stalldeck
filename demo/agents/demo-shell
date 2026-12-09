@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The shell pane of the demo: a plain prompt, so the GIF shows no user or host name.
+export PS1='\[\e[32m\]demo\[\e[0m\] \[\e[34m\]\W\[\e[0m\] \$ '
+exec bash --norc --noprofile -i

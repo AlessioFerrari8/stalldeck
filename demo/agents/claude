@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Demo-only stand-in for an AI agent; it does no work. It writes the same session and
+# transcript files Claude Code writes, under $DECK_DEMO_HOME, so the deck has live stats to
+# show in the README GIF without running (and paying for) a real agent.
+set -u
+home="${DECK_DEMO_HOME:?start it through demo/run.sh}"
+project="$(basename "$PWD")"
+id="demo-$$"
+sessions="$home/.claude/sessions"
+projects="$home/.claude/projects/${PWD//\//-}"
+mkdir -p "$sessions" "$projects"
+transcript="$projects/$id.jsonl"
+started=$(date +%s%3N)
+trap 'rm -f "$sessions/$$.json"' EXIT
+
+iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+status() { # <busy|idle|waiting> [what it waits for]
+  local ms extra=""
+  ms=$(date +%s%3N)
+  [[ -n "${2:-}" ]] && extra=",\"waitingFor\":\"$2\""
+  printf '{"pid":%d,"sessionId":"%s","cwd":"%s","startedAt":%d,"version":"2.1.0","kind":"interactive","status":"%s"%s,"updatedAt":%d,"statusUpdatedAt":%d}\n' \
+    "$$" "$id" "$PWD" "$started" "$1" "$extra" "$ms" "$ms" >"$sessions/$$.json.tmp"
+  mv "$sessions/$$.json.tmp" "$sessions/$$.json"
+}
+
+n=0
+bill() { # <tool> <file> <output tokens> <context before this reply>
+  n=$((n + 1))
+  printf '{"type":"assistant","timestamp":"%s","sessionId":"%s","requestId":"req_%d","message":{"id":"msg_%d","model":"%s","usage":{"input_tokens":6,"output_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":2400,"cache_creation":{"ephemeral_5m_input_tokens":2400,"ephemeral_1h_input_tokens":0}},"content":[{"type":"tool_use","id":"tu%d","name":"%s","input":{"file_path":"%s"}}]}}\n' \
+    "$(iso)" "$id" "$n" "$n" "$model" "$3" "$4" "$n" "$1" "$2" >>"$transcript"
+}
+
+box() { printf '\033[33m%s\033[0m' "$1"; }
+# printf pads by bytes, which breaks on ❯: pad by characters instead.
+pad() { printf '%s%*s' "$1" $((52 - ${#1})) ''; }
+row() { printf '\033[33m│\033[0m %s \033[33m│\033[0m\n' "$(pad "$1")"; }
+
+ask() { # <what> <command shown>
+  status waiting "permission: $1"
+  printf '\n'
+  box '╭──────────────────────────────────────────────────────╮'; printf '\n'
+  row "Bash command"
+  row "  $2"
+  row "Do you want to proceed?"
+  printf '\033[33m│\033[0m \033[36m%s\033[0m \033[33m│\033[0m\n' "$(pad "❯ 1. Yes")"
+  row "  2. Yes, and don't ask again"
+  row "  3. No"
+  box '╰──────────────────────────────────────────────────────╯'; printf '\n'
+  read -rsn1 _
+  printf '\033[9A\033[J' # the dialog goes away once answered, like in the real thing
+  status busy
+}
+
+say() { printf '\033[32m●\033[0m %s\n' "$1"; }
+out() { printf '  \033[2m⎿  %s\033[0m\n' "$1"; }
+
+# Each project tells a different story: what it works on, how fast, whether it asks.
+case "$project" in
+api)
+  model=claude-opus-5-5; ctx=40000; pace=1.3; ask_at=8
+  title="Add rate limiting to the API"
+  steps=("Read src/server.rs|Read 212 lines" "Read src/middleware/mod.rs|Read 64 lines" "Read src/config.rs|Read 118 lines"
+    "Write src/middleware/limit.rs|Wrote 88 lines" "Edit src/middleware/mod.rs|Added 2 lines" "Edit src/server.rs|Added 3 lines"
+    "Edit src/config.rs|Added 11 lines" "Write tests/limit.rs|Wrote 47 lines" "Edit src/middleware/limit.rs|Updated 9 lines"
+    "Edit src/error.rs|Added 6 lines" "Edit README.md|Added 14 lines" "Edit src/server.rs|Removed 2 lines"
+    "Read tests/limit.rs|Read 51 lines" "Edit tests/limit.rs|Added 5 lines")
+  ;;
+web)
+  model=claude-sonnet-5-5; ctx=58000; pace=1.7; ask_at=0
+  title="Fix the checkout form validation"
+  steps=("Read components/Checkout.tsx|Read 301 lines" "Read lib/validate.ts|Read 88 lines" "Read lib/format.ts|Read 40 lines"
+    "Edit lib/validate.ts|Added 22 lines" "Edit components/Checkout.tsx|Updated 6 lines" "Write components/Checkout.test.tsx|Wrote 73 lines"
+    "Edit components/Checkout.test.tsx|Added 9 lines" "Read components/Field.tsx|Read 57 lines" "Edit components/Field.tsx|Added 8 lines"
+    "Edit lib/format.ts|Updated 3 lines" "Edit components/Checkout.tsx|Added 4 lines" "Read styles/form.css|Read 120 lines"
+    "Edit styles/form.css|Added 12 lines" "Edit components/Checkout.test.tsx|Added 17 lines" "Edit lib/validate.ts|Removed 5 lines"
+    "Edit components/Field.tsx|Updated 2 lines")
+  ;;
+*)
+  model=claude-haiku-4-5; ctx=12000; pace=2.2; ask_at=0
+  title="Document the install steps"
+  steps=("Read README.md|Read 96 lines" "Read docs/install.md|Read 30 lines" "Edit README.md|Added 18 lines"
+    "Write docs/install.md|Wrote 41 lines" "Edit docs/install.md|Added 12 lines" "Edit README.md|Updated 4 lines"
+    "Read docs/usage.md|Read 77 lines" "Edit docs/usage.md|Added 20 lines" "Edit README.md|Removed 3 lines")
+  ;;
+esac
+
+printf '\033]0;✳ %s\007' "$title"
+printf '\033[1;38;5;215m ▐▛███▜▌\033[0m  \033[1mClaude Code\033[0m \033[2m(demo stand-in)\033[0m\n'
+printf '\033[38;5;215m▝▜█████▛▘\033[0m  %s · ~/code/%s\n\n' "$model" "$project"
+printf '\033[2m> %s\033[0m\n\n' "$title"
+status busy
+sleep 1
+
+t0=$SECONDS
+for s in "${steps[@]}"; do
+  tool=${s%% *}; rest=${s#* }; file=${rest%%|*}; result=${rest#*|}
+  say "$tool($file)"
+  ctx=$((ctx + 2500 + n * 300))
+  bill "$tool" "$PWD/$file" $((300 + n * 90)) "$ctx"
+  out "$result"
+  sleep "$pace"
+  if ((ask_at > 0 && SECONDS - t0 >= ask_at)); then
+    say "Bash(npm run build)"
+    ask "Bash(npm run build)" "npm run build"
+    out "Build finished in 4.2s"
+    ask_at=0
+  fi
+done
+
+say "All done: ${title,}."
+status idle
+printf '\n\033[2m(demo stand-in)\033[0m\n'
+read -rsn1 _
