@@ -65,15 +65,18 @@ not `Send`.
 
 ## A pane
 
-**Start.** `Pane::spawn_command` opens a PTY at the size of the first frame, starts the
-program with `TERM=xterm-256color` and `COLORTERM=truecolor` in the chosen directory, and
-closes the parent's copy of the slave. Without that last step the pane would never see the
+**Start.** `Pane::spawn_command` opens a PTY at `Deck::pane_size` (the inner size the
+last frame gave the first pane; before the first frame, an estimate from the terminal size),
+starts the program with `TERM=xterm-256color` and `COLORTERM=truecolor` in the chosen
+directory, and closes the parent's copy of the slave. Without that last step the pane would never see the
 program exit. The `Pane` is built before its threads, so a thread that fails to start drops
 it, and `Drop` kills the program.
 
 **Output.** The reader thread feeds 16 KiB chunks to a `vt100::Parser` (5000 lines of
-scrollback) and raises `dirty`. At end of file it marks the pane exited; the exit code is
-read later with `try_wait`. A pane that has exited stays on screen until it is closed.
+scrollback) and raises `dirty`. When a read returns 0 bytes or an error (Linux reports `EIO`
+on the master once the program is gone) it marks the pane exited; the exit code is read
+later with `try_wait`. A pane that has exited stays on screen, with its exit code in the
+border, until it is closed.
 
 **Terminal queries.** Programs ask the terminal questions and wait for the answer. The
 parser's `Callbacks::unhandled_csi` replies to the four that matter: `CSI 6n` (cursor
@@ -127,10 +130,10 @@ starts stays quiet. Because only linked sessions reach it, agents running outsid
 never notify from here. The main thread keeps the newest `Update` and shows the text of the
 last alert in the footer for eight seconds.
 
-**Why polling.** stalltop reads only what was appended to each transcript since the last
-second, so a poll costs a few kilobytes of I/O. inotify would add debouncing, replaced files
-and watch limits for no gain at one-second granularity. The interval is `--interval`
-(200 ms or more).
+**Why polling.** stalltop remembers how far it has read in each transcript, so a poll reads
+only what was appended since the last one. inotify would add debouncing, replaced files and
+watch limits for no gain at one-second granularity. The interval is `--interval` (200 ms or
+more).
 
 ## Drawing
 
@@ -139,7 +142,8 @@ when the width is at least 84 columns and it is not hidden), the cards, and the 
 every visible pane. It is a pure function of the area and the deck, so the mouse handler
 calls the same code to find what was clicked.
 
-- **Cards** are six rows (border plus four lines) while they all fit and three (mark,
+- **Cards** are six rows (a border around four lines: status and model, project, context
+  gauge, cost and sparkline) while they all fit, and three (a border around one line: mark,
   project, context %) when they do not. If some still do not fit, the last sidebar row says
   `+N more` and no card is drawn over it.
 - **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
@@ -151,9 +155,11 @@ calls the same code to find what was clicked.
 - **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
   and 1M when the model name carries `[1m]` or `-1m`. The colour is green below 60 %, amber
   below 85 % and red above that. A shell has no window and no gauge.
-- **Context size** is `Session::context_tokens`: the prompt size of the latest billed
-  message. Cumulative tokens cannot give this, because they keep growing after the context is
-  compacted.
+- **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
+  input side (fresh input plus cache reads and writes) of the latest billed message. Total
+  tokens cannot give this, because they keep growing after the context is compacted. For
+  Codex, which writes cumulative counters, it comes from the difference between two
+  snapshots.
 
 **When it redraws.** The loop in `main.rs` drains the stats channel, then draws if `dirty`
 was raised or 140 ms have passed (that tick moves the spinners and the pulse), then waits up
@@ -200,10 +206,10 @@ protocol. With the PTYs in-process, the deck sees every pane's pid, size and tit
 The price is that the deck is the multiplexer: no detach, no session that outlives the
 window.
 
-**`vt100`.** Small, pure Rust, scrollback, and a `Callbacks` hook for the queries above.
-`alacritty_terminal` is heavier and aimed at GPU front ends; `termwiz` has fewer
-maintainers and no scrollback API. What `vt100` does not implement is ignored: the kitty
-keyboard protocol, images, OSC 52.
+**`vt100`.** Small, pure Rust, scrollback, and a `Callbacks` hook for the queries above:
+all the deck needs. `alacritty_terminal` (built around Alacritty's own front end) and
+`termwiz` were not tried. What the deck does not handle is ignored: the kitty keyboard
+protocol, inline images, the clipboard escape (OSC 52).
 
 ## Testing
 
