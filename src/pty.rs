@@ -3,12 +3,12 @@
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use stalltop::model::Agent;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use stalltop::model::Agent;
 
 /// Lines of history kept per pane for scrolling back.
 pub const SCROLLBACK: usize = 5000;
@@ -82,7 +82,10 @@ impl Callbacks {
 impl vt100::Callbacks for Callbacks {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         if let Ok(mut t) = self.title.lock() {
-            *t = String::from_utf8_lossy(title).chars().filter(|c| !c.is_control()).collect();
+            *t = String::from_utf8_lossy(title)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
         }
     }
 
@@ -149,7 +152,12 @@ impl Pane {
     ) -> Result<Pane> {
         let (rows, cols) = (size.0.max(2), size.1.max(2));
         let pair = native_pty_system()
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| anyhow!("cannot open a pty: {e}"))?;
         let mut cmd = CommandBuilder::new(&program);
         cmd.args(args);
@@ -163,10 +171,14 @@ impl Pane {
         drop(pair.slave);
         let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?,
+        ));
         let title = Arc::new(Mutex::new(String::new()));
-        let callbacks = Callbacks { writer: writer.clone(), title: title.clone() };
+        let callbacks = Callbacks {
+            writer: writer.clone(),
+            title: title.clone(),
+        };
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz(rows),
             nz(cols),
@@ -231,7 +243,12 @@ impl Pane {
             return;
         }
         self.size = (rows, cols);
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(nz(rows), nz(cols));
         }
@@ -271,11 +288,17 @@ impl Pane {
     }
 
     pub fn application_cursor(&self) -> bool {
-        self.parser.lock().map(|p| p.screen().application_cursor()).unwrap_or(false)
+        self.parser
+            .lock()
+            .map(|p| p.screen().application_cursor())
+            .unwrap_or(false)
     }
 
     pub fn bracketed_paste(&self) -> bool {
-        self.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false)
+        self.parser
+            .lock()
+            .map(|p| p.screen().bracketed_paste())
+            .unwrap_or(false)
     }
 
     /// Asks the program to stop. Dropping the pane kills it as well.
@@ -364,7 +387,10 @@ mod tests {
             3,
             Kind::Shell,
             "/bin/bash".into(),
-            &["-c", r#"printf '\033[6n'; read -rs -d R reply; printf 'reply=%s' "${reply#*[}""#],
+            &[
+                "-c",
+                r#"printf '\033[6n'; read -rs -d R reply; printf 'reply=%s' "${reply#*[}""#,
+            ],
             Path::new("/tmp"),
             (10, 40),
             dirty,
@@ -377,7 +403,15 @@ mod tests {
     #[test]
     fn missing_program_is_an_error() {
         let dirty = Arc::new(AtomicBool::new(false));
-        let r = Pane::spawn_command(2, Kind::Claude, "/nonexistent/prog".into(), &[], Path::new("/tmp"), (5, 5), dirty);
+        let r = Pane::spawn_command(
+            2,
+            Kind::Claude,
+            "/nonexistent/prog".into(),
+            &[],
+            Path::new("/tmp"),
+            (5, 5),
+            dirty,
+        );
         assert!(r.is_err());
     }
 }

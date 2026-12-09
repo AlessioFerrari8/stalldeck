@@ -162,7 +162,10 @@ mod tests {
         assert_eq!(encode(k(KeyCode::Up, KeyModifiers::NONE), false), b"\x1b[A");
         assert_eq!(encode(k(KeyCode::Up, KeyModifiers::NONE), true), b"\x1bOA");
         assert_eq!(encode(k(KeyCode::Left, KeyModifiers::CONTROL), false), b"\x1b[1;5D");
-        assert_eq!(encode(k(KeyCode::Right, KeyModifiers::SHIFT | KeyModifiers::ALT), true), b"\x1b[1;4C");
+        assert_eq!(
+            encode(k(KeyCode::Right, KeyModifiers::SHIFT | KeyModifiers::ALT), true),
+            b"\x1b[1;4C"
+        );
     }
 
     #[test]

@@ -1,0 +1,159 @@
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::Parser;
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use stalldeck::app::{Action, Deck, Prefix};
+use stalldeck::pty::Kind;
+use stalldeck::stats::{self, Options};
+use stalldeck::ui;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Several AI coding agents in one terminal, with live context, cost and status for each.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`.
+    /// The directory defaults to the current one.
+    specs: Vec<String>,
+    /// Key that starts a deck command (Ctrl-] by default), like `ctrl-b`.
+    #[arg(long, default_value = "ctrl-]")]
+    prefix: String,
+    /// Refresh interval of the stats in milliseconds.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(200..))]
+    interval: u64,
+    /// Do not send desktop notifications.
+    #[arg(long)]
+    no_notify: bool,
+    /// Do not ring the terminal bell on alerts.
+    #[arg(long)]
+    no_bell: bool,
+    /// Read agent data from this directory instead of $HOME.
+    #[arg(long)]
+    home: Option<PathBuf>,
+}
+
+fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf)> {
+    let (name, dir) = match spec.split_once(':') {
+        Some((n, d)) => (n, Some(d)),
+        None => (spec, None),
+    };
+    let Some(kind) = Kind::parse(name) else {
+        bail!("unknown pane `{name}`: use claude, gemini, codex or shell");
+    };
+    let dir = match dir {
+        Some(d) => stalldeck::app::expand_home(d),
+        None => cwd.to_path_buf(),
+    };
+    Ok((kind, dir))
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let prefix =
+        Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let specs: Vec<_> = args.specs.iter().map(|s| parse_spec(s, &cwd)).collect::<Result<_>>()?;
+    if !std::io::stdout().is_terminal() {
+        bail!("stalldeck needs a terminal");
+    }
+
+    let dirty = Arc::new(AtomicBool::new(true));
+    let stats = stats::start(
+        Options {
+            home: args.home.clone(),
+            desktop: !args.no_notify,
+            bell: !args.no_bell,
+            interval: Duration::from_millis(args.interval),
+        },
+        dirty.clone(),
+    );
+    let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
+
+    // ratatui::try_init installs a panic hook that restores the terminal.
+    let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    // Panes start at the size the first frame gives them.
+    let size = terminal.size()?;
+    deck.pane_size = (
+        size.height.saturating_sub(4).max(2),
+        size.width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
+    );
+    for (kind, dir) in specs {
+        if let Err(e) = deck.add_pane(kind, &dir) {
+            deck.flash(format!("{e:#}"));
+        }
+    }
+    deck.focus_index(0);
+
+    let result = run(&mut terminal, &mut deck, &dirty);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicBool) -> Result<()> {
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    loop {
+        deck.poll_stats();
+        // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
+        if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
+            terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
+            last_draw = Instant::now();
+        }
+        if !crossterm::event::poll(Duration::from_millis(25))? {
+            continue;
+        }
+        // Drain what is waiting so a burst of keys or paste draws once.
+        loop {
+            match crossterm::event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    if deck.on_key(k) == Action::Quit {
+                        return Ok(());
+                    }
+                }
+                Event::Paste(text) => deck.on_paste(&text),
+                Event::Mouse(m) => on_mouse(terminal, deck, m)?,
+                _ => {}
+            }
+            dirty.store(true, Ordering::Release);
+            if !crossterm::event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+    }
+}
+
+fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::event::MouseEvent) -> Result<()> {
+    let frames = ui::layout(terminal.size()?.into(), deck);
+    let at = ratatui::layout::Position::new(m.column, m.row);
+    let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((i, _, _)) = frames.cards.iter().find(|(_, r, _)| r.contains(at)) {
+                deck.focus_index(*i);
+            } else if let Some(i) = pane {
+                deck.focus_index(i);
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if let Some(i) = pane {
+                deck.scroll_pane(i, true);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if let Some(i) = pane {
+                deck.scroll_pane(i, false);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

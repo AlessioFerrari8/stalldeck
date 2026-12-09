@@ -1,0 +1,142 @@
+//! A pane: the agent's own screen inside a titled border.
+
+use super::{Info, rounded, theme};
+use crate::pty::Pane;
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use stalltop::model::Status;
+use stalltop::providers::clip;
+
+/// Draws the pane and returns where the cursor goes, when it is shown.
+pub fn render(
+    f: &mut Frame,
+    rect: Rect,
+    pane: &mut Pane,
+    info: &Info,
+    show_cursor: bool,
+    tick: u64,
+) -> Option<(u16, u16)> {
+    let accent = theme::accent(info.kind);
+    let border = if info.needs_you() {
+        theme::WARN
+    } else if info.focused {
+        accent
+    } else {
+        theme::FAINT
+    };
+
+    let name = if info.window_title.is_empty() {
+        info.project.clone()
+    } else {
+        info.window_title.clone()
+    };
+    let name = clip(&name, (rect.width as usize).saturating_sub(24).max(8));
+    let head = Style::new()
+        .fg(if info.focused { accent } else { theme::MUTED })
+        .add_modifier(Modifier::BOLD);
+    let mut block = rounded(border).title(Line::from(vec![
+        Span::styled(format!(" {} {} ", info.number, info.kind.label()), head),
+        Span::styled(format!("· {name} "), theme::muted()),
+    ]));
+    if let Some(st) = info.status() {
+        let (mark, style) = theme::status_mark(st, tick);
+        block = block.title_top(Line::from(Span::styled(format!(" {mark} {} ", st.label()), style)).right_aligned());
+    }
+    if pane.scroll > 0 {
+        let note = format!(" scrollback · {} lines up ", pane.scroll);
+        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::WARN))).right_aligned());
+    } else if pane.exited() {
+        let code = pane.exit_code().map(|c| format!(" (code {c})")).unwrap_or_default();
+        let note = format!(" exited{code} · close with the prefix, then x ");
+        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::BAD))).right_aligned());
+    }
+    let inner = super::inner(rect);
+    f.render_widget(block, rect);
+
+    let focused_alert = matches!(info.status(), Some(Status::NeedsYou { .. }));
+    let _ = focused_alert;
+    let cursor = pane
+        .with_screen(|screen| draw_screen(f.buffer_mut(), inner, screen))
+        .flatten();
+    if show_cursor && pane.scroll == 0 && !pane.exited() {
+        cursor
+    } else {
+        None
+    }
+}
+
+/// Copies the emulated screen into the buffer. Returns the cursor cell, if visible.
+fn draw_screen(buf: &mut Buffer, area: Rect, screen: &vt100::Screen) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    for r in 0..area.height.min(rows.get()) {
+        for c in 0..area.width.min(cols.get()) {
+            let Some(cell) = screen.cell(r, c) else { continue };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let dst = &mut buf[(area.x + c, area.y + r)];
+            let text = cell.contents();
+            dst.set_symbol(if text.is_empty() { " " } else { text });
+            dst.set_style(cell_style(cell));
+        }
+    }
+    let (row, col) = screen.cursor_position();
+    (!screen.hide_cursor() && row < area.height && col < area.width).then_some((area.x + col, area.y + row))
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut style = Style::new().fg(color(cell.fgcolor())).bg(color(cell.bgcolor()));
+    for (on, m) in [
+        (cell.bold(), Modifier::BOLD),
+        (cell.dim(), Modifier::DIM),
+        (cell.italic(), Modifier::ITALIC),
+        (cell.underline(), Modifier::UNDERLINED),
+        (cell.inverse(), Modifier::REVERSED),
+    ] {
+        if on {
+            style = style.add_modifier(m);
+        }
+    }
+    style
+}
+
+fn color(c: vt100::Color) -> Color {
+    match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_cells_keep_text_and_style() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(3).unwrap(),
+            std::num::NonZeroU16::new(10).unwrap(),
+            0,
+        );
+        parser.process(b"\x1b[1;31mhi\x1b[0m \xe4\xb8\xad!");
+        let area = Rect::new(2, 1, 10, 3);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 14, 5));
+        let cursor = draw_screen(&mut buf, area, parser.screen());
+        assert_eq!(buf[(2, 1)].symbol(), "h");
+        assert_eq!(buf[(2, 1)].fg, Color::Indexed(1));
+        assert!(buf[(2, 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 1)].symbol(), "中");
+        assert_eq!(buf[(7, 1)].symbol(), "!");
+        assert_eq!(cursor, Some((2 + 6, 1)));
+    }
+
+    #[test]
+    fn rgb_and_default_colors() {
+        assert_eq!(color(vt100::Color::Default), Color::Reset);
+        assert_eq!(color(vt100::Color::Rgb(1, 2, 3)), Color::Rgb(1, 2, 3));
+    }
+}

@@ -27,7 +27,9 @@ pub fn assign(panes: &[PaneKey], sessions: &[Session], procs: &dyn ProcessTable)
 
     // 1. Exact: the session's process is the pane's process or one of its descendants.
     for pane in panes {
-        let (Some(agent), Some(root)) = (pane.agent, pane.pid) else { continue };
+        let (Some(agent), Some(root)) = (pane.agent, pane.pid) else {
+            continue;
+        };
         let family = descendants(root, &all);
         let hit = sessions
             .iter()
@@ -112,7 +114,13 @@ mod tests {
     }
 
     fn proc(pid: u32, ppid: u32) -> ProcInfo {
-        ProcInfo { pid, ppid, start_time: 0, argv: vec![], cwd: None }
+        ProcInfo {
+            pid,
+            ppid,
+            start_time: 0,
+            argv: vec![],
+            cwd: None,
+        }
     }
 
     fn t(sec: i64) -> DateTime<Utc> {
@@ -133,7 +141,13 @@ mod tests {
     }
 
     fn pane(id: u64, agent: Option<Agent>, pid: u32, cwd: &str, spawned: i64) -> PaneKey {
-        PaneKey { id, agent, pid: Some(pid), cwd: PathBuf::from(cwd), spawned_at: t(spawned) }
+        PaneKey {
+            id,
+            agent,
+            pid: Some(pid),
+            cwd: PathBuf::from(cwd),
+            spawned_at: t(spawned),
+        }
     }
 
     #[test]
