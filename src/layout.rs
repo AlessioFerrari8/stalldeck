@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The format written today. A file with another version is refused, not guessed at.
 pub const VERSION: u32 = 1;
@@ -62,15 +63,24 @@ fn path(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Writes `l` as `<dir>/<name>.json`, creating `dir` if needed. The file is written beside
-/// its place and then renamed over it, so a crash never leaves half a layout.
+/// its place and then renamed over it, so a crash never leaves half a layout. The temporary
+/// file is unique to this process and call: decks that end together (a closed tmux server
+/// ends them all) each save `last` without touching each other's half-written file, and the
+/// last rename wins whole.
 pub fn save(dir: &Path, name: &str, l: &Layout) -> Result<PathBuf> {
+    static SAVES: AtomicUsize = AtomicUsize::new(0);
     let target = path(dir, name)?;
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let tmp = dir.join(format!("{name}.json.tmp"));
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.json.{}-{n}.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(l)?;
-    std::fs::write(&tmp, json + "\n").with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display()))?;
-    Ok(target)
+    let written = std::fs::write(&tmp, json + "\n")
+        .with_context(|| format!("cannot write {}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| target)
 }
 
 /// Reads `<dir>/<name>.json`.
@@ -97,7 +107,6 @@ pub fn load(dir: &Path, name: &str) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fresh directory under the system temp dir, unique to this process and call.
     fn scratch() -> PathBuf {
@@ -175,7 +184,16 @@ mod tests {
         let l = sample();
         let file = save(&d, "work", &l).unwrap();
         assert_eq!(file, d.join("work.json"));
-        assert!(!d.join("work.json.tmp").exists(), "the temporary file is renamed");
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from("work.json")],
+            "the temporary file is renamed"
+        );
         let back = load(&d, "work");
         let missing = load(&d, "nope");
         std::fs::write(
@@ -190,5 +208,23 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("no layout named `nope`"));
         assert!(future.unwrap_err().to_string().contains("version 2"));
         assert!(unsafe_name.is_err());
+    }
+
+    #[test]
+    fn decks_saving_the_same_layout_at_once_all_succeed() {
+        let d = scratch();
+        let l = sample();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..25).all(|_| save(&d, LAST, &l).is_ok())))
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let back = load(&d, LAST);
+        let left = std::fs::read_dir(&d).unwrap().count();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(results.iter().all(|&ok| ok), "every save went through");
+        assert_eq!(back.unwrap(), l);
+        assert_eq!(left, 1, "no temporary file is left behind");
     }
 }

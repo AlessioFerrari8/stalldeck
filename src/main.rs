@@ -291,7 +291,8 @@ fn main() -> Result<()> {
         && !deck.panes.is_empty()
         && let Err(e) = deck.save_layout(layout::LAST)
     {
-        eprintln!("stalldeck: could not save the layout: {e:#}");
+        // Not `eprintln!`: after a hang-up stderr is the terminal that went away.
+        let _ = writeln!(std::io::stderr(), "stalldeck: could not save the layout: {e:#}");
     }
     result
 }
