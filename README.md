@@ -8,8 +8,9 @@ You run Claude Code in one terminal, Gemini CLI in another, Codex in a third, an
 minutes you go round them to see who is waiting for you, whose context is nearly full and what
 it has all cost. `stalldeck` runs them **in one terminal**, one at a time or tiled, and keeps a
 card next to them: status, model, project, a context gauge, tokens, cost and a sparkline of
-activity. **When an agent asks for a permission its card turns amber, the header counts it and
-the footer names it, whichever pane you are looking at.**
+activity. **When an agent asks for a permission its card and its tab turn amber, the header
+counts it and the footer names it, whichever pane you are looking at; `Ctrl-]` then `Space`
+takes you to it.**
 
 - **Real terminals.** Each pane is a full terminal: colours, cursor and function keys, paste,
   window title, scrollback. The agents' own interfaces work as they do anywhere.
@@ -18,8 +19,12 @@ the footer names it, whichever pane you are looking at.**
 - **Context at a glance.** A gauge per agent: how much of its context window the prompt fills,
   green, amber, red.
 - **Tokens and cost** per agent and for the whole deck.
-- **Two layouts.** One pane at full size, or all of them tiled; the programs get the new size
-  on every switch.
+- **Jump to whoever waits.** `Ctrl-]` `Space` focuses the agent that has been waiting longest,
+  then the next one, then the rate-limited ones.
+- **Two layouts.** One pane at full size, or all of them tiled, with `Enter` to zoom one tile
+  and back; the programs get the new size on every switch.
+- **A tab per pane** in the header, with its status, and the totals and the time on the right.
+  The footer says which mode the deck is in and shows the keys that fit.
 - **Any program.** `shell` panes sit next to the agents (tests, logs, `git`).
 
 It reads the files the agents already write on your disk, through stalltop (my monitor for
@@ -39,7 +44,9 @@ cd stalldeck
 cargo install --path .
 ```
 
-The agents you want to run (`claude`, `gemini`, `codex`) must be on your `PATH`.
+The agents you want to run (`claude`, `gemini`, `codex`) must be on your `PATH`. The deck
+looks for them once, at start: the welcome screen ticks the ones it found, and the new pane
+dialog greys out the others.
 
 ## Use
 
@@ -54,11 +61,13 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 
 | Key after the prefix | Action |
 |---|---|
-| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `s` shell, then the directory (Enter starts it) |
+| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `s` shell, then the directory (Enter starts it); agents not on `PATH` cannot be picked |
 | `1`-`9` | focus that pane |
+| `Space` / `a` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones, round again |
 | `Tab` `→` `↓` `l` `j` | next pane |
 | `⇧Tab` `←` `↑` `h` `k` | previous pane |
 | `z` | one pane ↔ all panes tiled |
+| `Enter` | in the grid: zoom the focused pane, and back to the tiles |
 | `s` | sidebar on / off |
 | `[` or `PgUp` | scroll mode: `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `g` top, `G` bottom, `Esc` back |
 | `x` | close the focused pane (stops its program) |
@@ -66,8 +75,15 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `q` | quit (asks first while anything is still running) |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
 
-The mouse works too: a click on a pane or a card focuses it, the wheel scrolls the history of
-the pane under the pointer.
+The mouse works too: a click on a tab, a pane or a card focuses it, the wheel scrolls the
+history of the pane under the pointer.
+
+The header has a tab per pane (` 1 ▲ api `: number, status, project), amber when that agent
+needs you, and on the right how many need you, the deck's cost and tokens, and the time. When
+the tabs do not fit, they lose the project, then the status, then the last tabs make way for a
+`+N`; the focused one always stays. The footer starts with the mode (`NORMAL`, `PREFIX`,
+`SCROLL`, `ZOOM`) and shows the keys of that mode, dropping the least useful ones on a narrow
+terminal.
 
 | Flag | |
 |---|---|
@@ -80,12 +96,12 @@ the pane under the pointer.
 | `--theme <name>` | colours: `ember` (default), `mocha` (Catppuccin), `nord`, `mono`; also `$STALLDECK_THEME` |
 | `--color <depth>` | `truecolor`, `256` or `16`; detected from `$COLORTERM` and `$TERM` when left out |
 
-`NO_COLOR` (set and not empty) forces `mono`: no colour at all, the focus and the alerts are
-drawn with bold, dim and reverse video. The themes colour the deck only; what runs inside a
+`NO_COLOR` (set and not empty) forces `mono`: no colour but one grey for faint text; the
+focus, the alerts and the key chips are drawn with bold, dim and reverse video. The themes colour the deck only; what runs inside a
 pane keeps its own colours.
 
 The sidebar needs a terminal at least 84 columns wide; below that it hides itself and the
-panes get the whole width (the header and footer still show who needs you).
+panes get the whole width (the tabs and the footer still show who needs you).
 
 ### Try it without any agent
 

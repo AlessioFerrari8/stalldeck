@@ -140,9 +140,24 @@ more).
 
 `ui::layout(area, deck)` returns `Frames`: the header row, the footer row, the sidebar (only
 when the width is at least 84 columns and it is not hidden), the cards, and the rectangle of
-every visible pane. It is a pure function of the area and the deck, so the mouse handler
-calls the same code to find what was clicked.
+every visible pane, and the header tabs. It is a pure function of the area and the deck, so
+the mouse handler calls the same code to find what was clicked.
 
+- **The header** is a bar on the `surface` tone: the brand, one tab per pane
+  (` {n} {mark} {project} `, the project clipped to 12 characters), and on the right `▲ N`
+  while some agents need you, then cost, tokens and the local time. The focused tab is a label
+  in its agent's colour, a tab that needs you is amber and bold, the others are muted with a
+  coloured mark. `tab_labels(tabs, width)` decides what fits: full labels, then without the
+  project, then the number only, and after that tabs are hidden from the end behind a `+K`
+  (the focused one never is). Every mark is one cell, so `layout` can run it with a
+  placeholder mark and get the same widths `render` draws with; that is how a click finds its
+  tab. With no pane the header says `0 panes`.
+- **The footer** starts with the mode as a label (`NORMAL`, `PREFIX` in amber, `SCROLL` in
+  green, `ZOOM` in the focused agent's colour) and lists the keys of that mode as chips. Each
+  hint carries a priority; `fit_hints` drops the lowest (the rightmost first) until the rest
+  fit, keeping their order. An alert or error replaces the row for eight seconds as an amber
+  bar, with a `Ctrl-] ␣ jump` chip while some pane waits; in the prefix and scroll modes the
+  keys win over the alert.
 - **Cards** have a column of padding inside each side. An agent's card is six rows (a border
   around four lines: status, project, context gauge, cost and sparkline; the model and the
   session's age sit in the top border), a shell's is four (running or exited with its code;
@@ -154,7 +169,11 @@ calls the same code to find what was clicked.
   `permission:` label before it is cut.
 - **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
   are `ceil(sqrt(n))`, rows are `ceil(n / cols)`, and the last row holds the remainder
-  (four panes make 2×2, three make 2+1, five make 3+2).
+  (four panes make 2×2, three make 2+1, five make 3+2). `Deck::zoom` shows the focused pane
+  alone while the grid stays on; as in the single view, the hidden panes keep their size
+  until they are shown again.
+- **The welcome screen** (no pane yet) lists the four kinds with a tick for the ones found on
+  `PATH`, and the directory the deck started in.
 - **A pane's cells** come from `vt100::Screen`. `ui/pane.rs` copies each cell's text and
   style into the ratatui buffer, skips the continuation cell of a wide character so that
   later cells stay aligned, and returns the cursor position for the focused pane.
@@ -177,7 +196,9 @@ calls the same code to find what was clicked.
 **Theme.** `ui::theme::Theme` holds every colour the deck draws with (ink, muted, faint,
 surface, surface_hi, good, warn, bad, on_accent, brand, one accent per agent) and a `mono`
 flag. `--theme` (or `$STALLDECK_THEME`) picks one of four palettes: ember, mocha, nord,
-mono; `NO_COLOR` forces mono. `main` works out the colour depth (`--color`, or
+mono; `NO_COLOR` forces mono. crossterm also reads `NO_COLOR` and would then print every
+colour change as an empty `ESC [ m`, which resets reverse video and bold as well, so `main`
+switches that filter off: mono already chooses what to send. `main` works out the colour depth (`--color`, or
 `detect_depth($COLORTERM, $TERM)`: truecolor, 256 or 16) and calls `theme::init` once,
 before the terminal opens. `Theme::build` converts the palette right there: 24-bit colours
 stay as they are, at 256 they become the nearest entry of the 6×6×6 cube or the grey ramp,
@@ -204,6 +225,18 @@ paste draws once.
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
 
+`Space` (or `a`) after the prefix calls `Deck::focus_waiting`: the candidates are the panes
+whose session needs you (status rank 0) or is rate-limited (rank 1), ordered by rank, then by
+how long they have waited, then by index. `next_waiting(cands, focus)` is a pure function:
+from the focused candidate it moves to the next one, round again at the end; from anywhere
+else to the first. With no candidate the footer says `nobody is waiting`. `Enter` toggles
+`zoom` in the grid; `z` leaves the grid and the zoom together.
+
+`Deck::new` reads `PATH` once and keeps `available: [bool; 4]`, one per `Kind::ALL`
+(`on_path`: an existing file with an execute bit, in one of the directories); a shell is
+always available. Picking a kind that is not there flashes `{kind} is not on PATH` instead of
+asking for a directory.
+
 The default prefix is `Ctrl-]` (byte `0x1d`). crossterm reports the bytes `0x1c`–`0x1f` as
 `Ctrl+4` to `Ctrl+7`, which `Prefix::matches` knows. `--prefix` accepts `ctrl-b`, `C-a`,
 `^a`.
@@ -214,7 +247,7 @@ use `SS3` while the program has application cursor mode on, Alt prefixes `ESC`, 
 wraps the text after removing any `ESC [ 2 0 1 ~` inside it, so pasted text cannot end the
 paste early.
 
-The mouse is the deck's: a click on a card or a pane focuses it, the wheel scrolls the pane
+The mouse is the deck's: a click on a tab, a card or a pane focuses it, the wheel scrolls the pane
 under the pointer by three lines. Mouse events are not forwarded to the programs, which is
 why selecting text needs Shift.
 
@@ -252,8 +285,9 @@ protocol, inline images, the clipboard escape (OSC 52).
 
 ## Testing
 
-- Unit tests next to the code: key encoding, matching, the deck's state machine, layout and
-  card heights, theme (depth detection, the 256-colour fallback, gauge, sparkline), the
+- Unit tests next to the code: key encoding, matching, the deck's state machine (including the
+  jump to waiting panes, the zoom and the agents on `PATH`), layout and card heights, the
+  header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge, sparkline), the
   cards, the help's alignment and the dimmed backdrop.
 - `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
   terminal queries, a missing program, and a 240 KB write into a program that is not reading,
@@ -263,7 +297,8 @@ protocol, inline images, the clipboard escape (OSC 52).
   test may start a real `claude`, `gemini` or `codex` (it would use the user's account).
 - `tests/signals.rs` runs the real binary on a pty, sends it `SIGTERM`, `SIGHUP` and `SIGINT`,
   and checks that it exits and switches off the alternate screen, the mouse and bracketed
-  paste.
+  paste. It also checks that under `NO_COLOR` the output keeps reverse video and never
+  contains an empty SGR.
 - `demo/run.sh` runs the real binary on stand-in agents that write real session files, so
   the sidebar is exercised end to end; `demo/demo.tape` records the GIF in the README.
 
