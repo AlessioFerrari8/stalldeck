@@ -17,7 +17,15 @@ takes you to it.**
 - **Needs you.** Permission prompts and questions turn the card amber, with a desktop
   notification (and the terminal bell) the moment it happens.
 - **Context at a glance.** A gauge per agent: how much of its context window the prompt fills,
-  green, amber, red.
+  green, amber, red. At 85 % and again at 95 % the deck warns once: the footer says so, the
+  bell rings, the alert goes to the log, and the pane's border carries a ` ctx 92% ` badge.
+  The warning re-arms once the context drops under 75 % (after `/compact`).
+- **What each agent is doing.** A line on every card: the request it waits on, or its latest
+  tool call (`✎ Edit server.rs`, `$ Bash cargo test`), or how long it has been idle.
+- **Alert log.** `Ctrl-]` `!` lists every alert of the run with its time; `Enter` takes you to
+  the pane it was about. The header counts the ones you have not seen (`! 2`).
+- **Inspector.** `Ctrl-]` `i` opens everything stalltop knows about the focused agent: tokens
+  by kind, its tools as bars, the files it wrote, its latest events and an hour of activity.
 - **Tokens and cost** per agent and for the whole deck, closed panes included: `Ctrl-]` `$`
   lists every session of the run, and the deck prints that list when it ends.
 - **Restart and resume.** When an agent exits, `Ctrl-]` `r` starts it again in the same slot
@@ -82,6 +90,8 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `R` | the same, resuming the agent's last session: `claude --resume <id>` (or `--continue` when no session was linked), `codex resume <id>` (or `--last`), `gemini --resume latest`; a shell just restarts |
 | `,` | rename the focused pane (24 characters at most; empty brings the project back) |
 | `$` | cost of every session the deck has run, closed panes included |
+| `!` | alert log, newest first: `↑` `↓` to choose, `Enter` focuses the pane it was about, `Esc` closes |
+| `i` | inspect the focused pane: session, tokens by kind, tools, files written, recent events, the last hour of activity (any key closes) |
 | `?` | help |
 | `q` | quit (asks first while anything is still running) |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
@@ -90,7 +100,8 @@ The mouse works too: a click on a tab, a pane or a card focuses it, the wheel sc
 history of the pane under the pointer.
 
 The header has a tab per pane (` 1 ▲ api `: number, status, project), amber when that agent
-needs you, and on the right how many need you, the deck's cost and tokens, and the time. When
+needs you, and on the right the unread alerts (`! N`), how many agents need you, the deck's
+cost and tokens, and the time. When
 the tabs do not fit, they lose the project, then the status, then the last tabs make way for a
 `+N`; the focused one always stays. The footer starts with the mode (`NORMAL`, `PREFIX`,
 `SCROLL`, `ZOOM`, and `EXITED` while the focused program has ended) and shows the keys of
@@ -113,7 +124,7 @@ stalldeck · cost by session (API-equivalent)
 | `--prefix <key>` | the prefix key, default `ctrl-]`; also `ctrl-b`, `C-a`, `^a` |
 | `--interval <ms>` | refresh interval of the stats, default 1000, at least 200 |
 | `--no-notify` | no desktop notifications |
-| `--no-bell` | no terminal bell on alerts |
+| `--no-bell` | no terminal bell on alerts, context warnings included |
 | `--home <dir>` | read agent data from another home directory |
 | `--theme <name>` | colours: `ember` (default), `mocha` (Catppuccin), `nord`, `mono`; also `$STALLDECK_THEME` |
 | `--color <depth>` | `truecolor`, `256` or `16`; detected from `$COLORTERM` and `$TERM` when left out |
@@ -152,8 +163,9 @@ What the card shows comes from the session:
 | | |
 |---|---|
 | Border | the model and the session's age |
-| Status | working, idle, **needs you** (what it waits for), rate-limited, exited |
-| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]`; ticks at 60 % and 85 %, where it turns amber and red |
+| Status | working, idle, **needs you** (for how long), rate-limited (until when), exited |
+| Doing now | the request it waits on, in amber; otherwise its latest tool call with a glyph (`✎` edits, `$` shell, `◔` reads, `⌕` searches, `•` anything else); otherwise `idle since 3m` |
+| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]`; ticks at 60 % and 85 %, where it turns amber and red; `⚠` once the deck has warned about it |
 | Tokens, cost | summed over the session; cost is API-equivalent. A resumed session counts what it cost before the deck too |
 | Sparkline | tokens per minute over the last 12 minutes, the current minute in bold |
 
@@ -191,7 +203,6 @@ Only agents running in this deck raise alerts. The design is in
 
 - macOS (once stalltop can inspect processes without `/proc`).
 - Saving and restoring a layout: which agents, in which directories.
-- A visible warning when a context gauge turns red.
 - The kitty keyboard protocol, for Shift+Enter and friends.
 
 ## Built for Hack Club Stardance

@@ -37,18 +37,19 @@ and each pane's `exited` flag.
 | `keys.rs` | a crossterm `KeyEvent` → the bytes a terminal sends; paste wrapping | yes |
 | `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `vt100` screen, a reader and a writer thread, resize, kill | processes, threads |
 | `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
-| `stats.rs` | the polling thread around stalltop; produces `Update`s | thread |
-| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger | state, spawns panes |
-| `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, status marks, context windows | yes (one `OnceLock`) |
+| `context.rs` | context windows, the fraction in use, the warning level with its hysteresis | yes |
+| `stats.rs` | the polling thread around stalltop; produces `Update`s, finds the pane of each alert | thread (`pane_for` is pure) |
+| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger, the alert log, context warnings | state, spawns panes |
+| `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, bars, status marks, tool glyphs | yes (one `OnceLock`) |
 | `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
 | `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane, rename, costs, quit, help, the empty state; dimmed backdrop and shadow | draws |
+| `ui/overlay.rs` | new pane, rename, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, event loop, mouse, panic hook | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
-`keys`, `link` and `ui/theme` interpret data and are pure functions with unit tests next to
-them. `link` knows nothing about drawing; the UI knows nothing about processes.
+`keys`, `link`, `context` and `ui/theme` interpret data and are pure functions with unit tests
+next to them. `link` knows nothing about drawing; the UI knows nothing about processes.
 
 ## Threads and shared state
 
@@ -144,10 +145,39 @@ and a session that belongs to one pane's process tree is never lent to its neigh
 each alert once per change of state (a session needs you, hit a usage limit, can resume),
 and its first poll only records state, so a session that is already stuck when the deck
 starts stays quiet. Because only linked sessions reach it, agents running outside the deck
-never notify from here. The main thread hands each `Update` to `Deck::absorb`, which keeps
-it, shows the text of its last alert in the footer for eight seconds, and then, for every
-linked pane, stores the session id in `Pane::last_session` (for a later resume) and writes the
-session into the ledger.
+never notify from here (stalltop's `Notifier` sends the desktop notification and rings the
+bell for these, from this thread).
+
+stalltop's alerts name a project, not a pane. The thread keeps the linked sessions as
+`(pane id, session)` pairs, sorted by pane id, and `pane_for(alert, mine)` picks the pane: the
+sessions of that project, preferring the one whose status matches the alert (needs you for a
+needs-you alert, rate-limited for a limit), else the first. Each alert travels as an
+`AlertMsg { pane, level, title, body }`: needs you is `Warn`, a limit `Bad`, can resume `Info`.
+
+The main thread hands each `Update` to `Deck::absorb`, which:
+
+1. passes every `AlertMsg` of the poll to `Deck::alert` (not just the last one): a `LogEntry`
+   with the local time goes into `Deck::log`, `unread` grows (unless the log is open), and the
+   footer shows `title: body` for eight seconds, so the last alert of a poll is the one shown;
+2. keeps the `Update`;
+3. checks every linked pane's context (below);
+4. for every linked pane, stores the session id in `Pane::last_session` (for a later resume)
+   and writes the session into the ledger.
+
+The log keeps the last 100 alerts (`LOG_CAP`). Flashes that are not alerts (a pane that could
+not start, `nobody is waiting`, `still running`) stay out of it.
+
+**Context warnings.** `context::fraction(kind, session)` is `context_tokens` over
+`context_window(kind, model)`. `context::level(prev, frac)` is pure: 2 from 95 %, 1 from 85 %,
+0 below; a level that was reached holds while the fraction stays at 75 % or more and never
+steps down above that line, so a context that wobbles around a threshold warns once. The deck
+keeps the level of every session in `ctx_levels` (by `Session::key()`); when a poll's level is
+higher than the stored one it raises an alert (`Warn` at 1, `Bad` at 2) titled
+`{n} {kind} · {name}` with `context about 92% — consider /compact`, and sets `pending_bell`
+when `bell` is on (`--no-bell` turns it off). The new level is stored every time, so a drop
+under 75 % (a `/compact`) re-arms both warnings. The main loop rings `BEL` after the frame in
+which `pending_bell` was set, and clears it. stalltop's own alerts never set it: its
+`Notifier` has already rung for them.
 
 **The ledger.** `Deck::ledger` maps `Session::key()` to a `LedgerEntry` (kind, project,
 name, model, cost, tokens, first and last seen). An entry is replaced on every poll, never
@@ -186,15 +216,21 @@ the mouse handler calls the same code to find what was clicked.
   fit, keeping their order. An alert or error replaces the row for eight seconds as an amber
   bar, with a `Ctrl-] ␣ jump` chip while some pane waits; in the prefix and scroll modes the
   keys win over the alert.
-- **Cards** have a column of padding inside each side. An agent's card is six rows (a border
-  around four lines: status, project, context gauge, cost and sparkline; the model and the
-  session's age sit in the top border), a shell's is four (running or exited with its code;
-  project and window title or directory). While the full heights add up to more than the
-  sidebar, every card is three rows (a border around one line: mark, project, context %). If
-  some still do not fit, the last sidebar row says `+N more` and no card is drawn over it.
-  A status with a detail (needs you, rate-limited) gives the detail the second line and moves
-  the project up next to the status; the detail loses its `· waiting …` tail and its
-  `permission:` label before it is cut.
+- **Cards** have a column of padding inside each side. An agent's card is seven rows (a border
+  around five lines: status, project, doing now, context gauge, cost and sparkline; the model
+  and the session's age sit in the top border), a shell's is four (running or exited with its
+  code; project and window title or directory). While the full heights add up to more than
+  the sidebar, every card is three rows (a border around one line: mark, project, context %).
+  If some still do not fit, the last sidebar row says `+N more` and no card is drawn over it.
+  The status line of an agent that needs you says for how long (`needs you · waiting 2m10s`),
+  of a rate-limited one until when. The **doing now** line shows what a waiting agent asks
+  for, in amber (losing its `permission:` label before it is cut); otherwise the text of the
+  latest `Tool` event of the session (`last_tool` when there is none) after a glyph from
+  `theme::tool_glyph`: `✎` edits, `$` shell, `◔` reads, `⌕` searches, `•` for every other
+  name, which covers Gemini CLI and Codex; with no tool yet, `thinking…` while working and
+  `idle since 3m` otherwise. Once the deck has warned about a context, its percentage is bold
+  red with a `⚠` (`Info::context_alarm`: the deck's level, or what the fraction says before
+  the first poll).
 - **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
   are `ceil(sqrt(n))`, rows are `ceil(n / cols)`, and the last row holds the remainder
   (four panes make 2×2, three make 2+1, five make 3+2). `Deck::zoom` shows the focused pane
@@ -216,14 +252,29 @@ the mouse handler calls the same code to find what was clicked.
 - **Focus and alerts.** The focused pane and card carry their title as a coloured label and a
   border in the agent's colour; the others have a dim border and a muted title. A pane that
   needs you pulses its border amber and shows ` ▲ NEEDS YOU ` as a label on the right
-  (` ◼ LIMITED ` in red when rate-limited); its card pulses with it.
+  (` ◼ LIMITED ` in red when rate-limited); its card pulses with it. From 85 % of the context
+  the bottom border carries ` ctx 92% ` on the left, as a label in the gauge's colour; the
+  scrollback or exit note on the right wins when both do not fit.
 - **Dialogs** dim everything under them (`dim_backdrop`), then draw a rounded box with a
   padding of one cell and a one-cell shadow. The help lists its keys by section, with every
   key chip as wide as the widest, so the descriptions form one column; on a short screen its
   blank lines go first, then the keys of the scroll mode (the footer shows them while
-  scrolling). The costs dialog is a table with aligned columns (agent, name or project,
+  scrolling) and the mouse line. The costs dialog is a table with aligned columns (agent, name or project,
   model, tokens, cost) and a bold total; when it does not fit, the oldest rows give way to an
   `… N earlier` line.
+- **The alert log** (`Mode::Log`) is a dialog at most 90×20: `HH:MM:SS ● title  body`, newest
+  first, the dot in the level's colour and the selected row on `surface_hi`; it grows with the
+  log and scrolls to keep the selection in view. With nothing logged it says `nothing yet`.
+- **The inspector** (`Mode::Inspect`) is a dialog at most 100×30 titled with the pane's
+  number, kind and name, in two columns when there are 70 cells for them: Session (id, model,
+  start, last activity), Tokens (input, output, cache read, cache write 5m+1h, cost) and Recent
+  (the last eight events) on the left; Tools (the eight most used, with `theme::hbar` bars
+  scaled to the largest), Files (up to ten written files, relative to the session's directory)
+  and Activity (`spark` of the sixty minutes with the peak) on the right. A pane without a
+  session shows its pid and directory (and a shell its state and exit code). On a short
+  screen the end of each column is cut.
+- **The header** shows `! N` in amber, before the rest of its right end, while alerts are
+  unread; opening the log clears it.
 - **An exited pane** says so in its bottom border, with the keys that deal with it:
   ` exited (code N) · r restart · R resume · x close ` (no `R` for a shell).
 
@@ -255,8 +306,12 @@ paste draws once.
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `Rename`, `Costs`, `ConfirmQuit` and `Help`. `Rename` edits a line like `NewDir`
-(a paste loses its line breaks); `Costs` and `Help` close on any key. In `Normal` every key goes to the focused pane, except
+`NewDir`, `Rename`, `Costs`, `Log { sel }`, `Inspect`, `ConfirmQuit` and `Help`. `Rename`
+edits a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
+close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; `↑` `↓`
+(or `k` `j`) move, `Enter` focuses the pane whose id the entry carries if that pane is still
+open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close. `i` opens
+`Inspect` when there is a pane. In `Normal` every key goes to the focused pane, except
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
 
@@ -321,10 +376,12 @@ protocol, inline images, the clipboard escape (OSC 52).
 ## Testing
 
 - Unit tests next to the code: key encoding, matching, the deck's state machine (including the
-  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename and the ledger, fed
-  through `Deck::absorb` with hand-made `Update`s), the spec parser in `main.rs`, layout and card heights, the
-  header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge, sparkline), the
-  cards, the help's alignment and the dimmed backdrop.
+  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, the ledger, the
+  alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s),
+  the context levels, `pane_for`, the spec parser in `main.rs`, layout and card heights, the
+  header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge,
+  sparkline, bars, tool glyphs), the cards and their doing-now line, the context badge, the
+  help's alignment and the dimmed backdrop.
 - `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
   terminal queries, a missing program, and a 240 KB write into a program that is not reading,
   which has to return at once and arrive intact once the program reads.
