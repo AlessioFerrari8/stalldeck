@@ -403,10 +403,10 @@ fn quitting_says_the_layout_is_kept() {
     let mut d = deck();
     d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
     d.mode = stalldeck::app::Mode::ConfirmQuit;
-    assert!(!screen(&mut d, 80, 24).contains("layout saved"));
+    assert!(!screen(&mut d, 80, 24).contains("layout is kept"));
     d.layouts_dir = Some(PathBuf::from("/tmp/layouts"));
     let text = screen(&mut d, 80, 24);
-    assert!(text.contains("layout saved to last"), "{text}");
+    assert!(text.contains("the layout is kept · reopen it with --last"), "{text}");
     d.mode = stalldeck::app::Mode::SaveLayout { input: "work".into() };
     let text = screen(&mut d, 80, 24);
     assert!(

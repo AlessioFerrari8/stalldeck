@@ -434,7 +434,8 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
         }
     }
     footer(f, frames.footer, deck);
-    overlay::render(f, f.area(), deck, &infos, now);
+    // The footer stays bright under a dialog: it lists the dialog's keys.
+    overlay::render(f, f.area(), frames.footer, deck, &infos, now);
     if let Some(c) = cursor {
         f.set_cursor_position(c);
     }
@@ -573,6 +574,36 @@ const HINTS_SCROLL: &[Hint] = &[
     ("Esc", "back", 9),
 ];
 
+const HINTS_NEW_KIND: &[Hint] = &[("c g x s", "start", 9), ("Esc", "cancel", 9)];
+const HINTS_NEW_DIR: &[Hint] = &[
+    ("⏎", "open", 9),
+    ("tab", "complete", 8),
+    ("↑↓", "recent", 7),
+    ("^W", "drop a folder", 5),
+    ("Esc", "cancel", 9),
+];
+const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
+const HINTS_QUIT: &[Hint] = &[("y", "quit", 9), ("n", "stay", 9)];
+const HINTS_ANY_KEY: &[Hint] = &[("any key", "close", 9)];
+
+/// While a dialog is open it takes every key, so the footer names the dialog and lists its
+/// own keys, without the prefix. None outside a dialog.
+fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
+    Some(match mode {
+        Mode::Normal | Mode::Prefix | Mode::Scroll => return None,
+        Mode::NewKind => (" NEW PANE ", HINTS_NEW_KIND),
+        Mode::NewDir { .. } => (" NEW PANE ", HINTS_NEW_DIR),
+        Mode::Rename { .. } => (" RENAME ", HINTS_TYPE_NAME),
+        Mode::SaveLayout { .. } => (" SAVE ", HINTS_TYPE_NAME),
+        Mode::Log { .. } => (" LOG ", HINTS_LOG),
+        Mode::ConfirmQuit => (" QUIT ", HINTS_QUIT),
+        Mode::Costs => (" COSTS ", HINTS_ANY_KEY),
+        Mode::Inspect => (" INSPECT ", HINTS_ANY_KEY),
+        Mode::Help => (" HELP ", HINTS_ANY_KEY),
+    })
+}
+
 /// Cells a hint takes: the chip (the key with a space each side), a space, the action, and
 /// three spaces before the next.
 fn hint_width(h: &Hint) -> usize {
@@ -635,6 +666,13 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
             spans.push(Span::styled(" jump ", style));
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+        return;
+    }
+    if let Some((label, hints)) = dialog_footer(&deck.mode) {
+        let mut spans = vec![Span::styled(label, theme::label(t.brand)), Span::raw(" ")];
+        let used = spans_width(&spans);
+        spans.extend(hint_spans(&fit_hints(hints, width.saturating_sub(used))));
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
     let (label, label_style, hints): (&str, Style, &[Hint]) = match deck.mode {
@@ -786,6 +824,41 @@ mod tests {
         assert_eq!(all.into_iter().copied().collect::<Vec<_>>(), HINTS_PREFIX);
         let order: Vec<_> = HINTS_PREFIX.iter().filter(|h| fit.contains(h)).collect();
         assert_eq!(order, fit, "the order is the original one");
+    }
+
+    fn footer_text(deck: &Deck, w: u16) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 1)).unwrap();
+        t.draw(|f| footer(f, f.area(), deck)).unwrap();
+        let buf = t.backend().buffer();
+        (0..w).map(|x| buf[(x, 0)].symbol()).collect()
+    }
+
+    #[test]
+    fn a_dialog_puts_its_own_keys_in_the_footer() {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stats = crate::stats::start(
+            crate::stats::Options {
+                home: Some("/nonexistent".into()),
+                desktop: false,
+                bell: false,
+                interval: std::time::Duration::from_secs(3600),
+            },
+            dirty.clone(),
+        );
+        let mut deck = Deck::new(crate::app::Prefix(']'), stats, dirty, "/tmp".into());
+        assert!(footer_text(&deck, 80).contains("NORMAL"));
+        deck.mode = Mode::Log { sel: 0 };
+        let log = footer_text(&deck, 80);
+        assert!(log.contains("LOG") && log.contains("go to pane"), "{log}");
+        assert!(
+            !log.contains("NORMAL") && !log.contains("then"),
+            "no prefix keys: {log}"
+        );
+        deck.mode = Mode::ConfirmQuit;
+        assert!(footer_text(&deck, 80).contains("QUIT"));
+        for mode in [Mode::Normal, Mode::Prefix, Mode::Scroll] {
+            assert!(dialog_footer(&mode).is_none(), "{mode:?}");
+        }
     }
 
     #[test]

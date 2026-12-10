@@ -65,14 +65,24 @@ fn kind_line(kind: Kind, available: bool) -> Line<'static> {
     ])
 }
 
-/// Fades everything under a dialog, so the dialog is what the eye finds.
-fn dim_backdrop(buf: &mut Buffer, area: Rect) {
-    let faint = theme::t().faint;
+/// Fades everything under a dialog but `keep`, so the dialog is what the eye finds. Text
+/// turns faint, and coloured labels (a focused tab, a pane title, `NEEDS YOU`) lose their
+/// background to the background tone and their reverse video, so no bright block is left to
+/// compete with the dialog.
+fn dim_backdrop(buf: &mut Buffer, area: Rect, keep: Rect) {
+    let t = theme::t();
     let area = area.intersection(buf.area);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
+            if keep.contains(ratatui::layout::Position::new(x, y)) {
+                continue;
+            }
             let cell = &mut buf[(x, y)];
-            cell.set_fg(faint);
+            cell.set_fg(t.faint);
+            if cell.bg != Color::Reset {
+                cell.set_bg(t.surface);
+            }
+            cell.modifier.remove(Modifier::REVERSED);
             cell.modifier.insert(Modifier::DIM);
         }
     }
@@ -111,9 +121,11 @@ fn dialog(f: &mut Frame, area: Rect, w: u16, h: u16, border: Color, title: &str)
     inner
 }
 
-pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>) {
+/// Draws the open dialog, if any, over `area`, fading what is under it except `keep` (the
+/// footer, which lists the dialog's keys; a dialog that needs its row still covers it).
+pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>) {
     if !matches!(deck.mode, Mode::Normal | Mode::Prefix | Mode::Scroll) {
-        dim_backdrop(f.buffer_mut(), area);
+        dim_backdrop(f.buffer_mut(), area, keep);
     }
     let t = theme::t();
     match &deck.mode {
@@ -245,7 +257,7 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateT
             ))];
             if deck.layouts_dir.is_some() {
                 lines.push(Line::from(Span::styled(
-                    "layout saved to last · reopen with --last",
+                    "the layout is kept · reopen it with --last",
                     theme::faint(),
                 )));
             }
@@ -726,7 +738,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         Line::from(vec![
             Span::styled("Press ", theme::muted()),
             key(&p),
-            Span::styled(", then:", theme::muted()),
+            Span::styled(" first, then the key:", theme::muted()),
         ]),
         Line::raw(""),
     ];
@@ -826,14 +838,27 @@ mod tests {
 
     #[test]
     fn the_backdrop_is_dimmed() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
-        dim_backdrop(&mut buf, Rect::new(0, 0, 4, 2));
+        let t = theme::t();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 3));
+        // A coloured label on the first row, as a focused tab draws it.
+        buf[(1, 0)].set_style(
+            Style::new()
+                .fg(t.on_accent)
+                .bg(t.claude)
+                .add_modifier(Modifier::REVERSED),
+        );
+        let footer = Rect::new(0, 2, 4, 1);
+        dim_backdrop(&mut buf, Rect::new(0, 0, 4, 3), footer);
         for y in 0..2 {
             for x in 0..4 {
                 assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
-                assert_eq!(buf[(x, y)].fg, theme::t().faint);
+                assert_eq!(buf[(x, y)].fg, t.faint);
             }
         }
+        assert_eq!(buf[(0, 0)].bg, Color::Reset, "no background where there was none");
+        assert_eq!(buf[(1, 0)].bg, t.surface, "a label loses its colour");
+        assert!(!buf[(1, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(0, 2)].modifier.contains(Modifier::DIM), "the footer stays bright");
     }
 
     /// Column of `needle` on the first row of `rows` that contains it.
@@ -859,7 +884,8 @@ mod tests {
 
     fn rows(deck: &Deck, w: u16, h: u16) -> Vec<String> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, f.area(), deck, &[], chrono::Utc::now())).unwrap();
+        t.draw(|f| render(f, f.area(), Rect::default(), deck, &[], chrono::Utc::now()))
+            .unwrap();
         let buf = t.backend().buffer();
         (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
@@ -895,6 +921,8 @@ mod tests {
             "cost of every session",
             "save the layout",
             "Everything else",
+            // No comma after the prefix chip: `,` is a key of its own (rename).
+            "first, then the key:",
         ] {
             assert!(text.contains(needle), "`{needle}` missing:\n{text}");
         }
