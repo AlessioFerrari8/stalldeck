@@ -25,6 +25,10 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Runs the deck on a pty, sends it `signal` once it is drawing and returns what it printed.
 fn printed_until_killed_by(signal: &str) -> Vec<u8> {
+    printed_with_env_until_killed_by(&[], signal)
+}
+
+fn printed_with_env_until_killed_by(env: &[(&str, &str)], signal: &str) -> Vec<u8> {
     let pty = native_pty_system()
         .openpty(PtySize {
             rows: 30,
@@ -36,6 +40,9 @@ fn printed_until_killed_by(signal: &str) -> Vec<u8> {
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
     cmd.args(["--no-notify", "--no-bell", "--home", "/nonexistent"]);
     cmd.env("TERM", "xterm-256color");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let mut child = pty.slave.spawn_command(cmd).unwrap();
     drop(pty.slave);
 
@@ -105,4 +112,16 @@ fn sighup_restores_the_terminal() {
 #[test]
 fn sigint_restores_the_terminal() {
     assert_terminal_restored("INT");
+}
+
+/// With colours switched off by crossterm, a colour change would still print an empty SGR
+/// (`ESC [ m`), which resets every attribute, so the reverse-video chips of the mono theme
+/// would lose their reverse.
+#[test]
+fn no_color_keeps_reverse_video() {
+    let out = printed_with_env_until_killed_by(&[("NO_COLOR", "1")], "TERM");
+    let text = String::from_utf8_lossy(&out);
+    assert!(has(&out, b"\x1b[7m"), "no reverse video: {text:?}");
+    assert!(!has(&out, b"\x1b[m"), "an empty SGR resets the attributes: {text:?}");
+    assert!(!has(&out, b"\x1b[;m"), "an empty SGR resets the attributes: {text:?}");
 }

@@ -130,6 +130,10 @@ fn main() -> Result<()> {
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
+    // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
+    // resets bold and reverse video too. NO_COLOR has already chosen the mono theme, which
+    // draws with attributes, so the colour codes it still sends must go through as they are.
+    crossterm::style::Colored::set_ansi_color_disabled(false);
 
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
