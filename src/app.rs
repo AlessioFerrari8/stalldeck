@@ -4,10 +4,12 @@ use crate::keys;
 use crate::link::PaneKey;
 use crate::pty::{Kind, Pane};
 use crate::stats::{Stats, Update};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use stalltop::model::{Session, Status};
+use stalltop::ui::format as fmt;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use std::time::{Duration, Instant};
 
 /// How long an alert or error stays in the footer.
 const FLASH_FOR: Duration = Duration::from_secs(8);
+/// The longest name a pane can be given.
+pub const NAME_MAX: usize = 24;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -32,8 +36,39 @@ pub enum Mode {
         kind: Kind,
         input: String,
     },
+    /// Typing a new name for the focused pane.
+    Rename {
+        input: String,
+    },
+    /// The cost of every session seen so far.
+    Costs,
     ConfirmQuit,
     Help,
+}
+
+/// What a session cost, as last seen. Kept after its pane is closed, so the deck can say what
+/// the whole run cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerEntry {
+    pub kind: Kind,
+    pub project: String,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    /// API-equivalent; `None` when a model has no known price.
+    pub cost: Option<f64>,
+    pub tokens: u64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+impl LedgerEntry {
+    /// The pane's name with the project in brackets, or the project alone.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) if *n != self.project => format!("{n} ({})", self.project),
+            _ => self.project.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +142,8 @@ pub struct Deck {
     /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
     /// start; a shell is always available.
     pub available: [bool; 4],
+    /// Every session linked to a pane so far, by `Session::key()`, with its latest numbers.
+    pub ledger: BTreeMap<String, LedgerEntry>,
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -129,6 +166,7 @@ impl Deck {
             launch_cwd,
             pane_size: (24, 80),
             available,
+            ledger: BTreeMap::new(),
             stats,
             dirty,
             next_id: 1,
@@ -175,6 +213,53 @@ impl Deck {
         }
     }
 
+    /// Starts pane `i`'s program again in the same slot, kind and directory, under a new id.
+    /// With `resume` the agent is asked to continue its last session. The old pane is
+    /// dropped, which kills what is left of its program; its name and last session stay.
+    fn respawn(&mut self, i: usize, resume: bool) -> Result<()> {
+        let old = self.panes.get(i).context("no pane to restart")?;
+        let kind = old.kind;
+        let args = if resume {
+            kind.resume_args(old.last_session.as_deref())
+        } else {
+            Vec::new()
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut pane = Pane::spawn_command(
+            self.next_id,
+            kind,
+            kind.program(),
+            &args,
+            &old.cwd,
+            self.pane_size,
+            self.dirty.clone(),
+        )?;
+        pane.name = old.name.clone();
+        pane.last_session = old.last_session.clone();
+        self.next_id += 1;
+        self.panes[i] = pane;
+        self.focus = i;
+        self.publish_panes();
+        Ok(())
+    }
+
+    /// `r` and `R`: restarts the focused pane once its program has exited. A pane that still
+    /// runs is left alone: closing it is `x`, never a side effect.
+    fn restart_focused(&mut self, resume: bool) {
+        let Some(pane) = self.panes.get(self.focus) else {
+            self.flash("no pane to restart");
+            return;
+        };
+        if !pane.exited() {
+            self.flash(format!("still running · {} x closes it", self.prefix.label()));
+            return;
+        }
+        let resume = resume && pane.kind != Kind::Shell;
+        if let Err(e) = self.respawn(self.focus, resume) {
+            self.flash(format!("{e:#}"));
+        }
+    }
+
     pub fn focus_index(&mut self, i: usize) {
         if i < self.panes.len() {
             self.focus = i;
@@ -209,13 +294,116 @@ impl Deck {
     pub fn poll_stats(&mut self) -> bool {
         let mut changed = false;
         while let Ok(update) = self.stats.rx.try_recv() {
-            if let Some((title, body)) = update.alerts.last() {
-                self.flash = Some((format!("{title}: {body}"), Instant::now()));
-            }
-            self.update = Some(update);
+            self.absorb(update);
             changed = true;
         }
         changed
+    }
+
+    /// Takes one poll: its last alert goes to the footer, every linked pane remembers its
+    /// session, and the ledger gets the latest numbers of each linked session. A ledger entry
+    /// is replaced, never added to, since a session's numbers already count everything it
+    /// did.
+    pub fn absorb(&mut self, update: Update) {
+        if let Some((title, body)) = update.alerts.last() {
+            self.flash = Some((format!("{title}: {body}"), Instant::now()));
+        }
+        let at = update.snapshot.at;
+        self.update = Some(update);
+        // `session` borrows `self.update`: collect first, then write.
+        let linked: Vec<(usize, Session)> = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| self.session(p).map(|s| (i, s.clone())))
+            .collect();
+        for (i, s) in linked {
+            let pane = &mut self.panes[i];
+            pane.last_session = Some(s.id.clone());
+            let first_seen = self.ledger.get(&s.key()).map_or(at, |e| e.first_seen);
+            self.ledger.insert(
+                s.key(),
+                LedgerEntry {
+                    kind: pane.kind,
+                    project: s.project.clone(),
+                    name: pane.name.clone(),
+                    model: s.model.clone(),
+                    cost: s.cost_usd,
+                    tokens: s.tokens.total(),
+                    first_seen,
+                    last_seen: at,
+                },
+            );
+        }
+    }
+
+    /// The ledger's entries in the order their sessions were first seen.
+    pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
+        let mut rows: Vec<&LedgerEntry> = self.ledger.values().collect();
+        rows.sort_by_key(|e| e.first_seen);
+        rows
+    }
+
+    /// The ledger as text, one aligned line per session (agent, project, model, tokens, cost)
+    /// and a total line; empty when no session was ever linked. Printed when the deck ends.
+    pub fn summary(&self) -> Vec<String> {
+        let rows = self.ledger_rows();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut table: Vec<[String; 5]> = rows
+            .iter()
+            .map(|e| {
+                [
+                    e.kind.label().to_string(),
+                    e.label(),
+                    fmt::model(e.model.as_deref()),
+                    format!("{} tok", fmt::tokens(e.tokens)),
+                    fmt::cost(e.cost),
+                ]
+            })
+            .collect();
+        let (cost, tokens) = self.totals();
+        let sessions = if rows.len() == 1 { "session" } else { "sessions" };
+        table.push([
+            "total".into(),
+            format!("{} {sessions}", rows.len()),
+            String::new(),
+            format!("{} tok", fmt::tokens(tokens)),
+            fmt::cost(Some(cost)),
+        ]);
+        let width = |c: usize| table.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+        let w: Vec<usize> = (0..5).map(width).collect();
+        table
+            .iter()
+            .map(|r| {
+                format!(
+                    "{:<a$}  {:<b$}  {:<c$}  {:>d$}  {:>e$}",
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    a = w[0],
+                    b = w[1],
+                    c = w[2],
+                    d = w[3],
+                    e = w[4]
+                )
+                .trim_end()
+                .to_string()
+            })
+            .collect()
+    }
+
+    /// The pane ids the stats thread is matching.
+    #[cfg(test)]
+    pub(crate) fn published_ids(&self) -> Vec<u64> {
+        self.stats
+            .panes
+            .lock()
+            .map(|k| k.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
     }
 
     pub fn session(&self, pane: &Pane) -> Option<&Session> {
@@ -260,15 +448,12 @@ impl Deck {
         }
     }
 
-    /// Cost and tokens of the sessions running in this deck. The cost leaves out
-    /// sessions whose model has no known price.
+    /// Cost and tokens of every session this deck has run, closed panes included. The cost
+    /// leaves out sessions whose model has no known price.
     pub fn totals(&self) -> (f64, u64) {
-        self.panes
-            .iter()
-            .filter_map(|p| self.session(p))
-            .fold((0.0, 0), |(cost, tokens), s| {
-                (cost + s.cost_usd.unwrap_or(0.0), tokens + s.tokens.total())
-            })
+        self.ledger.values().fold((0.0, 0), |(cost, tokens), e| {
+            (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
+        })
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
@@ -335,6 +520,27 @@ impl Deck {
                 }
                 Action::None
             }
+            Mode::Rename { mut input } => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        if let Some(p) = self.panes.get_mut(self.focus) {
+                            p.name = clean_name(&input);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.mode = Mode::Rename { input };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+                        input.push(c);
+                        self.mode = Mode::Rename { input };
+                    }
+                    _ => {}
+                }
+                Action::None
+            }
             Mode::ConfirmQuit => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::Quit,
                 _ => {
@@ -342,7 +548,7 @@ impl Deck {
                     Action::None
                 }
             },
-            Mode::Help => {
+            Mode::Help | Mode::Costs => {
                 self.mode = Mode::Normal;
                 Action::None
             }
@@ -366,6 +572,16 @@ impl Deck {
                 self.focus_next(-1)
             }
             KeyCode::Char('x') => self.close_focused(),
+            KeyCode::Char('r') => self.restart_focused(false),
+            KeyCode::Char('R') => self.restart_focused(true),
+            KeyCode::Char(',') => {
+                if let Some(p) = self.panes.get(self.focus) {
+                    self.mode = Mode::Rename {
+                        input: p.name.clone().unwrap_or_default(),
+                    };
+                }
+            }
+            KeyCode::Char('$') => self.mode = Mode::Costs,
             KeyCode::Char(' ') | KeyCode::Char('a') => self.focus_waiting(),
             KeyCode::Char('z') => {
                 self.grid = !self.grid;
@@ -446,6 +662,7 @@ impl Deck {
     pub fn on_paste(&mut self, text: &str) {
         match &mut self.mode {
             Mode::NewDir { input, .. } => input.push_str(text.trim()),
+            Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
                 if let Some(p) = self.panes.get_mut(self.focus) {
@@ -484,6 +701,13 @@ pub fn on_path(program: &str, path: &OsStr) -> bool {
         return executable(Path::new(program));
     }
     std::env::split_paths(path).any(|dir| executable(&dir.join(program)))
+}
+
+/// A pane name as typed: trimmed and cut to `NAME_MAX` characters; `None` when empty, which
+/// shows the project again.
+pub fn clean_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string())
 }
 
 pub fn expand_home(s: &str) -> PathBuf {
@@ -729,6 +953,204 @@ mod tests {
         d.on_key(key('x'));
         assert_eq!(d.mode, Mode::Normal);
         assert!(d.current_flash().is_some_and(|f| f.contains("codex is not on PATH")));
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Two shells; the first one exits with code 3 and is focused.
+    fn deck_with_an_exited_shell() -> Deck {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.focus_index(0);
+        d.panes[0].write(b"exit 3\r");
+        wait_until("the shell to exit", || d.panes[0].exited());
+        d
+    }
+
+    #[test]
+    fn restart_keeps_the_slot() {
+        let mut d = deck_with_an_exited_shell();
+        d.panes[0].name = Some("logs".into());
+        let old = d.panes[0].id;
+        d.on_key(ctrl('b'));
+        d.on_key(key('r'));
+        assert_eq!(d.panes.len(), 2);
+        assert_ne!(d.panes[0].id, old, "a new program gets a new id");
+        assert_eq!(d.panes[0].cwd, Path::new("/tmp"));
+        assert!(!d.panes[0].exited());
+        assert_eq!(d.focus, 0);
+        assert_eq!(d.panes[0].name.as_deref(), Some("logs"), "the name stays");
+        assert_eq!(d.panes[1].cwd, Path::new("/"), "the other pane is untouched");
+    }
+
+    #[test]
+    fn restart_leaves_a_running_pane_alone() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        let id = d.panes[0].id;
+        d.on_key(ctrl('b'));
+        d.on_key(key('r'));
+        assert_eq!(d.panes[0].id, id);
+        assert!(!d.panes[0].exited());
+        assert!(d.current_flash().is_some_and(|f| f.contains("still running")));
+    }
+
+    #[test]
+    fn resume_on_a_shell_is_a_restart() {
+        let mut d = deck_with_an_exited_shell();
+        d.panes[0].last_session = Some("abc".into());
+        let old = d.panes[0].id;
+        d.on_key(ctrl('b'));
+        d.on_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_ne!(d.panes[0].id, old);
+        assert!(!d.panes[0].exited());
+        assert_eq!(d.panes[0].last_session.as_deref(), Some("abc"));
+        assert!(d.current_flash().is_none(), "{:?}", d.current_flash());
+    }
+
+    #[test]
+    fn a_restarted_pane_is_published() {
+        let mut d = deck_with_an_exited_shell();
+        let old = d.panes[0].id;
+        d.on_key(ctrl('b'));
+        d.on_key(key('r'));
+        let ids = d.published_ids();
+        assert!(ids.contains(&d.panes[0].id), "{ids:?}");
+        assert!(!ids.contains(&old), "{ids:?}");
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn rename_sets_and_clears_the_name() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        d.on_key(ctrl('b'));
+        d.on_key(key(','));
+        assert_eq!(d.mode, Mode::Rename { input: String::new() });
+        for c in ['r', 'v', 'w'] {
+            d.on_key(key(c));
+        }
+        d.on_key(enter);
+        assert_eq!(d.panes[0].name.as_deref(), Some("rvw"));
+
+        d.on_key(ctrl('b'));
+        d.on_key(key(','));
+        assert_eq!(d.mode, Mode::Rename { input: "rvw".into() }, "it starts from the name");
+        d.on_key(key('x'));
+        d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(d.panes[0].name.as_deref(), Some("rvw"), "Esc keeps the name");
+
+        d.on_key(ctrl('b'));
+        d.on_key(key(','));
+        for _ in 0..3 {
+            d.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        d.on_key(enter);
+        assert_eq!(d.panes[0].name, None, "empty goes back to the project");
+    }
+
+    #[test]
+    fn names_are_trimmed_and_cut() {
+        assert_eq!(clean_name("  api  "), Some("api".into()));
+        assert_eq!(clean_name("   "), None);
+        assert_eq!(clean_name(&"a".repeat(40)).map(|n| n.chars().count()), Some(NAME_MAX));
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.mode = Mode::Rename { input: "a".into() };
+        d.on_paste("b\nc");
+        assert_eq!(
+            d.mode,
+            Mode::Rename { input: "abc".into() },
+            "a paste has no line breaks"
+        );
+    }
+
+    fn costed_update(pane_id: u64, cost: f64) -> Update {
+        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, TokenUsage, into_session};
+        let now = Utc::now();
+        let mut act = Activity {
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        act.add_usage(
+            now,
+            &TokenUsage {
+                input: 1_000,
+                output: 500,
+                ..Default::default()
+            },
+            Some(cost),
+        );
+        let s = into_session(
+            Agent::Claude,
+            "sess-1",
+            Some(1),
+            Path::new("/tmp/api"),
+            now,
+            Status::Idle,
+            &act,
+            now,
+        );
+        Update {
+            snapshot: Snapshot {
+                at: now,
+                sessions: vec![s],
+                today: DayTotals::default(),
+                providers: vec![],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+        }
+    }
+
+    #[test]
+    fn the_ledger_keeps_the_latest_cost_of_each_session() {
+        let mut d = deck();
+        assert!(d.summary().is_empty());
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        let a = d.panes[0].id;
+        d.absorb(costed_update(a, 1.25));
+        assert_eq!(d.totals().0, 1.25);
+        d.absorb(costed_update(a, 2.0));
+        assert_eq!(d.totals().0, 2.0, "the same session is replaced, not added");
+        assert_eq!(d.ledger.len(), 1);
+        d.close_focused();
+        assert_eq!(d.totals().0, 2.0, "a closed pane still counts");
+        let summary = d.summary();
+        assert!(summary.iter().any(|l| l.contains("$2.00")), "{summary:?}");
+        assert!(summary.last().is_some_and(|l| l.starts_with("total")), "{summary:?}");
+    }
+
+    #[test]
+    fn absorbing_a_poll_remembers_the_session() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.panes[0].name = Some("review".into());
+        d.absorb(costed_update(d.panes[0].id, 1.0));
+        assert_eq!(d.panes[0].last_session.as_deref(), Some("sess-1"));
+        assert_eq!(d.panes[1].last_session, None);
+        let entry = d.ledger.values().next().unwrap();
+        assert_eq!((entry.project.as_str(), entry.name.as_deref()), ("api", Some("review")));
+        assert_eq!(entry.label(), "review (api)");
+    }
+
+    #[test]
+    fn dollar_opens_the_costs_and_any_key_closes_them() {
+        let mut d = deck();
+        d.on_key(ctrl('b'));
+        d.on_key(KeyEvent::new(KeyCode::Char('$'), KeyModifiers::SHIFT));
+        assert_eq!(d.mode, Mode::Costs);
+        d.on_key(key('q'));
+        assert_eq!(d.mode, Mode::Normal);
     }
 
     #[test]

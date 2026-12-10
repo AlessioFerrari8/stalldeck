@@ -53,6 +53,21 @@ impl Kind {
         }
     }
 
+    /// Arguments that start the program again on an earlier session: the one with `id` when
+    /// it is known, otherwise the latest one in the directory. Gemini can only resume its
+    /// latest session (or one by index), and a shell has nothing to resume.
+    pub fn resume_args(self, id: Option<&str>) -> Vec<String> {
+        let args: Vec<&str> = match (self, id) {
+            (Kind::Claude, Some(id)) => vec!["--resume", id],
+            (Kind::Claude, None) => vec!["--continue"],
+            (Kind::Codex, Some(id)) => vec!["resume", id],
+            (Kind::Codex, None) => vec!["resume", "--last"],
+            (Kind::Gemini, _) => vec!["--resume", "latest"],
+            (Kind::Shell, _) => vec![],
+        };
+        args.into_iter().map(String::from).collect()
+    }
+
     pub fn parse(s: &str) -> Option<Kind> {
         match s.to_ascii_lowercase().as_str() {
             "claude" | "c" => Some(Kind::Claude),
@@ -120,6 +135,10 @@ pub struct Pane {
     pub cwd: PathBuf,
     pub spawned_at: DateTime<Utc>,
     pub pid: Option<u32>,
+    /// Name given by the user, shown instead of the project; `None` shows the project.
+    pub name: Option<String>,
+    /// Id of the agent session last linked to this pane, kept for a resume after it exits.
+    pub last_session: Option<String>,
     /// Lines scrolled back from the live screen (0 = live).
     pub scroll: usize,
     parser: Arc<Mutex<vt100::Parser<Callbacks>>>,
@@ -196,6 +215,8 @@ impl Pane {
             cwd: cwd.to_path_buf(),
             spawned_at: Utc::now(),
             pid,
+            name: None,
+            last_session: None,
             scroll: 0,
             parser: parser.clone(),
             title,
@@ -457,6 +478,19 @@ mod tests {
         pane.write(&[0x04]);
         let text = wait_for(&mut pane, "20000");
         assert!(text.contains("20000"), "screen: {text:?}");
+    }
+
+    #[test]
+    fn resume_args_per_kind() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(Kind::Claude.resume_args(Some("abc")), s(&["--resume", "abc"]));
+        assert_eq!(Kind::Claude.resume_args(None), s(&["--continue"]));
+        assert_eq!(Kind::Codex.resume_args(Some("abc")), s(&["resume", "abc"]));
+        assert_eq!(Kind::Codex.resume_args(None), s(&["resume", "--last"]));
+        assert_eq!(Kind::Gemini.resume_args(Some("abc")), s(&["--resume", "latest"]));
+        assert_eq!(Kind::Gemini.resume_args(None), s(&["--resume", "latest"]));
+        assert!(Kind::Shell.resume_args(Some("abc")).is_empty());
+        assert!(Kind::Shell.resume_args(None).is_empty());
     }
 
     #[test]

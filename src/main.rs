@@ -8,7 +8,7 @@ use crossterm::event::{
 use crossterm::execute;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
-use stalldeck::app::{Action, Deck, Prefix};
+use stalldeck::app::{Action, Deck, Prefix, clean_name};
 use stalldeck::pty::Kind;
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`.
-    /// The directory defaults to the current one.
+    /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`, each optionally
+    /// followed by `=name` (`claude:~/api=review`). The directory defaults to the current one.
     specs: Vec<String>,
     /// Key that starts a deck command (Ctrl-] by default), like `ctrl-b`.
     #[arg(long, default_value = "ctrl-]")]
@@ -78,19 +78,25 @@ fn look(args: &Args) -> (Palette, Depth) {
     (palette, depth)
 }
 
-fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf)> {
-    let (name, dir) = match spec.split_once(':') {
-        Some((n, d)) => (n, Some(d)),
+/// `kind[:dir][=name]`. What follows the last `=` is a name only when it holds no `/`, so a
+/// directory with `=` in it still works (`shell:/a=b/c`).
+fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Option<String>)> {
+    let (spec, name) = match spec.rsplit_once('=') {
+        Some((rest, name)) if !name.is_empty() && !name.contains('/') => (rest, clean_name(name)),
+        _ => (spec, None),
+    };
+    let (kind, dir) = match spec.split_once(':') {
+        Some((k, d)) => (k, Some(d)),
         None => (spec, None),
     };
-    let Some(kind) = Kind::parse(name) else {
-        bail!("unknown pane `{name}`: use claude, gemini, codex or shell");
+    let Some(kind) = Kind::parse(kind) else {
+        bail!("unknown pane `{kind}`: use claude, gemini, codex or shell");
     };
     let dir = match dir {
         Some(d) => stalldeck::app::expand_home(d),
         None => cwd.to_path_buf(),
     };
-    Ok((kind, dir))
+    Ok((kind, dir, name))
 }
 
 /// Turns true when a signal asks the deck to end. Raw mode hides Ctrl-C from the kernel, so
@@ -151,9 +157,14 @@ fn main() -> Result<()> {
         size.height.saturating_sub(4).max(2),
         size.width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
     );
-    for (kind, dir) in specs {
-        if let Err(e) = deck.add_pane(kind, &dir) {
-            deck.flash(format!("{e:#}"));
+    for (kind, dir, name) in specs {
+        match deck.add_pane(kind, &dir) {
+            Ok(()) => {
+                if let Some(p) = deck.panes.last_mut() {
+                    p.name = name;
+                }
+            }
+            Err(e) => deck.flash(format!("{e:#}")),
         }
     }
     deck.focus_index(0);
@@ -161,6 +172,14 @@ fn main() -> Result<()> {
     let result = run(&mut terminal, &mut deck, &dirty, &stop);
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
+    // What the run cost, once the screen is back: also after a signal, which ends `run` too.
+    let summary = deck.summary();
+    if !summary.is_empty() {
+        println!("stalldeck · cost by session (API-equivalent)");
+        for line in summary {
+            println!("  {line}");
+        }
+    }
     result
 }
 
@@ -226,4 +245,28 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn specs_take_a_directory_and_a_name() {
+        let cwd = Path::new("/work");
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let spec = |s: &str| parse_spec(s, cwd).unwrap();
+        assert_eq!(
+            spec("claude:~/api=review"),
+            (Kind::Claude, home.join("api"), Some("review".into()))
+        );
+        assert_eq!(
+            spec("shell=logs"),
+            (Kind::Shell, cwd.to_path_buf(), Some("logs".into()))
+        );
+        assert_eq!(spec("shell:/a=b/c"), (Kind::Shell, PathBuf::from("/a=b/c"), None));
+        assert_eq!(spec("codex"), (Kind::Codex, cwd.to_path_buf(), None));
+        assert!(parse_spec("vim=x", cwd).is_err());
+    }
 }
