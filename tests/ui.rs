@@ -77,6 +77,8 @@ fn empty_deck_shows_the_welcome() {
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("Several agents, one terminal"), "{text}");
     assert!(text.contains("0 panes"), "{text}");
+    assert!(text.contains("shell") && text.contains("✓"), "a shell is always found: {text}");
+    assert!(text.contains("started in /tmp"), "{text}");
 }
 
 #[test]

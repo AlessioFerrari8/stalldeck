@@ -5,8 +5,11 @@ use crate::link::PaneKey;
 use crate::pty::{Kind, Pane};
 use crate::stats::{Stats, Update};
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use stalltop::model::{Session, Status};
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -91,6 +94,8 @@ pub struct Deck {
     pub focus: usize,
     /// All panes tiled, instead of only the focused one.
     pub grid: bool,
+    /// In the grid, the focused pane shown alone for a while; `z` or `Enter` tiles again.
+    pub zoom: bool,
     pub sidebar: bool,
     pub mode: Mode,
     pub prefix: Prefix,
@@ -99,6 +104,9 @@ pub struct Deck {
     pub launch_cwd: PathBuf,
     /// Inner size (rows, cols) a new pane starts with; refreshed on every draw.
     pub pane_size: (u16, u16),
+    /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
+    /// start; a shell is always available.
+    pub available: [bool; 4],
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -106,10 +114,13 @@ pub struct Deck {
 
 impl Deck {
     pub fn new(prefix: Prefix, stats: Stats, dirty: Arc<AtomicBool>, launch_cwd: PathBuf) -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let available = Kind::ALL.map(|k| k == Kind::Shell || on_path(&k.program(), &path));
         Self {
             panes: Vec::new(),
             focus: 0,
             grid: false,
+            zoom: false,
             sidebar: true,
             mode: Mode::Normal,
             prefix,
@@ -117,10 +128,19 @@ impl Deck {
             flash: None,
             launch_cwd,
             pane_size: (24, 80),
+            available,
             stats,
             dirty,
             next_id: 1,
         }
+    }
+
+    /// Whether `kind`'s program was found on `PATH`.
+    pub fn available(&self, kind: Kind) -> bool {
+        Kind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .is_some_and(|i| self.available[i])
     }
 
     pub fn flash(&mut self, text: impl Into<String>) {
@@ -213,6 +233,33 @@ impl Deck {
             .count()
     }
 
+    /// Panes whose agent waits: (pane index, status rank, since when). Rank 0 needs you,
+    /// rank 1 hit a usage limit.
+    pub fn waiting(&self) -> Vec<(usize, u8, Option<DateTime<Utc>>)> {
+        self.panes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let s = self.session(p)?;
+                let rank = s.status.rank();
+                let since = match &s.status {
+                    Status::NeedsYou { since, .. } => Some(*since),
+                    _ => None,
+                };
+                (rank <= 1).then_some((i, rank, since))
+            })
+            .collect()
+    }
+
+    /// Focuses the next pane that waits: the one that has needed you longest first, then
+    /// the rate-limited ones, round again from the top.
+    pub fn focus_waiting(&mut self) {
+        match next_waiting(&self.waiting(), self.focus) {
+            Some(i) => self.focus_index(i),
+            None => self.flash("nobody is waiting"),
+        }
+    }
+
     /// Cost and tokens of the sessions running in this deck. The cost leaves out
     /// sessions whose model has no known price.
     pub fn totals(&self) -> (f64, u64) {
@@ -250,6 +297,10 @@ impl Deck {
                 if let KeyCode::Char(c) = key.code
                     && let Some(kind) = Kind::parse(&c.to_string())
                 {
+                    if !self.available(kind) {
+                        self.flash(format!("{} is not on PATH", kind.label()));
+                        return Action::None;
+                    }
                     let dir = self
                         .panes
                         .get(self.focus)
@@ -315,7 +366,18 @@ impl Deck {
                 self.focus_next(-1)
             }
             KeyCode::Char('x') => self.close_focused(),
-            KeyCode::Char('z') => self.grid = !self.grid,
+            KeyCode::Char(' ') | KeyCode::Char('a') => self.focus_waiting(),
+            KeyCode::Char('z') => {
+                self.grid = !self.grid;
+                self.zoom = false;
+            }
+            KeyCode::Enter => {
+                if self.grid {
+                    self.zoom = !self.zoom;
+                } else {
+                    self.flash("zoom works in grid (z)");
+                }
+            }
             KeyCode::Char('s') => self.sidebar = !self.sidebar,
             KeyCode::Char('[') | KeyCode::PageUp => {
                 if !self.panes.is_empty() {
@@ -395,6 +457,33 @@ impl Deck {
             _ => {}
         }
     }
+}
+
+/// Candidates are (pane index, status rank, since when); only ranks 0 (needs you) and 1
+/// (rate-limited) count. They are visited by rank, then oldest first, then by index: from
+/// the focused one to the one after it, round again at the end; from anywhere else, to the
+/// first.
+pub fn next_waiting(cands: &[(usize, u8, Option<DateTime<Utc>>)], focus: usize) -> Option<usize> {
+    let mut order: Vec<_> = cands.iter().filter(|c| c.1 <= 1).collect();
+    order.sort_by_key(|&&(i, rank, since)| (rank, since, i));
+    let next = match order.iter().position(|c| c.0 == focus) {
+        Some(k) => order.get(k + 1).or(order.first()),
+        None => order.first(),
+    };
+    next.map(|c| c.0)
+}
+
+/// Whether `program` is an executable file in one of the directories of `path` (a `PATH`
+/// value). A program given with a `/` is checked where it is.
+pub fn on_path(program: &str, path: &OsStr) -> bool {
+    let executable = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return executable(Path::new(program));
+    }
+    std::env::split_paths(path).any(|dir| executable(&dir.join(program)))
 }
 
 pub fn expand_home(s: &str) -> PathBuf {
@@ -515,6 +604,131 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('q'));
         assert_eq!(d.on_key(key('y')), Action::Quit);
+    }
+
+    fn needs_you_update(pane_id: u64, since: DateTime<Utc>) -> Update {
+        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, into_session};
+        let status = Status::NeedsYou {
+            what: "Bash: ls".into(),
+            since,
+        };
+        let s = into_session(
+            Agent::Claude,
+            "abc",
+            Some(1),
+            Path::new("/tmp"),
+            since,
+            status,
+            &Activity::default(),
+            since,
+        );
+        Update {
+            snapshot: Snapshot {
+                at: since,
+                sessions: vec![s],
+                today: DayTotals::default(),
+                providers: vec![],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+        }
+    }
+
+    #[test]
+    fn next_waiting_goes_oldest_first_then_rate_limited_then_round() {
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        let t1 = Utc::now();
+        let cands = [(0, 1, None), (2, 0, Some(t1)), (3, 0, Some(t0))];
+        assert_eq!(next_waiting(&cands, 5), Some(3));
+        assert_eq!(next_waiting(&cands, 3), Some(2));
+        assert_eq!(
+            next_waiting(&cands, 2),
+            Some(0),
+            "rate-limited after the ones needing you"
+        );
+        assert_eq!(next_waiting(&cands, 0), Some(3));
+        assert_eq!(next_waiting(&[], 0), None);
+    }
+
+    #[test]
+    fn jumping_with_nobody_waiting_says_so() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.focus_waiting();
+        assert_eq!(d.focus, 1);
+        assert!(d.current_flash().is_some_and(|f| f.contains("nobody")));
+    }
+
+    #[test]
+    fn prefix_space_jumps_to_the_pane_that_needs_you() {
+        let mut d = deck();
+        for _ in 0..3 {
+            d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        }
+        d.update = Some(needs_you_update(d.panes[1].id, Utc::now()));
+        assert_eq!(d.focus, 2);
+        d.on_key(ctrl('b'));
+        d.on_key(key(' '));
+        assert_eq!(d.focus, 1);
+        d.focus_index(0);
+        d.on_key(ctrl('b'));
+        d.on_key(key('a'));
+        assert_eq!(d.focus, 1, "a is the same jump");
+    }
+
+    #[test]
+    fn enter_zooms_the_focused_pane_of_the_grid() {
+        let mut d = deck();
+        d.on_key(ctrl('b'));
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!d.zoom, "no zoom outside the grid");
+        assert!(d.current_flash().is_some_and(|f| f.contains("grid")));
+        for _ in 0..3 {
+            d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        }
+        d.focus_index(1);
+        d.grid = true;
+        d.on_key(ctrl('b'));
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(d.zoom);
+        let frames = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
+        assert_eq!(frames.panes.len(), 1);
+        assert_eq!(frames.panes[0].0, 1, "the focused pane fills the body");
+        d.on_key(ctrl('b'));
+        d.on_key(key('z'));
+        assert!(!d.zoom && !d.grid);
+    }
+
+    #[test]
+    fn programs_are_found_on_the_path() {
+        let dir = std::env::temp_dir().join(format!("stalldeck-on-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("fakeagent");
+        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths(["/nonexistent".into(), dir.clone()]).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = on_path("fakeagent", &path);
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let not_executable = on_path("fakeagent", &path);
+        let missing = on_path("otheragent", &path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found);
+        assert!(!not_executable);
+        assert!(!missing);
+    }
+
+    #[test]
+    fn a_kind_that_is_not_installed_cannot_be_started() {
+        let mut d = deck();
+        assert!(d.available(Kind::Shell));
+        d.available[2] = false;
+        assert!(!d.available(Kind::Codex));
+        d.on_key(ctrl('b'));
+        d.on_key(key('n'));
+        d.on_key(key('x'));
+        assert_eq!(d.mode, Mode::Normal);
+        assert!(d.current_flash().is_some_and(|f| f.contains("codex is not on PATH")));
     }
 
     #[test]

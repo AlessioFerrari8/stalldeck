@@ -109,7 +109,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
 
     let panes = if n == 0 {
         Vec::new()
-    } else if deck.grid && n > 1 {
+    } else if deck.grid && n > 1 && !deck.zoom {
         tile(body, n)
     } else {
         vec![(deck.focus.min(n - 1), body)]
@@ -212,7 +212,7 @@ pub fn infos(deck: &mut Deck) -> Vec<Info> {
 }
 
 /// `path` with the home directory written as `~`.
-fn tilde(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+pub(crate) fn tilde(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),

@@ -32,6 +32,34 @@ pub fn key(k: &str) -> Span<'static> {
     Span::styled(format!(" {k} "), style)
 }
 
+/// The key that starts `kind` in the new pane dialog.
+fn kind_key(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Claude => "c",
+        Kind::Gemini => "g",
+        Kind::Codex => "x",
+        Kind::Shell => "s",
+    }
+}
+
+/// `[c]  ● claude`: the key and the name of a kind, all faint when it cannot be started.
+fn kind_line(kind: Kind, available: bool) -> Line<'static> {
+    let t = theme::t();
+    if !available {
+        return Line::from(vec![
+            Span::styled(format!(" {} ", kind_key(kind)), theme::faint()),
+            Span::raw("  "),
+            Span::styled(format!("● {:<6}", kind.label()), theme::faint()),
+        ]);
+    }
+    Line::from(vec![
+        key(kind_key(kind)),
+        Span::raw("  "),
+        Span::styled("●", Style::new().fg(theme::accent(kind))),
+        Span::styled(format!(" {:<6}", kind.label()), Style::new().fg(t.ink)),
+    ])
+}
+
 /// Fades everything under a dialog, so the dialog is what the eye finds.
 fn dim_backdrop(buf: &mut Buffer, area: Rect) {
     let faint = theme::t().faint;
@@ -90,22 +118,15 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
         Mode::NewKind => {
             let mut lines = Vec::new();
             for kind in Kind::ALL {
-                let letter = match kind {
-                    Kind::Claude => "c",
-                    Kind::Gemini => "g",
-                    Kind::Codex => "x",
-                    Kind::Shell => "s",
-                };
-                lines.push(Line::from(vec![
-                    key(letter),
-                    Span::raw("  "),
-                    Span::styled("●", Style::new().fg(theme::accent(kind))),
-                    Span::styled(format!(" {}", kind.label()), Style::new().fg(t.ink)),
-                ]));
+                let mut line = kind_line(kind, deck.available(kind));
+                if !deck.available(kind) {
+                    line.push_span(Span::styled("  — not found", theme::faint()));
+                }
+                lines.push(line);
             }
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled("any other key cancels", theme::faint())));
-            let inner = dialog(f, area, 24, lines.len() as u16, t.surface_hi, "new pane");
+            let inner = dialog(f, area, 26, lines.len() as u16, t.surface_hi, "new pane");
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::NewDir { kind, input } => {
@@ -176,12 +197,17 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
                 ("n", "new pane (claude, gemini, codex, shell)"),
                 ("1-9", "go to pane"),
                 ("Tab / ⇧Tab", "next / previous pane"),
+                ("␣ / a", "jump to whoever waits"),
                 ("x", "close the pane"),
             ],
         ),
         (
             "Layout",
-            &[("z", "tile all panes / show one"), ("s", "hide or show the sidebar")],
+            &[
+                ("z", "tile all panes / show one"),
+                ("⏎", "zoom the focused pane (in grid)"),
+                ("s", "hide or show the sidebar"),
+            ],
         ),
         (
             "History",
@@ -239,34 +265,54 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         "Everything else goes to the focused pane.",
         theme::faint(),
     )));
+    // On a short screen the blank spacer lines go first, so 80x24 still shows every key.
+    if lines.len() as u16 + 2 > area.height {
+        lines.retain(|l| l.width() > 0);
+    }
     let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let inner = dialog(f, area, width, lines.len() as u16, t.brand, "stalldeck");
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Shown while no pane exists.
+/// Shown while no pane exists: what the deck is, which agents it found, and how to start.
 pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
-    let r = centered(area, 52, 9);
-    let lines = vec![
-        Line::from(Span::styled("◆ stalldeck", Style::new().fg(theme::t().brand).bold())),
+    let t = theme::t();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let place = super::tilde(&deck.launch_cwd, home.as_deref());
+    let mut lines = vec![
+        Line::from(Span::styled("◆ stalldeck", Style::new().fg(t.brand).bold())),
         Line::raw(""),
         Line::from(Span::styled("Several agents, one terminal.", theme::bold())),
         Line::from(Span::styled("Context, cost and status of each, live.", theme::muted())),
         Line::raw(""),
-        Line::from(vec![
-            key(&p),
-            Span::styled(" then ", theme::muted()),
-            key("n"),
-            Span::styled("  start the first pane", theme::muted()),
-        ]),
-        Line::from(vec![
-            key(&p),
-            Span::styled(" then ", theme::muted()),
-            key("?"),
-            Span::styled("  every key", theme::muted()),
-        ]),
     ];
+    for kind in Kind::ALL {
+        let found = deck.available(kind);
+        let mut line = kind_line(kind, found);
+        line.push_span(if found {
+            Span::styled("  ✓", Style::new().fg(t.good))
+        } else {
+            Span::styled("  —", theme::faint())
+        });
+        lines.push(line);
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(format!("started in {place}"), theme::faint())));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        key(&p),
+        Span::styled(" then ", theme::muted()),
+        key("n"),
+        Span::styled("  start the first pane", theme::muted()),
+    ]));
+    lines.push(Line::from(vec![
+        key(&p),
+        Span::styled(" then ", theme::muted()),
+        key("?"),
+        Span::styled("  every key", theme::muted()),
+    ]));
+    let r = centered(area, 52, lines.len() as u16);
     f.render_widget(Paragraph::new(lines).centered(), r);
 }
 
@@ -295,8 +341,7 @@ mod tests {
             .unwrap_or_else(|| panic!("`{needle}` not on screen:\n{}", rows.join("\n")))
     }
 
-    #[test]
-    fn help_descriptions_line_up() {
+    fn deck() -> Deck {
         let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stats = crate::stats::start(
             crate::stats::Options {
@@ -307,17 +352,54 @@ mod tests {
             },
             dirty.clone(),
         );
-        let mut deck = Deck::new(crate::app::Prefix(']'), stats, dirty, "/tmp".into());
-        deck.mode = Mode::Help;
-        let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
-        t.draw(|f| render(f, f.area(), &deck)).unwrap();
+        Deck::new(crate::app::Prefix(']'), stats, dirty, "/tmp".into())
+    }
+
+    fn rows(deck: &Deck, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, f.area(), deck)).unwrap();
         let buf = t.backend().buffer();
-        let rows: Vec<String> = (0..buf.area.height)
+        (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn help_descriptions_line_up() {
+        let mut deck = deck();
+        deck.mode = Mode::Help;
+        let rows = rows(&deck, 100, 40);
         let col = column(&rows, "new pane (");
         assert_eq!(col, column(&rows, "next / previous pane"));
         assert_eq!(col, column(&rows, "back to the live screen"));
         assert!(rows.iter().any(|r| r.contains("Mouse: click to focus")));
+    }
+
+    #[test]
+    fn help_fits_80x24() {
+        let mut deck = deck();
+        deck.mode = Mode::Help;
+        let rows = rows(&deck, 80, 24);
+        let text = rows.join("\n");
+        for needle in [
+            "new pane (",
+            "jump to whoever waits",
+            "zoom the focused",
+            "Everything else",
+        ] {
+            assert!(text.contains(needle), "`{needle}` missing:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_missing_agent_is_marked_not_found() {
+        let mut deck = deck();
+        deck.available = [true, true, false, true];
+        deck.mode = Mode::NewKind;
+        let rows = rows(&deck, 80, 24);
+        let codex = rows.iter().find(|r| r.contains("codex")).expect("codex is listed");
+        assert!(codex.contains("— not found"), "{codex}");
+        let claude = rows.iter().find(|r| r.contains("claude")).expect("claude is listed");
+        assert!(!claude.contains("not found"), "{claude}");
     }
 }
