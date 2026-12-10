@@ -114,6 +114,8 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     );
     assert!(text.contains("$1.25"), "{text}");
     assert!(text.contains("1 needs you"), "header counts it: {text}");
+    let pane_title = text.lines().nth(1).unwrap_or_default();
+    assert!(pane_title.contains("NEEDS YOU"), "the pane's border says it: {text}");
 }
 
 #[test]
@@ -137,8 +139,10 @@ fn narrow_terminals_drop_the_sidebar() {
 #[test]
 fn many_panes_switch_the_sidebar_to_compact_cards() {
     let mut d = deck();
-    for _ in 0..7 {
+    // Shells stand in for agents: seven shell cards of four rows would still fit.
+    for i in 0..7 {
         d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.panes[i].kind = Kind::Claude;
     }
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert!(frames.cards.iter().all(|(_, r, compact)| *compact && r.height == 3));

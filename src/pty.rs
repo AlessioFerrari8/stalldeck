@@ -129,6 +129,8 @@ pub struct Pane {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
+    /// Exit code, kept once the program has been reaped.
+    exit: Option<u32>,
     size: (u16, u16),
 }
 
@@ -201,6 +203,7 @@ impl Pane {
             master: pair.master,
             child,
             exited: exited.clone(),
+            exit: None,
             size: (rows, cols),
         };
 
@@ -275,9 +278,13 @@ impl Pane {
         self.exited.load(Ordering::Acquire)
     }
 
-    /// Exit code once the program is gone.
+    /// Exit code once the program is gone. It is asked for once more on each call until the
+    /// program has been reaped, then remembered.
     pub fn exit_code(&mut self) -> Option<u32> {
-        self.child.try_wait().ok().flatten().map(|s| s.exit_code())
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait().ok().flatten().map(|s| s.exit_code());
+        }
+        self.exit
     }
 
     pub fn title(&self) -> String {

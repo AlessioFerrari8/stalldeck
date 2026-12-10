@@ -12,15 +12,60 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use stalltop::model::{Session, Status};
 use stalltop::ui::format as fmt;
 
 pub const SIDEBAR_W: u16 = 32;
 /// Below this width the sidebar would crowd the panes out.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 84;
+/// Rows of an agent's card: a border around status, project, context and cost.
 const CARD_FULL: u16 = 6;
+/// Rows of a shell's card: a border around its state and where it runs.
+const CARD_SHELL: u16 = 4;
+/// Rows of any card when they do not all fit: a border around one line.
 const CARD_COMPACT: u16 = 3;
+
+fn card_height(kind: Kind, compact: bool) -> u16 {
+    match (compact, kind) {
+        (true, _) => CARD_COMPACT,
+        (false, Kind::Shell) => CARD_SHELL,
+        (false, _) => CARD_FULL,
+    }
+}
+
+/// The cards of the sidebar `s`, one per pane kind, stacked from the top: (pane index, rect,
+/// compact). Full height while they all fit, compact otherwise. When even the compact ones
+/// do not fit, the last row is kept for the "+N more" line.
+fn cards(s: Rect, kinds: &[Kind]) -> Vec<(usize, Rect, bool)> {
+    let total = |compact: bool| kinds.iter().map(|&k| card_height(k, compact) as u32).sum::<u32>();
+    let compact = total(false) > s.height as u32;
+    let rows = if total(compact) <= s.height as u32 {
+        s.height
+    } else {
+        s.height.saturating_sub(1)
+    };
+    let mut out = Vec::new();
+    let mut y = 0;
+    for (i, &kind) in kinds.iter().enumerate() {
+        let h = card_height(kind, compact);
+        if y + h > rows {
+            break;
+        }
+        out.push((
+            i,
+            Rect {
+                x: s.x,
+                y: s.y + y,
+                width: s.width,
+                height: h,
+            },
+            compact,
+        ));
+        y += h;
+    }
+    out
+}
 
 /// Where everything is on screen.
 #[derive(Debug, Default, Clone)]
@@ -57,35 +102,10 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
     };
 
     let n = deck.panes.len();
-    let mut cards = Vec::new();
-    if let Some(s) = sidebar
-        && n > 0
-    {
-        let h = if n as u16 * CARD_FULL <= s.height {
-            CARD_FULL
-        } else {
-            CARD_COMPACT
-        };
-        // When some cards do not fit, the last row is kept for the "+N more" line.
-        let rows = if n as u16 * h <= s.height {
-            s.height
-        } else {
-            s.height.saturating_sub(1)
-        };
-        let fit = (rows / h) as usize;
-        for i in 0..n.min(fit) {
-            cards.push((
-                i,
-                Rect {
-                    x: s.x,
-                    y: s.y + i as u16 * h,
-                    width: s.width,
-                    height: h,
-                },
-                h == CARD_COMPACT,
-            ));
-        }
-    }
+    let cards = match sidebar {
+        Some(s) => cards(s, &deck.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
+        None => Vec::new(),
+    };
 
     let panes = if n == 0 {
         Vec::new()
@@ -140,8 +160,12 @@ pub struct Info {
     pub project: String,
     /// Window title the program set, if any.
     pub window_title: String,
+    /// Where the program was started, with the home directory as `~`.
+    pub cwd: String,
     pub focused: bool,
     pub exited: bool,
+    /// Exit code, once the program is gone and has been reaped.
+    pub exit_code: Option<u32>,
     pub session: Option<Session>,
 }
 
@@ -162,20 +186,38 @@ impl Info {
     }
 }
 
-pub fn infos(deck: &Deck) -> Vec<Info> {
+pub fn infos(deck: &mut Deck) -> Vec<Info> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let codes: Vec<Option<u32>> = deck
+        .panes
+        .iter_mut()
+        .map(|p| if p.exited() { p.exit_code() } else { None })
+        .collect();
     deck.panes
         .iter()
+        .zip(codes)
         .enumerate()
-        .map(|(i, p)| Info {
+        .map(|(i, (p, exit_code))| Info {
             number: i + 1,
             kind: p.kind,
             project: stalltop::model::project_name(&p.cwd),
             window_title: p.title(),
+            cwd: tilde(&p.cwd, home.as_deref()),
             focused: i == deck.focus,
             exited: p.exited(),
+            exit_code,
             session: deck.session(p).cloned(),
         })
         .collect()
+}
+
+/// `path` with the home directory written as `~`.
+fn tilde(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
@@ -274,6 +316,11 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+/// A sidebar card: rounded, with a column of space inside each side.
+pub fn card_block(border: ratatui::style::Color) -> Block<'static> {
+    rounded(border).padding(Padding::horizontal(1))
+}
+
 /// Block with rounded corners in `color`.
 pub fn rounded(color: ratatui::style::Color) -> Block<'static> {
     Block::bordered()
@@ -299,6 +346,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cards_take_the_height_of_their_kind() {
+        let kinds = [Kind::Claude, Kind::Claude, Kind::Shell, Kind::Shell];
+        // The sidebar of a 120x30 screen: 28 rows under the header.
+        let c = cards(Rect::new(0, 1, SIDEBAR_W, 28), &kinds);
+        assert_eq!(c.iter().map(|(_, r, _)| r.height).collect::<Vec<_>>(), [6, 6, 4, 4]);
+        assert!(c.iter().all(|(_, _, compact)| !compact));
+        for pair in c.windows(2) {
+            assert_eq!(pair[0].1.y + pair[0].1.height, pair[1].1.y, "cards are contiguous");
+        }
+    }
+
+    #[test]
+    fn cards_turn_compact_when_they_do_not_fit() {
+        let c = cards(Rect::new(0, 0, SIDEBAR_W, 20), &[Kind::Claude; 4]);
+        assert_eq!(c.len(), 4);
+        assert!(c.iter().all(|(_, r, compact)| *compact && r.height == CARD_COMPACT));
+    }
+
+    #[test]
+    fn home_is_shown_as_a_tilde() {
+        let home = std::path::Path::new("/home/a");
+        assert_eq!(tilde(std::path::Path::new("/home/a/web"), Some(home)), "~/web");
+        assert_eq!(tilde(home, Some(home)), "~");
+        assert_eq!(tilde(std::path::Path::new("/tmp"), Some(home)), "/tmp");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use stalltop::model::Status;
 use stalltop::providers::clip;
 
 /// Draws the pane and returns where the cursor goes, when it is shown.
@@ -18,13 +19,14 @@ pub fn render(
     show_cursor: bool,
     tick: u64,
 ) -> Option<(u16, u16)> {
+    let t = theme::t();
     let accent = theme::accent(info.kind);
     let border = if info.needs_you() {
-        theme::t().warn
+        if theme::pulse_on(tick) { t.warn } else { t.surface_hi }
     } else if info.focused {
         accent
     } else {
-        theme::t().faint
+        t.surface_hi
     };
 
     let name = if info.window_title.is_empty() {
@@ -33,16 +35,31 @@ pub fn render(
         info.window_title.clone()
     };
     let name = clip(&name, (rect.width as usize).saturating_sub(24).max(8));
-    let head = Style::new()
-        .fg(if info.focused { accent } else { theme::t().muted })
-        .add_modifier(Modifier::BOLD);
+    let head = if info.focused {
+        theme::label(accent)
+    } else {
+        theme::muted().add_modifier(Modifier::BOLD)
+    };
     let mut block = rounded(border).title(Line::from(vec![
         Span::styled(format!(" {} {} ", info.number, info.kind.label()), head),
-        Span::styled(format!("· {name} "), theme::muted()),
+        Span::styled(format!(" {name} "), theme::muted()),
     ]));
-    if let Some(st) = info.status() {
-        let (mark, style) = theme::status_mark(st, tick);
-        block = block.title_top(Line::from(Span::styled(format!(" {mark} {} ", st.label()), style)).right_aligned());
+    match info.status() {
+        Some(Status::NeedsYou { .. }) => {
+            let mark = if theme::pulse_on(tick) { "▲" } else { "△" };
+            block = block.title_top(
+                Line::from(Span::styled(format!(" {mark} NEEDS YOU "), theme::label(t.warn))).right_aligned(),
+            );
+        }
+        Some(Status::RateLimited { .. }) => {
+            block = block.title_top(Line::from(Span::styled(" ◼ LIMITED ", theme::label(t.bad))).right_aligned());
+        }
+        Some(st) => {
+            let (mark, style) = theme::status_mark(st, tick);
+            block =
+                block.title_top(Line::from(Span::styled(format!(" {mark} {} ", st.label()), style)).right_aligned());
+        }
+        None => {}
     }
     if pane.scroll > 0 {
         let note = format!(" scrollback · {} lines up ", pane.scroll);
