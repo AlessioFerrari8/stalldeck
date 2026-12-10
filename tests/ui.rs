@@ -102,7 +102,7 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
     let id = d.panes[0].id;
     d.panes[0].kind = Kind::Claude;
-    d.update = Some(session_update(
+    d.absorb(session_update(
         id,
         Status::NeedsYou {
             what: "Bash: rm -rf build".into(),
@@ -120,6 +120,7 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     assert!(text.contains("$1.25"), "{text}");
     let header = text.lines().next().unwrap_or_default();
     assert!(header.contains("▲ 1"), "the header counts it: {text}");
+    assert!(header.contains("$1.25"), "the header totals the ledger: {header}");
     let pane_title = text.lines().nth(1).unwrap_or_default();
     assert!(pane_title.contains("NEEDS YOU"), "the pane's border says it: {text}");
 }
@@ -238,4 +239,54 @@ fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert_eq!(frames.panes.len(), 4);
     let _ = screen(&mut d, 120, 30);
+}
+
+#[test]
+fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.panes[0].name = Some("logs".into());
+    let text = screen(&mut d, 120, 30);
+    let title = text.lines().nth(1).unwrap_or_default();
+    assert!(title.contains("logs"), "the pane's border: {text}");
+    assert!(
+        text.contains("logs tmp"),
+        "the card has the name, then the project: {text}"
+    );
+    let header = text.lines().next().unwrap_or_default();
+    assert!(header.contains("logs"), "the tab: {header}");
+}
+
+#[test]
+fn the_costs_overlay_totals_every_session() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    let id = d.panes[0].id;
+    d.panes[0].kind = Kind::Claude;
+    d.absorb(session_update(id, Status::Idle, Utc::now()));
+    d.close_focused();
+    d.mode = stalldeck::app::Mode::Costs;
+    let text = screen(&mut d, 120, 30);
+    let total = text
+        .lines()
+        .find(|l| l.contains("total"))
+        .unwrap_or_else(|| panic!("no total row: {text}"));
+    assert!(total.contains("$1.25") && total.contains("1 session"), "{total}");
+    assert!(text.contains("api"), "the closed pane's session is listed: {text}");
+    assert!(text.contains("API-equivalent"), "{text}");
+}
+
+#[test]
+fn an_exited_pane_says_how_to_restart_it() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.panes[0].write(b"exit 3\r");
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while !d.panes[0].exited() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("exited (code 3) · r restart · x close"), "{text}");
+    let footer = text.lines().last().unwrap_or_default();
+    assert!(footer.contains("EXITED") && footer.contains("restart"), "{footer}");
 }

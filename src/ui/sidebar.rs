@@ -108,14 +108,13 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
             .map(|p| format!(" {:>3.0}%", p * 100.0))
             .unwrap_or_default();
         let room = w.saturating_sub(2 + pct.chars().count());
-        let line = Line::from(vec![
-            Span::styled(format!("{mark} "), mark_style),
-            Span::styled(clip(&info.project, room), project_style),
-            Span::styled(
-                pct,
-                Style::new().fg(theme::fill(info.context_fraction().unwrap_or(0.0))),
-            ),
-        ]);
+        let mut spans = vec![Span::styled(format!("{mark} "), mark_style)];
+        spans.extend(place_spans(info, room, project_style));
+        spans.push(Span::styled(
+            pct,
+            Style::new().fg(theme::fill(info.context_fraction().unwrap_or(0.0))),
+        ));
+        let line = Line::from(spans);
         f.render_widget(Paragraph::new(line), inner);
         return;
     }
@@ -129,11 +128,12 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         (Some(st @ (Status::NeedsYou { .. } | Status::RateLimited { .. })), false) => {
             let head = format!("{} · ", st.label());
             let room = w.saturating_sub(2 + head.chars().count());
-            lines.push(Line::from(vec![
+            let mut first = vec![
                 Span::styled(format!("{mark} "), mark_style),
                 Span::styled(head, mark_style),
-                Span::styled(clip(&info.project, room), project_style),
-            ]));
+            ];
+            first.push(Span::styled(clip(info.display_name(), room), project_style));
+            lines.push(Line::from(first));
             lines.push(Line::from(Span::styled(
                 fit_detail(&fmt::status_detail(st, now), w.saturating_sub(2)),
                 text_style,
@@ -151,7 +151,7 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
                 Span::styled(format!("{mark} "), mark_style),
                 Span::styled(clip(&text, w.saturating_sub(2)), text_style),
             ]));
-            lines.push(Line::from(Span::styled(clip(&info.project, w), project_style)));
+            lines.push(Line::from(place_spans(info, w, project_style)));
         }
     }
 
@@ -216,22 +216,26 @@ fn shell_lines(info: &Info, w: usize, compact: bool, project_style: Style) -> Ve
         ("●", "running".to_string(), Style::new().fg(t.good))
     };
     if compact {
-        return vec![Line::from(vec![
-            Span::styled(format!("{mark} "), style),
-            Span::styled(clip(&info.project, w.saturating_sub(2)), project_style),
-        ])];
+        let mut spans = vec![Span::styled(format!("{mark} "), style)];
+        spans.extend(place_spans(info, w.saturating_sub(2), project_style));
+        return vec![Line::from(spans)];
     }
     let place = if info.window_title.is_empty() {
         &info.cwd
     } else {
         &info.window_title
     };
-    let project = clip(&info.project, w);
-    let room = w.saturating_sub(project.chars().count() + 1);
-    let mut second = vec![Span::styled(project, project_style)];
-    if room >= 4 && place != &info.project {
-        second.push(Span::styled(format!(" {}", clip_start(place, room)), theme::faint()));
-    }
+    let second = if info.project_aside().is_some() {
+        place_spans(info, w, project_style)
+    } else {
+        let project = clip(&info.project, w);
+        let room = w.saturating_sub(project.chars().count() + 1);
+        let mut spans = vec![Span::styled(project, project_style)];
+        if room >= 4 && place != &info.project {
+            spans.push(Span::styled(format!(" {}", clip_start(place, room)), theme::faint()));
+        }
+        spans
+    };
     vec![
         Line::from(vec![
             Span::styled(format!("{mark} "), style),
@@ -239,6 +243,20 @@ fn shell_lines(info: &Info, w: usize, compact: bool, project_style: Style) -> Ve
         ]),
         Line::from(second),
     ]
+}
+
+/// The pane's name (or its project) in `w` cells, followed by the project in faint when a
+/// name stands in for it and there is room.
+fn place_spans(info: &Info, w: usize, style: Style) -> Vec<Span<'static>> {
+    let name = clip(info.display_name(), w);
+    let room = w.saturating_sub(name.chars().count() + 1);
+    let mut spans = vec![Span::styled(name, style)];
+    if let Some(project) = info.project_aside()
+        && room >= 4
+    {
+        spans.push(Span::styled(format!(" {}", clip(project, room)), theme::faint()));
+    }
+    spans
 }
 
 /// `s` in `max` cells, cut at the start: the end of a path says more than its beginning.
@@ -306,6 +324,7 @@ mod tests {
             number: 1,
             kind,
             project: "demo".into(),
+            name: None,
             window_title: String::new(),
             cwd: "~/demo".into(),
             focused,
@@ -379,6 +398,18 @@ mod tests {
         assert!(text.contains("npm run build"), "{text}");
         let top = text.lines().next().unwrap();
         assert!(top.contains("opus-5-5"), "the model sits in the top border: {text}");
+    }
+
+    #[test]
+    fn a_named_card_shows_the_name_then_the_project() {
+        let mut i = info(Kind::Claude, false);
+        i.name = Some("review".into());
+        let text = draw(&i, 32, 6, false);
+        assert!(text.contains("review demo"), "{text}");
+        assert!(draw(&i, 32, 3, true).contains("review"), "compact too");
+        let mut shell = info(Kind::Shell, false);
+        shell.name = Some("logs".into());
+        assert!(draw(&shell, 32, 4, false).contains("logs demo"));
     }
 
     #[test]

@@ -254,7 +254,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         .map(|(i, p)| TabInfo {
             number: i + 1,
             mark: "●".into(),
-            name: stalltop::model::project_name(&p.cwd),
+            name: p.name.clone().unwrap_or_else(|| stalltop::model::project_name(&p.cwd)),
             focused: i == deck.focus,
         })
         .collect();
@@ -309,6 +309,8 @@ pub struct Info {
     pub number: usize,
     pub kind: Kind,
     pub project: String,
+    /// Name the user gave the pane, if any.
+    pub name: Option<String>,
     /// Window title the program set, if any.
     pub window_title: String,
     /// Where the program was started, with the home directory as `~`.
@@ -321,6 +323,19 @@ pub struct Info {
 }
 
 impl Info {
+    /// The pane's name, or its project when it has none.
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.project)
+    }
+
+    /// The project, when a name stands in for it and says something else.
+    pub fn project_aside(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .is_some_and(|n| n != self.project)
+            .then_some(self.project.as_str())
+    }
+
     pub fn status(&self) -> Option<&Status> {
         self.session.as_ref().map(|s| &s.status)
     }
@@ -352,6 +367,7 @@ pub fn infos(deck: &mut Deck) -> Vec<Info> {
             number: i + 1,
             kind: p.kind,
             project: stalltop::model::project_name(&p.cwd),
+            name: p.name.clone(),
             window_title: p.title(),
             cwd: tilde(&p.cwd, home.as_deref()),
             focused: i == deck.focus,
@@ -440,7 +456,7 @@ fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<
         .map(|i| TabInfo {
             number: i.number,
             mark: tab_mark(i, tick).0.into(),
-            name: i.project.clone(),
+            name: i.display_name().to_string(),
             focused: i.focused,
         })
         .collect();
@@ -500,10 +516,28 @@ const HINTS_PREFIX: &[Hint] = &[
     ("s", "sidebar", 3),
     ("[", "scroll", 4),
     ("x", "close", 5),
+    ("r", "restart", 3),
+    (",", "rename", 2),
+    ("$", "costs", 3),
     ("?", "help", 9),
     ("q", "quit", 7),
 ];
 const HINTS_NORMAL: &[Hint] = &[("n", "new", 9), ("␣", "waiting", 7), ("?", "help", 9)];
+/// Normal mode while the focused pane's program has ended: what can be done with it.
+const HINTS_EXITED: &[Hint] = &[
+    ("r", "restart", 9),
+    ("R", "resume", 8),
+    ("x", "close", 8),
+    ("n", "new", 6),
+    ("?", "help", 7),
+];
+/// The same for a shell, which has no session to resume.
+const HINTS_EXITED_SHELL: &[Hint] = &[
+    ("r", "restart", 9),
+    ("x", "close", 8),
+    ("n", "new", 6),
+    ("?", "help", 7),
+];
 const HINTS_ZOOM: &[Hint] = &[
     ("n", "new", 9),
     ("⏎", "tile again", 8),
@@ -588,6 +622,11 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         _ if deck.zoom && deck.grid => {
             let accent = deck.panes.get(deck.focus).map_or(t.brand, |p| theme::accent(p.kind));
             (" ZOOM ", theme::label(accent), HINTS_ZOOM)
+        }
+        _ if deck.panes.get(deck.focus).is_some_and(|p| p.exited()) => {
+            let shell = deck.panes.get(deck.focus).is_some_and(|p| p.kind == Kind::Shell);
+            let hints = if shell { HINTS_EXITED_SHELL } else { HINTS_EXITED };
+            (" EXITED ", theme::label(t.bad), hints)
         }
         _ => (" NORMAL ", theme::faint().bg(t.surface), HINTS_NORMAL),
     };

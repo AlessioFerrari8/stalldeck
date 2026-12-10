@@ -1,6 +1,6 @@
-//! Dialogs on top of the panes: new pane, quit, help, and the empty state.
+//! Dialogs on top of the panes: new pane, rename, costs, quit, help, and the empty state.
 
-use super::theme;
+use super::{clip, theme};
 use crate::app::{Deck, Mode};
 use crate::pty::Kind;
 use ratatui::Frame;
@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Padding, Paragraph};
+use stalltop::ui::format as fmt;
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
@@ -109,7 +110,7 @@ fn dialog(f: &mut Frame, area: Rect, w: u16, h: u16, border: Color, title: &str)
 pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
     if matches!(
         deck.mode,
-        Mode::NewKind | Mode::NewDir { .. } | Mode::ConfirmQuit | Mode::Help
+        Mode::NewKind | Mode::NewDir { .. } | Mode::Rename { .. } | Mode::Costs | Mode::ConfirmQuit | Mode::Help
     ) {
         dim_backdrop(f.buffer_mut(), area);
     }
@@ -131,22 +132,8 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
         }
         Mode::NewDir { kind, input } => {
             let w = 60.min(area.width.saturating_sub(8)).max(26);
-            let label = "start in  ";
-            let room = (w as usize).saturating_sub(label.chars().count() + 1);
-            let shown: String = input
-                .chars()
-                .rev()
-                .take(room)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
             let lines = vec![
-                Line::from(vec![
-                    Span::styled(label, theme::muted()),
-                    Span::styled(shown, theme::bold()),
-                    Span::styled("▏", Style::new().fg(theme::accent(*kind))),
-                ]),
+                input_line("start in  ", input, w, theme::accent(*kind)),
                 Line::raw(""),
                 Line::from(vec![
                     key("Enter"),
@@ -165,6 +152,30 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
             );
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Mode::Rename { input } => {
+            let Some(pane) = deck.panes.get(deck.focus) else { return };
+            let accent = theme::accent(pane.kind);
+            let project = stalltop::model::project_name(&pane.cwd);
+            let w = 44.min(area.width.saturating_sub(8)).max(26);
+            let lines = vec![
+                input_line("name  ", input, w, accent),
+                Line::from(Span::styled(
+                    format!("empty shows the project, {project}"),
+                    theme::faint(),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    key("Enter"),
+                    Span::styled(" saves   ", theme::muted()),
+                    key("Esc"),
+                    Span::styled(" cancels", theme::muted()),
+                ]),
+            ];
+            let title = format!("rename {}", deck.focus + 1);
+            let inner = dialog(f, area, w, lines.len() as u16, accent, &title);
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Mode::Costs => costs(f, area, deck),
         Mode::ConfirmQuit => {
             let running = deck.panes.iter().filter(|p| !p.exited()).count();
             let lines = vec![
@@ -188,49 +199,168 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
     }
 }
 
+/// `label` then what is typed so far, with its end kept when it is too long, and a caret.
+fn input_line(label: &'static str, input: &str, w: u16, caret: Color) -> Line<'static> {
+    let room = (w as usize).saturating_sub(label.chars().count() + 1);
+    let n = input.chars().count();
+    let shown: String = input.chars().skip(n.saturating_sub(room)).collect();
+    Line::from(vec![
+        Span::styled(label, theme::muted()),
+        Span::styled(shown, theme::bold()),
+        Span::styled("▏", Style::new().fg(caret)),
+    ])
+}
+
+/// The ledger as a table: one row per session seen since the deck started, closed panes
+/// included, then the total.
+fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
+    let t = theme::t();
+    let entries = deck.ledger_rows();
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push(Line::from(Span::styled("No agent session linked yet.", theme::muted())));
+    } else {
+        let model_w = entries
+            .iter()
+            .map(|e| fmt::model(e.model.as_deref()).chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(5);
+        let (cost, tokens) = deck.totals();
+        let tok = |n: u64| format!("{} tok", fmt::tokens(n));
+        let tok_w = entries
+            .iter()
+            .map(|e| tok(e.tokens).chars().count())
+            .chain([tok(tokens).chars().count()])
+            .max()
+            .unwrap_or(0);
+        let cost_w = entries
+            .iter()
+            .map(|e| fmt::cost(e.cost).chars().count())
+            .chain([fmt::cost(Some(cost)).chars().count()])
+            .max()
+            .unwrap_or(0);
+        // The agent column is "● claude " (9), the numbers have two spaces before each.
+        let fixed = 9 + 2 + model_w + 2 + tok_w + 2 + cost_w;
+        let widest = entries.iter().map(|e| e.label().chars().count()).max().unwrap_or(0);
+        let room = (area.width as usize).saturating_sub(fixed + 6).max(8);
+        let label_w = widest.clamp(12, 32).min(room);
+        let head = |s: &str, w: usize, right: bool| {
+            let text = if right { format!("{s:>w$}") } else { format!("{s:<w$}") };
+            Span::styled(text, theme::faint())
+        };
+        lines.push(Line::from(vec![
+            head("agent", 9, false),
+            head("session", label_w, false),
+            Span::raw("  "),
+            head("model", model_w, false),
+            Span::raw("  "),
+            head("tokens", tok_w, true),
+            Span::raw("  "),
+            head("cost", cost_w, true),
+        ]));
+        // Leave the borders, the padding, the header, the total, a gap, the notes and the
+        // line that counts the rows left out.
+        let max_rows = (area.height as usize).saturating_sub(11).max(1);
+        let hidden = entries.len().saturating_sub(max_rows);
+        for e in entries.iter().skip(hidden) {
+            lines.push(Line::from(vec![
+                Span::styled("● ", Style::new().fg(theme::accent(e.kind))),
+                Span::styled(format!("{:<7}", e.kind.label()), Style::new().fg(t.ink)),
+                Span::styled(
+                    format!("{:<label_w$}", clip(&e.label(), label_w)),
+                    Style::new().fg(t.ink),
+                ),
+                Span::styled(
+                    format!("  {:<model_w$}", fmt::model(e.model.as_deref())),
+                    theme::muted(),
+                ),
+                Span::styled(format!("  {:>tok_w$}", tok(e.tokens)), theme::muted()),
+                Span::styled(format!("  {:>cost_w$}", fmt::cost(e.cost)), Style::new().fg(t.ink)),
+            ]));
+        }
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … {hidden} earlier"),
+                theme::faint(),
+            )));
+        }
+        let sessions = if entries.len() == 1 { "session" } else { "sessions" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<9}", "total"), theme::bold()),
+            Span::styled(
+                format!("{:<label_w$}", format!("{} {sessions}", entries.len())),
+                theme::muted(),
+            ),
+            Span::raw(format!("  {:<model_w$}", "")),
+            Span::styled(format!("  {:>tok_w$}", tok(tokens)), theme::bold()),
+            Span::styled(format!("  {:>cost_w$}", fmt::cost(Some(cost))), theme::bold()),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    let max = (area.width as usize).saturating_sub(6);
+    for note in [
+        "API-equivalent cost per session;",
+        "a resumed session includes what it cost before the deck.",
+        "Any key closes.",
+    ] {
+        lines.push(Line::from(Span::styled(clip(note, max), theme::faint())));
+    }
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).min(max);
+    let inner = dialog(f, area, width as u16, lines.len() as u16, t.brand, "costs");
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A row of the help: the key, what it does, and whether it stays on a short screen.
+type HelpRow<'a> = (&'a str, &'a str, bool);
+
 fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
-    let sections: [(&str, &[(&str, &str)]); 4] = [
+    // The scroll keys can go on a short screen: the footer shows them while scrolling.
+    let sections: [(&str, &[HelpRow]); 4] = [
         (
             "Panes",
             &[
-                ("n", "new pane (claude, gemini, codex, shell)"),
-                ("1-9", "go to pane"),
-                ("Tab / ⇧Tab", "next / previous pane"),
-                ("␣ / a", "jump to whoever waits"),
-                ("x", "close the pane"),
+                ("n", "new pane (claude, gemini, codex, shell)", true),
+                ("1-9", "go to pane", true),
+                ("Tab / ⇧Tab", "next / previous pane", true),
+                ("␣ / a", "jump to whoever waits", true),
+                ("r / R", "restart an exited pane / resume its session", true),
+                (",", "rename the pane", true),
+                ("x", "close the pane", true),
             ],
         ),
         (
             "Layout",
             &[
-                ("z", "tile all panes / show one"),
-                ("⏎", "zoom the focused pane (in grid)"),
-                ("s", "hide or show the sidebar"),
+                ("z", "tile all panes / show one", true),
+                ("⏎", "zoom the focused pane (in grid)", true),
+                ("s", "hide or show the sidebar", true),
             ],
         ),
         (
             "History",
             &[
-                ("[", "scroll the pane's history"),
-                ("↑↓ PgUp PgDn", "then move through it"),
-                ("g G", "top / bottom"),
-                ("Esc", "back to the live screen"),
+                ("[", "scroll the pane's history", true),
+                ("↑↓ PgUp PgDn", "then move through it", false),
+                ("g G", "top / bottom", false),
+                ("Esc", "back to the live screen", false),
             ],
         ),
         (
             "Deck",
             &[
-                ("?", "this help"),
-                ("q", "quit"),
-                (&p, "(twice) send the prefix key itself"),
+                ("$", "cost of every session so far", true),
+                ("?", "this help", true),
+                ("q", "quit", true),
+                (&p, "(twice) send the prefix key itself", true),
             ],
         ),
     ];
     // Every chip gets the width of the widest, so the descriptions form one column.
     let chip = sections
         .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(k, _)| k.chars().count()))
+        .flat_map(|(_, rows)| rows.iter().map(|(k, _, _)| k.chars().count()))
         .max()
         .unwrap_or(1);
     let t = theme::t();
@@ -242,12 +372,17 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         ]),
         Line::raw(""),
     ];
+    // Rows that go, after the blank lines, when the screen is too short for them.
+    let mut optional = Vec::new();
     for (title, rows) in sections {
         lines.push(Line::from(Span::styled(
             title,
             theme::muted().add_modifier(Modifier::BOLD),
         )));
-        for (k, what) in rows {
+        for (k, what, keep) in rows {
+            if !keep {
+                optional.push(lines.len());
+            }
             let padded = format!("{k}{}", " ".repeat(chip - k.chars().count()));
             lines.push(Line::from(vec![
                 Span::raw(" "),
@@ -265,9 +400,17 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         "Everything else goes to the focused pane.",
         theme::faint(),
     )));
-    // On a short screen the blank spacer lines go first, so 80x24 still shows every key.
+    // On a short screen the blank spacer lines go first, then the keys of the scroll mode,
+    // so 80x24 still shows every command.
     if lines.len() as u16 + 2 > area.height {
-        lines.retain(|l| l.width() > 0);
+        let blank = lines.iter().filter(|l| l.width() == 0).count();
+        let drop_optional = lines.len() - blank + 2 > area.height as usize;
+        lines = lines
+            .into_iter()
+            .enumerate()
+            .filter(|(i, l)| l.width() > 0 && !(drop_optional && optional.contains(i)))
+            .map(|(_, l)| l)
+            .collect();
     }
     let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let inner = dialog(f, area, width, lines.len() as u16, t.brand, "stalldeck");
@@ -384,7 +527,11 @@ mod tests {
         for needle in [
             "new pane (",
             "jump to whoever waits",
+            "restart an exited pane",
+            "rename the pane",
             "zoom the focused",
+            "scroll the pane's history",
+            "cost of every session",
             "Everything else",
         ] {
             assert!(text.contains(needle), "`{needle}` missing:\n{text}");

@@ -1,7 +1,7 @@
 //! A pane: the agent's own screen inside a titled border.
 
 use super::{Info, rounded, theme};
-use crate::pty::Pane;
+use crate::pty::{Kind, Pane};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -29,10 +29,11 @@ pub fn render(
         t.surface_hi
     };
 
-    let name = if info.window_title.is_empty() {
-        info.project.clone()
-    } else {
-        info.window_title.clone()
+    // A name given by the user wins over the title the program set.
+    let name = match &info.name {
+        Some(n) => n.clone(),
+        None if !info.window_title.is_empty() => info.window_title.clone(),
+        None => info.project.clone(),
     };
     let name = clip(&name, (rect.width as usize).saturating_sub(24).max(8));
     let head = if info.focused {
@@ -65,9 +66,7 @@ pub fn render(
         let note = format!(" scrollback · {} lines up ", pane.scroll);
         block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))).right_aligned());
     } else if pane.exited() {
-        let code = pane.exit_code().map(|c| format!(" (code {c})")).unwrap_or_default();
-        let note = format!(" exited{code} · close with the prefix, then x ");
-        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::t().bad))).right_aligned());
+        block = block.title_bottom(exit_note(pane.exit_code(), info.kind == Kind::Shell).right_aligned());
     }
     let inner = super::inner(rect);
     f.render_widget(block, rect);
@@ -80,6 +79,26 @@ pub fn render(
     } else {
         None
     }
+}
+
+/// ` exited (code N) · r restart · R resume · x close `: what happened, then the keys (after
+/// the prefix) that deal with it. A shell has nothing to resume.
+fn exit_note(code: Option<u32>, shell: bool) -> Line<'static> {
+    let t = theme::t();
+    let code = code.map(|c| format!(" (code {c})")).unwrap_or_default();
+    let mut spans = vec![Span::styled(format!(" exited{code}"), Style::new().fg(t.bad).bold())];
+    let keys: &[(&str, &str)] = if shell {
+        &[("r", "restart"), ("x", "close")]
+    } else {
+        &[("r", "restart"), ("R", "resume"), ("x", "close")]
+    };
+    for (k, what) in keys {
+        spans.push(Span::styled(" · ", theme::faint()));
+        spans.push(Span::styled(*k, Style::new().fg(t.ink).bold()));
+        spans.push(Span::styled(format!(" {what}"), theme::muted()));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 /// Copies the emulated screen into the buffer. Returns the cursor cell, if visible.
@@ -146,6 +165,16 @@ mod tests {
         assert_eq!(buf[(5, 1)].symbol(), "中");
         assert_eq!(buf[(7, 1)].symbol(), "!");
         assert_eq!(cursor, Some((2 + 6, 1)));
+    }
+
+    #[test]
+    fn the_exit_note_names_the_keys() {
+        let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        assert_eq!(
+            text(exit_note(Some(3), false)),
+            " exited (code 3) · r restart · R resume · x close "
+        );
+        assert_eq!(text(exit_note(None, true)), " exited · r restart · x close ");
     }
 
     #[test]
