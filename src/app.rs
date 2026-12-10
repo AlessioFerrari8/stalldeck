@@ -245,7 +245,9 @@ impl Deck {
     }
 
     /// Records an alert: into the log (the oldest goes past `LOG_CAP`), counted as unread
-    /// unless the log is open, and shown in the footer as `title: body`.
+    /// unless the log is open, and shown in the footer as `title: body`. With the log open the
+    /// selection moves down with the entry it was on, since it counts from the newest; when
+    /// that entry was the oldest and fell off, it stays on the oldest.
     pub fn alert(&mut self, pane: Option<u64>, level: LogLevel, title: String, body: String) {
         self.flash(format!("{title}: {body}"));
         if self.log.len() == LOG_CAP {
@@ -258,8 +260,9 @@ impl Deck {
             title,
             body,
         });
-        if !matches!(self.mode, Mode::Log { .. }) {
-            self.unread += 1;
+        match &mut self.mode {
+            Mode::Log { sel } => *sel = (*sel + 1).min(self.log.len() - 1),
+            _ => self.unread += 1,
         }
     }
 
@@ -281,7 +284,12 @@ impl Deck {
     }
 
     /// Starts `kind`'s program with `args` (like `Kind::resume_args`) in `cwd`, and focuses it.
+    /// A relative `cwd` is taken from the folder the deck was started in and kept absolute, so
+    /// a saved layout opens the same folders wherever it is restored from.
     pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Result<()> {
+        let joined = self.launch_cwd.join(cwd);
+        let cwd = std::path::absolute(&joined).unwrap_or(joined);
+        let cwd = cwd.as_path();
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display());
         }
@@ -1202,6 +1210,22 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_folder_is_kept_absolute() {
+        let mut d = deck();
+        d.launch_cwd = PathBuf::from("/");
+        d.add_pane(Kind::Shell, Path::new("tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("./tmp")).unwrap();
+        assert_eq!(d.panes[0].cwd, Path::new("/tmp"));
+        assert_eq!(d.panes[1].cwd, Path::new("/tmp"));
+        assert_eq!(
+            d.snapshot().panes[0].cwd,
+            Path::new("/tmp"),
+            "the layout saves it absolute"
+        );
+        assert!(d.add_pane(Kind::Shell, Path::new("no-such-folder")).is_err());
+    }
+
+    #[test]
     fn focus_wraps_around() {
         let mut d = deck();
         for _ in 0..3 {
@@ -1706,6 +1730,29 @@ mod tests {
         d.on_key(key('!'));
         d.on_key(key('q'));
         assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn an_alert_while_the_log_is_open_keeps_the_selected_entry() {
+        let mut d = deck();
+        for t in ["a", "b", "c"] {
+            d.alert(None, LogLevel::Info, t.into(), String::new());
+        }
+        d.mode = Mode::Log { sel: 2 };
+        assert_eq!(d.log_entry(2).unwrap().title, "a");
+        d.alert(None, LogLevel::Bad, "d".into(), String::new());
+        assert_eq!(d.mode, Mode::Log { sel: 3 });
+        assert_eq!(d.log_entry(3).unwrap().title, "a", "still the entry the user picked");
+        assert_eq!(d.unread, 3, "the open log reads the new one");
+
+        // A full log drops its oldest: a selection on it stays on the new oldest.
+        while d.log.len() < LOG_CAP {
+            d.alert(None, LogLevel::Info, "x".into(), String::new());
+        }
+        d.mode = Mode::Log { sel: LOG_CAP - 1 };
+        d.alert(None, LogLevel::Info, "y".into(), String::new());
+        assert_eq!(d.mode, Mode::Log { sel: LOG_CAP - 1 });
+        assert!(d.log_entry(LOG_CAP - 1).is_some());
     }
 
     #[test]
