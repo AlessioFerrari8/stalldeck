@@ -7,6 +7,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/home" "$tmp/work/api" "$tmp/work/web" "$tmp/work/docs"
 export DECK_DEMO_HOME="$tmp/home"
+# Saved layouts (prefix w, and last.json at exit) stay in the throwaway home too.
+export XDG_CONFIG_HOME="$tmp/config"
 export PATH="$root/demo/agents:$PATH"
 export SHELL="$root/demo/agents/demo-shell"
 

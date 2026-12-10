@@ -3,6 +3,7 @@
 pub mod app;
 pub mod context;
 pub mod keys;
+pub mod layout;
 pub mod link;
 pub mod pty;
 pub mod stats;

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
     MouseButton, MouseEventKind,
@@ -8,7 +8,8 @@ use crossterm::event::{
 use crossterm::execute;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
-use stalldeck::app::{Action, Deck, Prefix, clean_name};
+use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
+use stalldeck::layout::{self, Layout};
 use stalldeck::pty::Kind;
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
@@ -22,10 +23,22 @@ use std::time::{Duration, Instant};
 /// Several AI coding agents in one terminal, with live context, cost and status for each.
 #[derive(Parser)]
 #[command(version, about)]
+#[command(group(ArgGroup::new("saved").args(["layout", "last"])))]
 struct Args {
     /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`, each optionally
     /// followed by `=name` (`claude:~/api=review`). The directory defaults to the current one.
+    /// With a layout, these open after its panes.
     specs: Vec<String>,
+    /// Open the panes of a saved layout (saved with the prefix and `w`).
+    #[arg(long, short = 'l', value_name = "NAME", conflicts_with = "last")]
+    layout: Option<String>,
+    /// Open the panes the deck had when it last ended.
+    #[arg(long)]
+    last: bool,
+    /// With --layout or --last: ask each agent to continue the session it had, instead of
+    /// starting a new one.
+    #[arg(long, requires = "saved")]
+    resume: bool,
     /// Key that starts a deck command (Ctrl-] by default), like `ctrl-b`.
     #[arg(long, default_value = "ctrl-]")]
     prefix: String,
@@ -99,6 +112,70 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
     Ok((kind, dir, name))
 }
 
+/// What to start for each pane of `l`: kind, directory, name, and the program's arguments.
+/// Without `resume` every agent starts afresh; with it, an agent that had a session is asked
+/// to continue it. A pane of a kind this stalldeck does not know is left out.
+fn restore_plan(l: &Layout, resume: bool) -> Vec<(Kind, PathBuf, Option<String>, Vec<String>)> {
+    l.panes
+        .iter()
+        .filter_map(|p| {
+            let kind = Kind::parse(&p.kind)?;
+            let args = match (&p.session, resume) {
+                (Some(id), true) => kind.resume_args(Some(id)),
+                _ => Vec::new(),
+            };
+            Some((kind, p.cwd.clone(), p.name.clone(), args))
+        })
+        .collect()
+}
+
+/// Opens the panes of `l` (named `name`) in `deck`, then sets its focus and view. A pane that
+/// cannot start (unknown kind, missing directory, missing program) is skipped and noted in
+/// the alert log; the others still open.
+fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
+    for (i, p) in l.panes.iter().enumerate() {
+        if Kind::parse(&p.kind).is_none() {
+            deck.alert(
+                None,
+                LogLevel::Warn,
+                format!("layout {name}"),
+                format!("pane {} skipped: unknown kind `{}`", i + 1, p.kind),
+            );
+        }
+    }
+    // `restore_plan` keeps the known panes in order: pair them with where they were saved.
+    let known = l
+        .panes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| Kind::parse(&p.kind).is_some());
+    // The saved focus, or the nearest pane before it that did open.
+    let mut focus = None;
+    for ((kind, cwd, pane_name, args), (at, saved)) in restore_plan(l, resume).into_iter().zip(known) {
+        match deck.add_pane_with_args(kind, &cwd, &args) {
+            Ok(()) => {
+                if let Some(p) = deck.panes.last_mut() {
+                    p.name = pane_name;
+                    // Kept even without --resume, so R can still continue it later.
+                    p.last_session = saved.session.clone();
+                }
+                if at <= l.focus || focus.is_none() {
+                    focus = Some(deck.panes.len() - 1);
+                }
+            }
+            Err(e) => deck.alert(
+                None,
+                LogLevel::Warn,
+                format!("layout {name}"),
+                format!("{} skipped: {e:#}", kind.label()),
+            ),
+        }
+    }
+    deck.grid = l.grid;
+    deck.sidebar = l.sidebar;
+    deck.focus_index(focus.unwrap_or(0));
+}
+
 /// Turns true when a signal asks the deck to end. Raw mode hides Ctrl-C from the kernel, so
 /// these come from `kill`, a closing terminal or a shutdown; without a handler they would end
 /// the process with the terminal still in raw mode, on the alternate screen, reporting the mouse.
@@ -118,6 +195,20 @@ fn main() -> Result<()> {
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let specs: Vec<_> = args.specs.iter().map(|s| parse_spec(s, &cwd)).collect::<Result<_>>()?;
+    let layouts_dir = layout::dir(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
+    // Read before the screen changes, so a bad name is a plain error.
+    let saved = match args.layout.as_deref().or(args.last.then_some(layout::LAST)) {
+        Some(name) => {
+            let dir = layouts_dir
+                .as_deref()
+                .context("cannot find layouts: neither XDG_CONFIG_HOME nor HOME is set")?;
+            Some((name.to_string(), layout::load(dir, name)?))
+        }
+        None => None,
+    };
     if !std::io::stdout().is_terminal() {
         bail!("stalldeck needs a terminal");
     }
@@ -135,6 +226,7 @@ fn main() -> Result<()> {
     );
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
     deck.bell = !args.no_bell;
+    deck.layouts_dir = layouts_dir;
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
@@ -158,6 +250,10 @@ fn main() -> Result<()> {
         size.height.saturating_sub(4).max(2),
         size.width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
     );
+    if let Some((name, l)) = &saved {
+        restore(&mut deck, name, l, args.resume);
+    }
+    let focus = deck.focus;
     for (kind, dir, name) in specs {
         match deck.add_pane(kind, &dir) {
             Ok(()) => {
@@ -168,7 +264,7 @@ fn main() -> Result<()> {
             Err(e) => deck.flash(format!("{e:#}")),
         }
     }
-    deck.focus_index(0);
+    deck.focus_index(if saved.is_some() { focus } else { 0 });
 
     let result = run(&mut terminal, &mut deck, &dirty, &stop);
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
@@ -180,6 +276,14 @@ fn main() -> Result<()> {
         for line in summary {
             println!("  {line}");
         }
+    }
+    // What was open, for `--last`. Only after a normal end (a signal is one too: `run` returns
+    // for it), never from the signal handler itself, and never an empty deck over a real one.
+    if result.is_ok()
+        && !deck.panes.is_empty()
+        && let Err(e) = deck.save_layout(layout::LAST)
+    {
+        eprintln!("stalldeck: could not save the layout: {e:#}");
     }
     result
 }
@@ -274,5 +378,85 @@ mod tests {
         assert_eq!(spec("shell:/a=b/c"), (Kind::Shell, PathBuf::from("/a=b/c"), None));
         assert_eq!(spec("codex"), (Kind::Codex, cwd.to_path_buf(), None));
         assert!(parse_spec("vim=x", cwd).is_err());
+    }
+
+    #[test]
+    fn a_layout_is_restored_fresh_unless_resumed() {
+        let pane = |kind: &str, session: Option<&str>| layout::SavedPane {
+            kind: kind.into(),
+            cwd: "/work".into(),
+            name: Some("n".into()),
+            session: session.map(String::from),
+        };
+        let l = Layout {
+            version: layout::VERSION,
+            panes: vec![pane("claude", Some("abc")), pane("foo", None), pane("shell", None)],
+            focus: 0,
+            grid: false,
+            sidebar: true,
+        };
+        let fresh = restore_plan(&l, false);
+        assert_eq!(fresh.len(), 2, "the unknown kind is left out");
+        assert!(fresh.iter().all(|p| p.3.is_empty()), "{fresh:?}");
+        assert_eq!(fresh[0].0, Kind::Claude);
+        assert_eq!(fresh[1].0, Kind::Shell);
+        assert_eq!(fresh[0].2.as_deref(), Some("n"));
+        let resumed = restore_plan(&l, true);
+        assert_eq!(resumed[0].3, ["--resume", "abc"]);
+        assert!(resumed[1].3.is_empty(), "a shell has nothing to resume");
+    }
+
+    fn deck() -> Deck {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let stats = stats::start(
+            Options {
+                home: Some(PathBuf::from("/nonexistent")),
+                desktop: false,
+                bell: false,
+                interval: Duration::from_secs(3600),
+            },
+            dirty.clone(),
+        );
+        Deck::new(Prefix(']'), stats, dirty, PathBuf::from("/tmp"))
+    }
+
+    #[test]
+    fn a_missing_directory_skips_only_its_pane() {
+        let pane = |kind: &str, cwd: &str, name: &str| layout::SavedPane {
+            kind: kind.into(),
+            cwd: cwd.into(),
+            name: Some(name.into()),
+            session: Some("s1".into()),
+        };
+        let l = Layout {
+            version: layout::VERSION,
+            panes: vec![
+                pane("shell", "/tmp", "a"),
+                pane("vim", "/tmp", "b"),
+                pane("shell", "/definitely/not/here", "c"),
+                pane("shell", "/", "d"),
+            ],
+            focus: 2,
+            grid: true,
+            sidebar: false,
+        };
+        let mut d = deck();
+        restore(&mut d, "work", &l, false);
+        let names: Vec<_> = d.panes.iter().map(|p| p.name.clone().unwrap()).collect();
+        assert_eq!(names, ["a", "d"]);
+        assert_eq!(d.focus, 0, "the focused pane is gone: the one before it");
+        assert!(d.grid && !d.sidebar);
+        assert_eq!(d.panes[1].last_session.as_deref(), Some("s1"));
+        assert_eq!(d.log.len(), 2, "one entry per skipped pane");
+        assert!(d.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
+        assert!(d.log.iter().any(|e| e.body.contains("/definitely/not/here")));
+    }
+
+    #[test]
+    fn resume_needs_a_layout() {
+        assert!(Args::try_parse_from(["stalldeck", "--resume"]).is_err());
+        assert!(Args::try_parse_from(["stalldeck", "--last", "--resume"]).is_ok());
+        assert!(Args::try_parse_from(["stalldeck", "-l", "work", "--resume", "shell"]).is_ok());
+        assert!(Args::try_parse_from(["stalldeck", "-l", "work", "--last"]).is_err());
     }
 }

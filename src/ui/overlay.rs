@@ -131,18 +131,45 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateT
             let inner = dialog(f, area, 26, lines.len() as u16, t.surface_hi, "new pane");
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Mode::NewDir { kind, input } => {
+        Mode::NewDir {
+            kind,
+            input,
+            cands,
+            sel,
+            recent,
+        } => {
             let w = 60.min(area.width.saturating_sub(8)).max(26);
-            let lines = vec![
-                input_line("start in  ", input, w, theme::accent(*kind)),
-                Line::raw(""),
-                Line::from(vec![
-                    key("Enter"),
-                    Span::styled(" starts   ", theme::muted()),
-                    key("Esc"),
-                    Span::styled(" cancels", theme::muted()),
-                ]),
-            ];
+            let mut lines = vec![input_line("start in  ", input, w, theme::accent(*kind))];
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            // What Tab or ↑↓ offered; before either, the recent directories ↑ would give.
+            let (heading, shown, sel) = if cands.is_empty() {
+                let recent: Vec<String> = deck
+                    .recent_dirs()
+                    .iter()
+                    .map(|d| super::tilde(d, home.as_deref()))
+                    .collect();
+                ("recent", recent, None)
+            } else if *recent {
+                let shown = cands
+                    .iter()
+                    .map(|c| super::tilde(std::path::Path::new(c), home.as_deref()))
+                    .collect();
+                ("recent", shown, *sel)
+            } else {
+                ("matches", cands.clone(), *sel)
+            };
+            lines.extend(choice_lines(heading, &shown, sel, w as usize));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                key("Tab"),
+                Span::styled(" complete  ", theme::muted()),
+                key("↑↓"),
+                Span::styled(" recent  ", theme::muted()),
+                key("Enter"),
+                Span::styled(" start  ", theme::muted()),
+                key("Esc"),
+                Span::styled(" cancel", theme::muted()),
+            ]));
             let inner = dialog(
                 f,
                 area,
@@ -176,6 +203,33 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateT
             let inner = dialog(f, area, w, lines.len() as u16, accent, &title);
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Mode::SaveLayout { input } => {
+            let w = 52.min(area.width.saturating_sub(8)).max(26);
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let place = match &deck.layouts_dir {
+                // The end of a long path says more than its start.
+                Some(d) => format!("in {}", clip_start(&super::tilde(d, home.as_deref()), w as usize - 3)),
+                None => "nowhere: neither XDG_CONFIG_HOME nor HOME is set".into(),
+            };
+            let name = if input.trim().is_empty() { "NAME" } else { input.trim() };
+            let lines = vec![
+                input_line("name  ", input, w, t.brand),
+                Line::from(Span::styled(clip(&place, w as usize), theme::faint())),
+                Line::from(Span::styled(
+                    clip(&format!("open it again with stalldeck -l {name}"), w as usize),
+                    theme::faint(),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    key("Enter"),
+                    Span::styled(" saves   ", theme::muted()),
+                    key("Esc"),
+                    Span::styled(" cancels", theme::muted()),
+                ]),
+            ];
+            let inner = dialog(f, area, w, lines.len() as u16, t.brand, "save layout");
+            f.render_widget(Paragraph::new(lines), inner);
+        }
         Mode::Costs => costs(f, area, deck),
         Mode::Log { sel } => log(f, area, deck, *sel),
         Mode::Inspect => {
@@ -185,11 +239,17 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateT
         }
         Mode::ConfirmQuit => {
             let running = deck.panes.iter().filter(|p| !p.exited()).count();
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("{running} still running. Quit and stop them?"),
-                    theme::bold(),
-                )),
+            let mut lines = vec![Line::from(Span::styled(
+                format!("{running} still running. Quit and stop them?"),
+                theme::bold(),
+            ))];
+            if deck.layouts_dir.is_some() {
+                lines.push(Line::from(Span::styled(
+                    "layout saved to last · reopen with --last",
+                    theme::faint(),
+                )));
+            }
+            lines.extend([
                 Line::raw(""),
                 Line::from(vec![
                     key("y"),
@@ -197,13 +257,48 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateT
                     key("n"),
                     Span::styled(" stay", theme::muted()),
                 ]),
-            ];
+            ]);
             let inner = dialog(f, area, 42, lines.len() as u16, t.warn, "quit");
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Help => help(f, area, deck),
         _ => {}
     }
+}
+
+/// How many choices the new pane dialog lists under its input.
+const CHOICES: usize = 6;
+
+/// The choices under an input: a heading with how many there are, then at most `CHOICES`,
+/// faint, the selected one on `surface_hi` with a `›`. The window follows the selection, and
+/// the rows are always there, empty or not, so the dialog keeps its size while it is used.
+fn choice_lines(heading: &str, items: &[String], sel: Option<usize>, w: usize) -> Vec<Line<'static>> {
+    let t = theme::t();
+    let first = sel.map_or(0, |s| s.saturating_sub(CHOICES - 1));
+    let count = match items.len() {
+        0 => "none".to_string(),
+        n if n > CHOICES => format!("{}–{} of {n}", first + 1, (first + CHOICES).min(n)),
+        n => n.to_string(),
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(heading.to_string(), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" · {count}"), theme::faint()),
+    ])];
+    lines.extend(items.iter().enumerate().skip(first).take(CHOICES).map(|(i, item)| {
+        let text = format!("  {}", clip_start(item, w.saturating_sub(3)));
+        if Some(i) == sel {
+            let pad = " ".repeat(w.saturating_sub(text.chars().count()));
+            Line::from(vec![
+                Span::styled("›", Style::new().fg(t.brand)),
+                Span::styled(text[1..].to_string() + &pad, theme::bold()),
+            ])
+            .patch_style(Style::new().bg(t.surface_hi))
+        } else {
+            Line::from(Span::styled(text, theme::faint()))
+        }
+    }));
+    lines.resize(CHOICES + 1, Line::raw(""));
+    lines
 }
 
 /// `label` then what is typed so far, with its end kept when it is too long, and a caret.
@@ -576,6 +671,7 @@ type HelpRow<'a> = (&'a str, &'a str, bool);
 fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
     // The scroll keys can go on a short screen: the footer shows them while scrolling.
+    // The help row can go too.
     let sections: [(&str, &[HelpRow]); 4] = [
         (
             "Panes",
@@ -594,6 +690,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             &[
                 ("z / ⏎", "tile all panes / zoom the focused tile", true),
                 ("s", "hide or show the sidebar", true),
+                ("w", "save the layout (stalldeck -l NAME)", true),
             ],
         ),
         (
@@ -611,7 +708,8 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
                 ("$", "cost of every session so far", true),
                 ("!", "alert log; Enter goes to the pane", true),
                 ("i", "inspect the focused pane", true),
-                ("?", "this help", true),
+                // Whoever reads this already knows the key.
+                ("?", "this help", false),
                 ("q", "quit", true),
                 (&p, "(twice) send the prefix key itself", true),
             ],
@@ -795,6 +893,7 @@ mod tests {
             "inspect the focused pane",
             "scroll the pane's history",
             "cost of every session",
+            "save the layout",
             "Everything else",
         ] {
             assert!(text.contains(needle), "`{needle}` missing:\n{text}");

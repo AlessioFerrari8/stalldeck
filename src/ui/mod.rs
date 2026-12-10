@@ -537,6 +537,7 @@ const HINTS_PREFIX: &[Hint] = &[
     ("r", "restart", 3),
     (",", "rename", 2),
     ("$", "costs", 3),
+    ("w", "save", 2),
     ("!", "log", 4),
     ("i", "inspect", 2),
     ("?", "help", 9),
@@ -781,7 +782,7 @@ mod tests {
         assert!(fit.iter().map(|h| hint_width(h)).sum::<usize>() <= 80);
         assert!(fit.iter().any(|h| h.0 == "n") && fit.iter().any(|h| h.0 == "?"));
         assert!(fit.len() < HINTS_PREFIX.len());
-        let all = fit_hints(HINTS_PREFIX, 200);
+        let all = fit_hints(HINTS_PREFIX, 240);
         assert_eq!(all.into_iter().copied().collect::<Vec<_>>(), HINTS_PREFIX);
         let order: Vec<_> = HINTS_PREFIX.iter().filter(|h| fit.contains(h)).collect();
         assert_eq!(order, fit, "the order is the original one");

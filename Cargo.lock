@@ -1790,6 +1790,8 @@ dependencies = [
  "crossterm",
  "portable-pty",
  "ratatui",
+ "serde",
+ "serde_json",
  "signal-hook",
  "stalltop",
  "vt100",

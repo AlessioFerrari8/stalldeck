@@ -363,3 +363,54 @@ fn the_log_lists_alerts_newest_first() {
     };
     assert!(row("second  two") < row("first  one"), "{text}");
 }
+
+#[test]
+fn the_new_pane_dialog_lists_the_completions() {
+    let mut d = deck();
+    d.mode = stalldeck::app::Mode::NewDir {
+        kind: Kind::Shell,
+        input: "/work/al".into(),
+        cands: vec!["alpha".into(), "alps".into()],
+        sel: Some(1),
+        recent: false,
+    };
+    let text = screen(&mut d, 80, 24);
+    assert!(text.contains("alpha"), "{text}");
+    assert!(text.contains("› alps"), "the selection is marked: {text}");
+    assert!(text.contains("Tab") && text.contains("complete"), "{text}");
+}
+
+#[test]
+fn the_new_pane_dialog_offers_recent_directories() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+    d.mode = stalldeck::app::Mode::NewDir {
+        kind: Kind::Shell,
+        input: "/x".into(),
+        cands: vec![],
+        sel: None,
+        recent: false,
+    };
+    let text = screen(&mut d, 80, 24);
+    let mut below = text.lines().skip_while(|l| !l.contains("start in")).skip(1);
+    let heading = below.next().unwrap();
+    assert!(heading.contains("recent · 1"), "{text}");
+    assert!(below.next().unwrap().contains("│   /   "), "{text}");
+}
+
+#[test]
+fn quitting_says_the_layout_is_kept() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.mode = stalldeck::app::Mode::ConfirmQuit;
+    assert!(!screen(&mut d, 80, 24).contains("layout saved"));
+    d.layouts_dir = Some(PathBuf::from("/tmp/layouts"));
+    let text = screen(&mut d, 80, 24);
+    assert!(text.contains("layout saved to last"), "{text}");
+    d.mode = stalldeck::app::Mode::SaveLayout { input: "work".into() };
+    let text = screen(&mut d, 80, 24);
+    assert!(
+        text.contains("save layout") && text.contains("stalldeck -l work"),
+        "{text}"
+    );
+}

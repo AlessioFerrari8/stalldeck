@@ -2,6 +2,7 @@
 
 use crate::context;
 use crate::keys;
+use crate::layout::{self, Layout, SavedPane};
 use crate::link::PaneKey;
 use crate::pty::{Kind, Pane};
 use crate::stats::{Stats, Update};
@@ -24,6 +25,8 @@ const FLASH_FOR: Duration = Duration::from_secs(8);
 pub const NAME_MAX: usize = 24;
 /// How many alerts the log keeps; the oldest go first.
 pub const LOG_CAP: usize = 100;
+/// How many recent directories the new pane dialog offers.
+pub const RECENT_MAX: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -34,13 +37,22 @@ pub enum Mode {
     Scroll,
     /// Choosing what to start.
     NewKind,
-    /// Typing the directory for the new pane.
+    /// Typing the directory for the new pane. `cands` are what Tab or ↑↓ offer and `sel` the
+    /// one taken from them; `recent` tells which: folder names that complete the last segment
+    /// of the input, or whole recent directories.
     NewDir {
         kind: Kind,
         input: String,
+        cands: Vec<String>,
+        sel: Option<usize>,
+        recent: bool,
     },
     /// Typing a new name for the focused pane.
     Rename {
+        input: String,
+    },
+    /// Typing the name to save the deck's layout under.
+    SaveLayout {
         input: String,
     },
     /// The cost of every session seen so far.
@@ -182,6 +194,9 @@ pub struct Deck {
     pub pending_bell: bool,
     /// The context warning level of each session, by `Session::key()` (see `context::level`).
     pub ctx_levels: HashMap<String, u8>,
+    /// Where layouts are saved (see `layout::dir`); `None` when there is no home to keep them
+    /// in, and then nothing is saved.
+    pub layouts_dir: Option<PathBuf>,
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -210,6 +225,7 @@ impl Deck {
             bell: false,
             pending_bell: false,
             ctx_levels: HashMap::new(),
+            layouts_dir: None,
             stats,
             dirty,
             next_id: 1,
@@ -261,10 +277,24 @@ impl Deck {
 
     /// Starts `kind` in `cwd` and focuses it.
     pub fn add_pane(&mut self, kind: Kind, cwd: &Path) -> Result<()> {
+        self.add_pane_with_args(kind, cwd, &[])
+    }
+
+    /// Starts `kind`'s program with `args` (like `Kind::resume_args`) in `cwd`, and focuses it.
+    pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Result<()> {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display());
         }
-        let pane = Pane::spawn(self.next_id, kind, cwd, self.pane_size, self.dirty.clone())?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let pane = Pane::spawn_command(
+            self.next_id,
+            kind,
+            kind.program(),
+            &args,
+            cwd,
+            self.pane_size,
+            self.dirty.clone(),
+        )?;
         self.next_id += 1;
         self.panes.push(pane);
         self.focus = self.panes.len() - 1;
@@ -437,6 +467,63 @@ impl Deck {
         self.ctx_levels.get(&s.key()).copied().unwrap_or(0)
     }
 
+    /// The deck as a layout: each pane's kind, directory, name and last session, plus the
+    /// focus and the view.
+    pub fn snapshot(&self) -> Layout {
+        Layout {
+            version: layout::VERSION,
+            panes: self
+                .panes
+                .iter()
+                .map(|p| SavedPane {
+                    kind: p.kind.label().to_string(),
+                    cwd: p.cwd.clone(),
+                    name: p.name.clone(),
+                    session: p.last_session.clone(),
+                })
+                .collect(),
+            focus: self.focus,
+            grid: self.grid,
+            sidebar: self.sidebar,
+        }
+    }
+
+    /// Saves the deck's layout as `name`. Returns where it went.
+    pub fn save_layout(&self, name: &str) -> Result<PathBuf> {
+        let dir = self
+            .layouts_dir
+            .as_deref()
+            .context("no place to save layouts: neither XDG_CONFIG_HOME nor HOME is set")?;
+        layout::save(dir, name, &self.snapshot())
+    }
+
+    /// Directories worth offering for a new pane: those of the open panes and of every session
+    /// seen in the last poll, the most recently active first, each once, at most `RECENT_MAX`.
+    /// A pane counts from its session's last activity, or from its start before it has one.
+    pub fn recent_dirs(&self) -> Vec<PathBuf> {
+        let mut seen: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
+        let mut note = |dir: &Path, at: DateTime<Utc>| match seen.iter_mut().find(|(d, _)| d == dir) {
+            Some(e) => e.1 = e.1.max(at),
+            None => seen.push((dir.to_path_buf(), at)),
+        };
+        for p in &self.panes {
+            let at = self.session(p).map_or(p.spawned_at, |s| s.last_activity);
+            note(&p.cwd, at);
+        }
+        if let Some(u) = &self.update {
+            for s in &u.snapshot.sessions {
+                note(&s.cwd, s.last_activity);
+            }
+        }
+        // Stable: equal times keep the order above, panes first.
+        seen.sort_by_key(|e| std::cmp::Reverse(e.1));
+        seen.into_iter()
+            .map(|(d, _)| d)
+            .filter(|d| d.is_dir())
+            .take(RECENT_MAX)
+            .collect()
+    }
+
     /// The ledger's entries in the order their sessions were first seen.
     pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
         let mut rows: Vec<&LedgerEntry> = self.ledger.values().collect();
@@ -594,27 +681,43 @@ impl Deck {
                     self.mode = Mode::NewDir {
                         kind,
                         input: dir.display().to_string(),
+                        cands: Vec::new(),
+                        sel: None,
+                        recent: false,
                     };
                 }
                 Action::None
             }
-            Mode::NewDir { kind, mut input } => {
+            Mode::NewDir { .. } => {
+                self.on_new_dir_key(key);
+                Action::None
+            }
+            Mode::SaveLayout { mut input } => {
                 match key.code {
                     KeyCode::Esc => self.mode = Mode::Normal,
                     KeyCode::Enter => {
+                        let name = input.trim();
+                        if !layout::valid_name(name) {
+                            // The dialog stays open, so the name can be fixed.
+                            self.flash("use letters, digits, . _ -");
+                            return Action::None;
+                        }
                         self.mode = Mode::Normal;
-                        let dir = expand_home(input.trim());
-                        if let Err(e) = self.add_pane(kind, &dir) {
-                            self.flash(format!("{e:#}"));
+                        match self.save_layout(name) {
+                            Ok(_) => self.flash(format!("layout saved as {name}")),
+                            Err(e) => self.flash(format!("{e:#}")),
                         }
                     }
                     KeyCode::Backspace => {
                         input.pop();
-                        self.mode = Mode::NewDir { kind, input };
+                        self.mode = Mode::SaveLayout { input };
                     }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.mode = Mode::SaveLayout { input: String::new() };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
                         input.push(c);
-                        self.mode = Mode::NewDir { kind, input };
+                        self.mode = Mode::SaveLayout { input };
                     }
                     _ => {}
                 }
@@ -657,6 +760,90 @@ impl Deck {
                 Action::None
             }
         }
+    }
+
+    /// The new pane dialog: typing edits the directory, Tab completes it (then cycles through
+    /// the folders that match), ↑↓ go through the recent directories, Ctrl-U clears and
+    /// Ctrl-W drops the last segment, Enter starts the pane.
+    fn on_new_dir_key(&mut self, key: KeyEvent) {
+        let Mode::NewDir {
+            kind,
+            mut input,
+            mut cands,
+            mut sel,
+            mut recent,
+        } = self.mode.clone()
+        else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Any edit makes what Tab or ↑↓ offered stale.
+        let mut edited = true;
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                let dir = expand_home(input.trim());
+                if let Err(e) = self.add_pane(kind, &dir) {
+                    self.flash(format!("{e:#}"));
+                }
+                return;
+            }
+            KeyCode::Tab if !cands.is_empty() && !recent => {
+                let next = sel.map_or(0, |s| (s + 1) % cands.len());
+                let parent = input.rfind('/').map_or("", |i| &input[..=i]).to_string();
+                input = parent + &cands[next];
+                sel = Some(next);
+                edited = false;
+            }
+            KeyCode::Tab => {
+                let (new, found) = complete(&input);
+                if new == input && found.is_empty() {
+                    self.flash("no folder matches");
+                }
+                (input, cands, sel, recent) = (new, found, None, false);
+                edited = false;
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if !recent {
+                    cands = self.recent_dirs().iter().map(|d| d.display().to_string()).collect();
+                    (sel, recent) = (None, true);
+                }
+                if !cands.is_empty() {
+                    let last = cands.len() - 1;
+                    // The list is newest first: ↑ goes back in time, ↓ forward.
+                    let s = match (key.code == KeyCode::Up, sel) {
+                        (_, None) => 0,
+                        (true, Some(s)) => (s + 1).min(last),
+                        (false, Some(s)) => s.saturating_sub(1),
+                    };
+                    input = cands[s].clone();
+                    sel = Some(s);
+                }
+                edited = false;
+            }
+            // Before the plain characters, which would take these as `u` and `w`.
+            KeyCode::Char('u') if ctrl => input.clear(),
+            KeyCode::Char('w') if ctrl => input = drop_segment(&input),
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if !ctrl => input.push(c),
+            _ => edited = false,
+        }
+        if edited {
+            (cands, sel, recent) = (Vec::new(), None, false);
+        }
+        self.mode = Mode::NewDir {
+            kind,
+            input,
+            cands,
+            sel,
+            recent,
+        };
     }
 
     /// The log dialog: move with ↑↓ (or k j), Enter goes to the pane of the entry if it is
@@ -718,6 +905,11 @@ impl Deck {
                 }
             }
             KeyCode::Char('$') => self.mode = Mode::Costs,
+            KeyCode::Char('w') => {
+                self.mode = Mode::SaveLayout {
+                    input: layout::LAST.into(),
+                }
+            }
             KeyCode::Char('!') => {
                 self.unread = 0;
                 self.mode = Mode::Log { sel: 0 };
@@ -808,7 +1000,17 @@ impl Deck {
 
     pub fn on_paste(&mut self, text: &str) {
         match &mut self.mode {
-            Mode::NewDir { input, .. } => input.push_str(text.trim()),
+            Mode::NewDir {
+                input,
+                cands,
+                sel,
+                recent,
+                ..
+            } => {
+                input.push_str(text.trim());
+                (*cands, *sel, *recent) = (Vec::new(), None, false);
+            }
+            Mode::SaveLayout { input } => input.extend(text.trim().chars().filter(|c| !c.is_control())),
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
@@ -855,6 +1057,63 @@ pub fn on_path(program: &str, path: &OsStr) -> bool {
 pub fn clean_name(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string())
+}
+
+/// `/a/b/c` without its last segment: `/a/b/`. A trailing `/` does not count as a segment,
+/// so `/a/b/` gives `/a/`.
+pub fn drop_segment(s: &str) -> String {
+    let s = s.trim_end_matches('/');
+    match s.rfind('/') {
+        Some(i) => s[..=i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Tab in the new pane dialog. The input is split on its last `/` into a parent and a prefix,
+/// and the parent's folders that start with the prefix are the candidates, sorted; hidden ones
+/// only when the prefix starts with a dot. One candidate gives its whole path and a `/`; more
+/// give their longest common prefix and the list; none gives the input back. The parent is
+/// kept as typed, so a `~` stays a `~`.
+pub fn complete(input: &str) -> (String, Vec<String>) {
+    if input == "~" {
+        return ("~/".into(), Vec::new());
+    }
+    let (parent, prefix) = match input.rfind('/') {
+        Some(i) => (&input[..=i], &input[i + 1..]),
+        None => ("", input),
+    };
+    let dir = if parent.is_empty() {
+        PathBuf::from(".")
+    } else {
+        expand_home(parent)
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (input.to_string(), Vec::new());
+    };
+    let mut found: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        // `metadata` follows links, so a link to a folder counts as one.
+        .filter(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(prefix) && (prefix.starts_with('.') || !n.starts_with('.')))
+        .collect();
+    found.sort();
+    match found.len() {
+        0 => (input.to_string(), Vec::new()),
+        1 => (format!("{parent}{}/", found[0]), Vec::new()),
+        _ => {
+            let common = found.iter().skip(1).fold(found[0].as_str(), |acc, n| {
+                let len = acc
+                    .char_indices()
+                    .zip(n.chars())
+                    .take_while(|((_, a), b)| a == b)
+                    .last()
+                    .map_or(0, |((i, a), _)| i + a.len_utf8());
+                &acc[..len]
+            });
+            (format!("{parent}{common}"), found)
+        }
+    }
 }
 
 pub fn expand_home(s: &str) -> PathBuf {
@@ -922,7 +1181,7 @@ mod tests {
         d.on_key(key('n'));
         assert_eq!(d.mode, Mode::NewKind);
         d.on_key(key('s'));
-        assert!(matches!(&d.mode, Mode::NewDir { kind: Kind::Shell, input } if input == "/tmp"));
+        assert!(matches!(&d.mode, Mode::NewDir { kind: Kind::Shell, input, .. } if input == "/tmp"));
         d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(d.mode, Mode::Normal);
     }
@@ -1479,6 +1738,240 @@ mod tests {
         d.on_key(key('x'));
         assert_eq!(d.mode, Mode::Normal, "any key closes it");
         assert_eq!(d.panes.len(), 1, "and does nothing else");
+    }
+
+    /// A fresh directory under the system temp dir, unique to this process and call; the
+    /// caller removes it.
+    fn scratch(what: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("stalldeck-{what}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn tab_completes_folders_only() {
+        let d = scratch("complete");
+        for sub in ["alpha", "alps", "beta", ".git"] {
+            std::fs::create_dir(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("alpine.txt"), "").unwrap();
+        let t = d.display().to_string();
+        let al = complete(&format!("{t}/al"));
+        let b = complete(&format!("{t}/b"));
+        let dot = complete(&format!("{t}/."));
+        let zz = complete(&format!("{t}/zz"));
+        let all = complete(&format!("{t}/"));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(al, (format!("{t}/alp"), vec!["alpha".into(), "alps".into()]));
+        assert_eq!(b, (format!("{t}/beta/"), vec![]));
+        assert_eq!(dot, (format!("{t}/.git/"), vec![]), "hidden only after a dot");
+        assert_eq!(zz, (format!("{t}/zz"), vec![]));
+        assert_eq!(all.1, ["alpha", "alps", "beta"], "no file, no hidden folder");
+    }
+
+    #[test]
+    fn completion_keeps_the_tilde() {
+        let home = std::env::var("HOME").unwrap();
+        let (input, cands) = complete("~/");
+        assert!(input.starts_with("~/"), "{input}");
+        assert!(cands.iter().all(|c| !c.contains('/')), "{cands:?}");
+        assert!(Path::new(&home).is_dir());
+        assert_eq!(complete("~"), ("~/".into(), vec![]));
+    }
+
+    #[test]
+    fn repeated_tab_cycles_through_the_candidates() {
+        let d = scratch("cycle");
+        for sub in ["alpha", "alps"] {
+            std::fs::create_dir(d.join(sub)).unwrap();
+        }
+        let t = d.display().to_string();
+        let mut deck = deck();
+        deck.mode = Mode::NewDir {
+            kind: Kind::Shell,
+            input: format!("{t}/a"),
+            cands: vec![],
+            sel: None,
+            recent: false,
+        };
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let input = |deck: &Deck| match &deck.mode {
+            Mode::NewDir { input, .. } => input.clone(),
+            other => panic!("{other:?}"),
+        };
+        deck.on_key(tab);
+        let first = input(&deck);
+        deck.on_key(tab);
+        let second = input(&deck);
+        deck.on_key(tab);
+        let third = input(&deck);
+        deck.on_key(tab);
+        let wrapped = input(&deck);
+        deck.on_key(key('/'));
+        let typed = deck.mode.clone();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(first, format!("{t}/alp"));
+        assert_eq!(second, format!("{t}/alpha"));
+        assert_eq!(third, format!("{t}/alps"));
+        assert_eq!(wrapped, format!("{t}/alpha"));
+        assert!(
+            matches!(typed, Mode::NewDir { cands, sel: None, .. } if cands.is_empty()),
+            "typing drops the candidates"
+        );
+    }
+
+    fn new_dir(input: &str) -> Mode {
+        Mode::NewDir {
+            kind: Kind::Shell,
+            input: input.into(),
+            cands: vec![],
+            sel: None,
+            recent: false,
+        }
+    }
+
+    #[test]
+    fn ctrl_u_clears_and_ctrl_w_drops_a_segment() {
+        let mut d = deck();
+        d.mode = new_dir("/a/b/c");
+        d.on_key(ctrl('w'));
+        assert_eq!(d.mode, new_dir("/a/b/"));
+        d.on_key(ctrl('w'));
+        assert_eq!(d.mode, new_dir("/a/"));
+        d.on_key(ctrl('u'));
+        assert_eq!(d.mode, new_dir(""));
+        assert_eq!(drop_segment("/a"), "/");
+        assert_eq!(drop_segment("rel"), "");
+    }
+
+    #[test]
+    fn arrows_walk_the_recent_directories() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.mode = new_dir("/x");
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let input = |d: &Deck| match &d.mode {
+            Mode::NewDir { input, .. } => input.clone(),
+            other => panic!("{other:?}"),
+        };
+        d.on_key(up);
+        assert_eq!(input(&d), "/", "the newest pane first");
+        d.on_key(up);
+        assert_eq!(input(&d), "/tmp");
+        d.on_key(up);
+        assert_eq!(input(&d), "/tmp", "it stops at the oldest");
+        d.on_key(down);
+        assert_eq!(input(&d), "/");
+    }
+
+    #[test]
+    fn recent_directories_are_listed_once() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        assert_eq!(d.recent_dirs(), [PathBuf::from("/tmp")]);
+        d.update = Some(needs_you_update(999, Utc::now()));
+        assert_eq!(
+            d.recent_dirs(),
+            [PathBuf::from("/tmp")],
+            "a session in the same place too"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_names_sessions_and_the_view() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.panes[0].name = Some("logs".into());
+        d.panes[1].last_session = Some("abc".into());
+        d.grid = true;
+        let l = d.snapshot();
+        assert_eq!(l.version, layout::VERSION);
+        assert_eq!(l.panes.len(), 2);
+        assert_eq!(l.panes[0].name.as_deref(), Some("logs"));
+        assert_eq!(l.panes[0].kind, "shell");
+        assert_eq!(l.panes[1].cwd, Path::new("/"));
+        assert_eq!(l.panes[1].session.as_deref(), Some("abc"));
+        assert!(l.grid && l.sidebar);
+        assert_eq!(l.focus, 1);
+    }
+
+    #[test]
+    fn w_saves_the_layout_under_a_valid_name() {
+        let dir = scratch("save");
+        let mut d = deck();
+        d.layouts_dir = Some(dir.clone());
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        d.on_key(ctrl('b'));
+        d.on_key(key('w'));
+        assert_eq!(d.mode, Mode::SaveLayout { input: "last".into() });
+        d.on_key(ctrl('u'));
+        for c in "demo".chars() {
+            d.on_key(key(c));
+        }
+        d.on_key(enter);
+        let saved = dir.join("demo.json").is_file();
+        let flash = d.current_flash().map(String::from);
+
+        d.on_key(ctrl('b'));
+        d.on_key(key('w'));
+        d.on_key(ctrl('u'));
+        for c in "../x".chars() {
+            d.on_key(key(c));
+        }
+        d.on_key(enter);
+        let refused = d.current_flash().map(String::from);
+        let still_open = d.mode.clone();
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let outside = dir.parent().unwrap().join("x.json").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(saved);
+        assert_eq!(flash.as_deref(), Some("layout saved as demo"));
+        assert_eq!(refused.as_deref(), Some("use letters, digits, . _ -"));
+        assert_eq!(
+            still_open,
+            Mode::SaveLayout { input: "../x".into() },
+            "the name can be fixed"
+        );
+        assert_eq!(files, ["demo.json"]);
+        assert!(!outside);
+        d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn saving_without_a_place_says_so() {
+        let mut d = deck();
+        d.mode = Mode::SaveLayout { input: "work".into() };
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(d.mode, Mode::Normal);
+        assert!(
+            d.current_flash().is_some_and(|f| f.contains("no place")),
+            "{:?}",
+            d.current_flash()
+        );
+    }
+
+    #[test]
+    fn a_pane_can_start_with_arguments() {
+        let mut d = deck();
+        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), "exit 4".into()])
+            .unwrap();
+        wait_until("the shell to exit", || d.panes[0].exited());
+        assert_eq!(d.panes[0].exit_code(), Some(4));
     }
 
     #[test]
