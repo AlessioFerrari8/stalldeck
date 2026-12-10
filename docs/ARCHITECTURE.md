@@ -39,11 +39,11 @@ and each pane's `exited` flag.
 | `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
 | `stats.rs` | the polling thread around stalltop; produces `Update`s | thread |
 | `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys | state, spawns panes |
-| `ui/theme.rs` | colours, gauge, sparkline, status marks, context windows | yes |
-| `ui/mod.rs` | layout (`Frames`), tiling, header, footer, `Info` | draws |
+| `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, status marks, context windows | yes (one `OnceLock`) |
+| `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
 | `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane, quit, help, the empty state | draws |
+| `ui/overlay.rs` | new pane, quit, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, event loop, mouse, panic hook | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
@@ -75,7 +75,8 @@ it, and `Drop` kills the program.
 **Output.** The reader thread feeds 16 KiB chunks to a `vt100::Parser` (5000 lines of
 scrollback) and raises `dirty`. When a read returns 0 bytes or an error (Linux reports `EIO`
 on the master once the program is gone) it marks the pane exited; the exit code is read
-later with `try_wait`. A pane that has exited stays on screen, with its exit code in the
+later with `try_wait` (`ui::infos` asks while the pane is exited, and `Pane` keeps the code
+once the program has been reaped). A pane that has exited stays on screen, with its exit code in the
 border, until it is closed.
 
 **Terminal queries.** Programs ask the terminal questions and wait for the answer. The
@@ -142,10 +143,15 @@ when the width is at least 84 columns and it is not hidden), the cards, and the 
 every visible pane. It is a pure function of the area and the deck, so the mouse handler
 calls the same code to find what was clicked.
 
-- **Cards** are six rows (a border around four lines: status and model, project, context
-  gauge, cost and sparkline) while they all fit, and three (a border around one line: mark,
-  project, context %) when they do not. If some still do not fit, the last sidebar row says
-  `+N more` and no card is drawn over it.
+- **Cards** have a column of padding inside each side. An agent's card is six rows (a border
+  around four lines: status, project, context gauge, cost and sparkline; the model and the
+  session's age sit in the top border), a shell's is four (running or exited with its code;
+  project and window title or directory). While the full heights add up to more than the
+  sidebar, every card is three rows (a border around one line: mark, project, context %). If
+  some still do not fit, the last sidebar row says `+N more` and no card is drawn over it.
+  A status with a detail (needs you, rate-limited) gives the detail the second line and moves
+  the project up next to the status; the detail loses its `· waiting …` tail and its
+  `permission:` label before it is cut.
 - **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
   are `ceil(sqrt(n))`, rows are `ceil(n / cols)`, and the last row holds the remainder
   (four panes make 2×2, three make 2+1, five make 3+2).
@@ -153,8 +159,33 @@ calls the same code to find what was clicked.
   style into the ratatui buffer, skips the continuation cell of a wide character so that
   later cells stay aligned, and returns the cursor position for the focused pane.
 - **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
-  and 1M when the model name carries `[1m]` or `-1m`. The colour is green below 60 %, amber
-  below 85 % and red above that. A shell has no window and no gauge.
+  and 1M when the model name carries `[1m]` or `-1m`. It fills in eighths of a cell
+  (`▏`…`▉`), and every filled cell takes the colour of its place: green below 60 %, amber
+  below 85 %, red above. The empty part is a faint line with a `┊` tick on each threshold.
+  The percentage turns bold red at 85 %. A shell has no window and no gauge.
+- **The sparkline** is always as wide as its slot, aligned right, with a faint `▁` baseline
+  for minutes without tokens; older minutes are the agent's colour dimmed, the current one
+  bold.
+- **Focus and alerts.** The focused pane and card carry their title as a coloured label and a
+  border in the agent's colour; the others have a dim border and a muted title. A pane that
+  needs you pulses its border amber and shows ` ▲ NEEDS YOU ` as a label on the right
+  (` ◼ LIMITED ` in red when rate-limited); its card pulses with it.
+- **Dialogs** dim everything under them (`dim_backdrop`), then draw a rounded box with a
+  padding of one cell and a one-cell shadow. The help lists its keys by section, with every
+  key chip as wide as the widest, so the descriptions form one column.
+
+**Theme.** `ui::theme::Theme` holds every colour the deck draws with (ink, muted, faint,
+surface, surface_hi, good, warn, bad, on_accent, brand, one accent per agent) and a `mono`
+flag. `--theme` (or `$STALLDECK_THEME`) picks one of four palettes: ember, mocha, nord,
+mono; `NO_COLOR` forces mono. `main` works out the colour depth (`--color`, or
+`detect_depth($COLORTERM, $TERM)`: truecolor, 256 or 16) and calls `theme::init` once,
+before the terminal opens. `Theme::build` converts the palette right there: 24-bit colours
+stay as they are, at 256 they become the nearest entry of the 6×6×6 cube or the grey ramp,
+and at 16 every role gets a named colour, so the terminal's own palette decides. Drawing
+code reads `theme::t()` and never thinks about depth. Without `init`, `t()` is ember in
+24-bit colour whatever the environment says, which keeps the tests deterministic. In mono,
+labels and key chips are reverse video and the gauge is drawn with `#`, `-` and `|`. The
+content of the panes is never themed: `draw_screen` copies the program's own colours.
 - **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
   input side (fresh input plus cache reads and writes) of the latest billed message. Total
   tokens cannot give this, because they keep growing after the context is compacted. For
@@ -221,8 +252,9 @@ protocol, inline images, the clipboard escape (OSC 52).
 
 ## Testing
 
-- Unit tests next to the code: key encoding, matching, the deck's state machine, layout,
-  theme.
+- Unit tests next to the code: key encoding, matching, the deck's state machine, layout and
+  card heights, theme (depth detection, the 256-colour fallback, gauge, sparkline), the
+  cards, the help's alignment and the dimmed backdrop.
 - `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
   terminal queries, a missing program, and a 240 KB write into a program that is not reading,
   which has to return at once and arrive intact once the program reads.

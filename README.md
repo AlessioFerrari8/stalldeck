@@ -77,6 +77,12 @@ the pane under the pointer.
 | `--no-notify` | no desktop notifications |
 | `--no-bell` | no terminal bell on alerts |
 | `--home <dir>` | read agent data from another home directory |
+| `--theme <name>` | colours: `ember` (default), `mocha` (Catppuccin), `nord`, `mono`; also `$STALLDECK_THEME` |
+| `--color <depth>` | `truecolor`, `256` or `16`; detected from `$COLORTERM` and `$TERM` when left out |
+
+`NO_COLOR` (set and not empty) forces `mono`: no colour at all, the focus and the alerts are
+drawn with bold, dim and reverse video. The themes colour the deck only; what runs inside a
+pane keeps its own colours.
 
 The sidebar needs a terminal at least 84 columns wide; below that it hides itself and the
 panes get the whole width (the header and footer still show who needs you).
@@ -107,10 +113,14 @@ What the card shows comes from the session:
 
 | | |
 |---|---|
+| Border | the model and the session's age |
 | Status | working, idle, **needs you** (what it waits for), rate-limited, exited |
-| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]` |
+| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]`; ticks at 60 % and 85 %, where it turns amber and red |
 | Tokens, cost | summed over the session; cost is API-equivalent |
-| Sparkline | tokens per minute over the last 12 minutes |
+| Sparkline | tokens per minute over the last 12 minutes, the current minute in bold |
+
+A shell has a smaller card: running or exited (with the exit code), the project and the
+window title or directory.
 
 Only agents running in this deck raise alerts. The design is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
