@@ -62,11 +62,24 @@ pub fn render(
         }
         None => {}
     }
-    if pane.scroll > 0 {
+    let note = if pane.scroll > 0 {
         let note = format!(" scrollback · {} lines up ", pane.scroll);
-        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))).right_aligned());
+        Some(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))))
     } else if pane.exited() {
-        block = block.title_bottom(exit_note(pane.exit_code(), info.kind == Kind::Shell).right_aligned());
+        Some(exit_note(pane.exit_code(), info.kind == Kind::Shell))
+    } else {
+        None
+    };
+    // A context past the warning line shows on the left of the bottom border; the note on the
+    // right wins when both do not fit.
+    let note_w = note.as_ref().map_or(0, Line::width);
+    if let Some(badge) = context_badge(info.context_fraction())
+        && badge.width() + note_w + 3 <= rect.width as usize
+    {
+        block = block.title_bottom(badge);
+    }
+    if let Some(note) = note {
+        block = block.title_bottom(note.right_aligned());
     }
     let inner = super::inner(rect);
     f.render_widget(block, rect);
@@ -79,6 +92,15 @@ pub fn render(
     } else {
         None
     }
+}
+
+/// ` ctx 92% ` as a label in the gauge's colour, once the context reaches the warning line.
+fn context_badge(frac: Option<f64>) -> Option<Line<'static>> {
+    let frac = frac.filter(|&f| f >= crate::context::WARN_AT)?;
+    Some(Line::from(Span::styled(
+        format!(" ctx {:.0}% ", frac * 100.0),
+        theme::label(theme::fill(frac)),
+    )))
 }
 
 /// ` exited (code N) · r restart · R resume · x close `: what happened, then the keys (after
@@ -175,6 +197,14 @@ mod tests {
             " exited (code 3) · r restart · R resume · x close "
         );
         assert_eq!(text(exit_note(None, true)), " exited · r restart · x close ");
+    }
+
+    #[test]
+    fn the_context_badge_appears_from_85_percent() {
+        let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        assert!(context_badge(Some(0.84)).is_none());
+        assert!(context_badge(None).is_none());
+        assert_eq!(context_badge(Some(0.92)).map(text).as_deref(), Some(" ctx 92% "));
     }
 
     #[test]

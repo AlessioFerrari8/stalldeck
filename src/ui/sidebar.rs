@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use stalltop::model::Status;
+use stalltop::model::{EventKind, Status};
 use stalltop::providers::clip;
 use stalltop::ui::format as fmt;
 
@@ -121,48 +121,41 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
 
     let text_style = mark_style.remove_modifier(Modifier::BOLD);
     let mut lines = Vec::new();
-    // Lines 1 and 2: status and project. A status that waits on something (a permission, a
-    // usage limit) brings a detail that needs a line of its own: the project then moves up,
-    // next to the status.
-    match (info.status(), info.exited) {
-        (Some(st @ (Status::NeedsYou { .. } | Status::RateLimited { .. })), false) => {
-            let head = format!("{} · ", st.label());
-            let room = w.saturating_sub(2 + head.chars().count());
-            let mut first = vec![
-                Span::styled(format!("{mark} "), mark_style),
-                Span::styled(head, mark_style),
-            ];
-            first.push(Span::styled(clip(info.display_name(), room), project_style));
-            lines.push(Line::from(first));
-            lines.push(Line::from(Span::styled(
-                fit_detail(&fmt::status_detail(st, now), w.saturating_sub(2)),
-                text_style,
-            )));
-            // The detail sits under the status words, not under the mark.
-            lines[1].spans.insert(0, Span::raw("  "));
-        }
-        (st, exited) => {
-            let text = match (st, exited) {
-                (_, true) => "exited".to_string(),
-                (Some(st), _) => fmt::status_detail(st, now),
-                (None, _) => "starting…".to_string(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{mark} "), mark_style),
-                Span::styled(clip(&text, w.saturating_sub(2)), text_style),
-            ]));
-            lines.push(Line::from(place_spans(info, w, project_style)));
-        }
-    }
+    // Line 1: the status. Waiting on a person or on a limit says for how long, or until when;
+    // what exactly it waits for goes on line 3.
+    let status = match (info.status(), info.exited) {
+        (_, true) => ("exited".to_string(), text_style),
+        (Some(st @ Status::NeedsYou { since, .. }), _) => (
+            format!("{} · waiting {}", st.label(), fmt::wait((now - *since).num_seconds())),
+            mark_style,
+        ),
+        (Some(st @ Status::RateLimited { .. }), _) => (fmt::status_detail(st, now), mark_style),
+        (Some(st), _) => (fmt::status_detail(st, now), text_style),
+        (None, _) => ("starting…".to_string(), text_style),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{mark} "), mark_style),
+        Span::styled(fit_detail(&status.0, w.saturating_sub(2)), status.1),
+    ]));
+    // Line 2: the name or project.
+    lines.push(Line::from(place_spans(info, w, project_style)));
+    // Line 3: what it is doing now.
+    lines.push(doing_line(info, w, now, accent));
 
-    // Line 3: context gauge.
+    // Line 4: context gauge.
     match (info.context_fraction(), info.session.as_ref()) {
         (Some(frac), Some(s)) => {
-            let pct = format!(" {:>3.0}%", frac * 100.0);
+            // Once the deck has warned about it, the percentage says so.
+            let alarm = info.context_alarm() > 0;
+            let pct = if alarm {
+                format!(" ⚠ {:.0}%", frac * 100.0)
+            } else {
+                format!(" {:>3.0}%", frac * 100.0)
+            };
             let tokens = format!(" {}", fmt::tokens(s.context_tokens));
             let label_w = pct.chars().count() + tokens.chars().count();
             let bar = w.saturating_sub(label_w + 4).clamp(GAUGE_MIN, GAUGE_MAX);
-            let pct_style = if frac >= theme::MARKS[1] {
+            let pct_style = if alarm || frac >= theme::MARKS[1] {
                 Style::new().fg(t.bad).add_modifier(Modifier::BOLD)
             } else {
                 theme::muted()
@@ -180,7 +173,7 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         _ => lines.push(Line::from(Span::styled("ctx —", theme::faint()))),
     }
 
-    // Line 4: cost and tokens, activity sparkline on the right.
+    // Line 5: cost and tokens, activity sparkline on the right.
     match &info.session {
         Some(s) => {
             let text = format!("{} · {} tok", fmt::cost(s.cost_usd), fmt::tokens(s.tokens.total()));
@@ -199,6 +192,43 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         None => lines.push(Line::from(Span::styled("no session data yet", theme::faint()))),
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// What the agent is doing, in `w` cells: the request it waits on (amber), else its latest
+/// tool call with a glyph for the kind of tool, else how long it has been quiet.
+fn doing_line(info: &Info, w: usize, now: DateTime<Utc>, accent: Color) -> Line<'static> {
+    let t = theme::t();
+    let Some(s) = &info.session else {
+        return Line::from(Span::styled(clip("  waiting for a session", w), theme::faint()));
+    };
+    if let (Status::NeedsYou { what, .. }, false) = (&s.status, info.exited) {
+        return Line::from(vec![
+            Span::raw("  "),
+            Span::styled(fit_detail(what, w.saturating_sub(2)), Style::new().fg(t.warn)),
+        ]);
+    }
+    let tool = s
+        .recent_events
+        .iter()
+        .rev()
+        .find(|e| e.kind == EventKind::Tool)
+        .map(|e| e.text.as_str())
+        .or(s.last_tool.as_deref());
+    match tool {
+        Some(text) => {
+            let name = text.split_whitespace().next().unwrap_or("");
+            vec![
+                Span::styled(format!("{} ", theme::tool_glyph(name)), Style::new().fg(accent)),
+                Span::styled(clip(text, w.saturating_sub(2)), theme::muted()),
+            ]
+            .into()
+        }
+        None if matches!(s.status, Status::Working { .. }) => Line::from(Span::styled("  thinking…", theme::faint())),
+        None => {
+            let quiet = fmt::age((now - s.last_activity).num_seconds());
+            Line::from(Span::styled(clip(&format!("  idle since {quiet}"), w), theme::faint()))
+        }
+    }
 }
 
 /// A shell has no session: its card says whether it runs and where.
@@ -260,7 +290,7 @@ fn place_spans(info: &Info, w: usize, style: Style) -> Vec<Span<'static>> {
 }
 
 /// `s` in `max` cells, cut at the start: the end of a path says more than its beginning.
-fn clip_start(s: &str, max: usize) -> String {
+pub(super) fn clip_start(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
         return s.to_string();
@@ -330,7 +360,9 @@ mod tests {
             focused,
             exited: false,
             exit_code: None,
+            pid: None,
             session: None,
+            ctx_level: 0,
         }
     }
 
@@ -343,7 +375,7 @@ mod tests {
 
     #[test]
     fn card_without_session_says_so() {
-        let text = draw(&info(Kind::Claude, true), 32, 6, false);
+        let text = draw(&info(Kind::Claude, true), 32, 7, false);
         assert!(text.contains("1 claude"), "{text}");
         assert!(text.contains("starting…"), "{text}");
         assert!(text.contains("demo"), "{text}");
@@ -394,8 +426,9 @@ mod tests {
             &act,
             now,
         ));
-        let text = draw(&i, 32, 6, false);
+        let text = draw(&i, 32, 7, false);
         assert!(text.contains("npm run build"), "{text}");
+        assert!(text.contains("needs you · waiting"), "{text}");
         let top = text.lines().next().unwrap();
         assert!(top.contains("opus-5-5"), "the model sits in the top border: {text}");
     }
@@ -404,12 +437,74 @@ mod tests {
     fn a_named_card_shows_the_name_then_the_project() {
         let mut i = info(Kind::Claude, false);
         i.name = Some("review".into());
-        let text = draw(&i, 32, 6, false);
+        let text = draw(&i, 32, 7, false);
         assert!(text.contains("review demo"), "{text}");
         assert!(draw(&i, 32, 3, true).contains("review"), "compact too");
         let mut shell = info(Kind::Shell, false);
         shell.name = Some("logs".into());
         assert!(draw(&shell, 32, 4, false).contains("logs demo"));
+    }
+
+    fn claude_info(act: &Activity, status: Status) -> Info {
+        let now = Utc::now();
+        let mut i = info(Kind::Claude, false);
+        i.session = Some(into_session(
+            Agent::Claude,
+            "abc",
+            Some(1),
+            Path::new("/work/demo"),
+            now - chrono::Duration::minutes(5),
+            status,
+            act,
+            now,
+        ));
+        i
+    }
+
+    #[test]
+    fn doing_now_shows_the_latest_tool_or_how_long_it_is_quiet() {
+        use stalltop::model::Event;
+        let now = Utc::now();
+        let mut act = Activity::default();
+        act.push_event(Event {
+            at: now,
+            kind: EventKind::Tool,
+            text: "Bash cargo test".into(),
+        });
+        act.push_event(Event {
+            at: now,
+            kind: EventKind::Reply,
+            text: "All green.".into(),
+        });
+        let text = draw(&claude_info(&act, Status::Working { quiet_secs: 0 }), 32, 7, false);
+        assert!(text.contains("$ Bash cargo test"), "{text}");
+
+        let quiet = Activity {
+            last_activity: Some(now - chrono::Duration::minutes(3)),
+            ..Default::default()
+        };
+        let text = draw(&claude_info(&quiet, Status::Idle), 32, 7, false);
+        assert!(text.contains("idle since 3m"), "{text}");
+    }
+
+    #[test]
+    fn a_context_the_deck_warned_about_is_flagged() {
+        let mut act = Activity::default();
+        act.add_usage(
+            Utc::now(),
+            &stalltop::model::TokenUsage {
+                input: 180_000,
+                ..Default::default()
+            },
+            None,
+        );
+        let mut i = claude_info(&act, Status::Idle);
+        let text = draw(&i, 32, 7, false);
+        assert!(text.contains("⚠ 90%"), "the fraction alone is enough: {text}");
+        i.ctx_level = 1;
+        i.session.as_mut().unwrap().context_tokens = 160_000;
+        let text = draw(&i, 32, 7, false);
+        assert!(text.contains("⚠ 80%"), "the deck's level holds above 75 %: {text}");
     }
 
     #[test]

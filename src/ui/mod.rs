@@ -19,8 +19,9 @@ use stalltop::ui::format as fmt;
 pub const SIDEBAR_W: u16 = 32;
 /// Below this width the sidebar would crowd the panes out.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 84;
-/// Rows of an agent's card: a border around status, project, context and cost.
-const CARD_FULL: u16 = 6;
+/// Rows of an agent's card: a border around status, project, what it is doing, context and
+/// cost.
+const CARD_FULL: u16 = 7;
 /// Rows of a shell's card: a border around its state and where it runs.
 const CARD_SHELL: u16 = 4;
 /// Rows of any card when they do not all fit: a border around one line.
@@ -189,12 +190,18 @@ fn tab_strip(area: Rect, right: usize, tabs: &[TabInfo]) -> (Vec<(usize, Placed)
     (out, more)
 }
 
-/// The right end of the header: `▲ N` while some agents need you, then cost, tokens and the
-/// time.
+/// The right end of the header: `! N` while some alerts are unread, `▲ N` while some agents
+/// need you, then cost, tokens and the time.
 fn header_right(deck: &Deck, clock: &str) -> Vec<Span<'static>> {
     let (cost, tokens) = deck.totals();
     let needs = deck.needs_you();
     let mut spans = Vec::new();
+    if deck.unread > 0 {
+        spans.push(Span::styled(
+            format!("! {}  ", deck.unread),
+            Style::new().fg(theme::t().warn).bold(),
+        ));
+    }
     if needs > 0 {
         spans.push(Span::styled(
             format!("▲ {needs}  "),
@@ -319,7 +326,11 @@ pub struct Info {
     pub exited: bool,
     /// Exit code, once the program is gone and has been reaped.
     pub exit_code: Option<u32>,
+    /// The pane's process id, while the deck knows it.
+    pub pid: Option<u32>,
     pub session: Option<Session>,
+    /// The deck's context warning level for the session (0, 1 or 2; see `context::level`).
+    pub ctx_level: u8,
 }
 
 impl Info {
@@ -346,9 +357,14 @@ impl Info {
 
     /// Fraction of the context window in use, when known.
     pub fn context_fraction(&self) -> Option<f64> {
-        let s = self.session.as_ref()?;
-        let window = theme::context_window(self.kind, s.model.as_deref());
-        (window > 0 && s.context_tokens > 0).then(|| s.context_tokens as f64 / window as f64)
+        crate::context::fraction(self.kind, self.session.as_ref()?)
+    }
+
+    /// How loud the context is: the deck's level, or what the fraction alone says when the
+    /// deck has not seen it yet.
+    pub fn context_alarm(&self) -> u8 {
+        let now = self.context_fraction().map_or(0, |f| crate::context::level(0, f));
+        self.ctx_level.max(now)
     }
 }
 
@@ -373,7 +389,9 @@ pub fn infos(deck: &mut Deck) -> Vec<Info> {
             focused: i == deck.focus,
             exited: p.exited(),
             exit_code,
+            pid: p.pid,
             session: deck.session(p).cloned(),
+            ctx_level: deck.session(p).map_or(0, |s| deck.ctx_level(s)),
         })
         .collect()
 }
@@ -416,7 +434,7 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
         }
     }
     footer(f, frames.footer, deck);
-    overlay::render(f, f.area(), deck);
+    overlay::render(f, f.area(), deck, &infos, now);
     if let Some(c) = cursor {
         f.set_cursor_position(c);
     }
@@ -519,6 +537,8 @@ const HINTS_PREFIX: &[Hint] = &[
     ("r", "restart", 3),
     (",", "rename", 2),
     ("$", "costs", 3),
+    ("!", "log", 4),
+    ("i", "inspect", 2),
     ("?", "help", 9),
     ("q", "quit", 7),
 ];
@@ -678,7 +698,7 @@ mod tests {
         let kinds = [Kind::Claude, Kind::Claude, Kind::Shell, Kind::Shell];
         // The sidebar of a 120x30 screen: 28 rows under the header.
         let c = cards(Rect::new(0, 1, SIDEBAR_W, 28), &kinds);
-        assert_eq!(c.iter().map(|(_, r, _)| r.height).collect::<Vec<_>>(), [6, 6, 4, 4]);
+        assert_eq!(c.iter().map(|(_, r, _)| r.height).collect::<Vec<_>>(), [7, 7, 4, 4]);
         assert!(c.iter().all(|(_, _, compact)| !compact));
         for pair in c.windows(2) {
             assert_eq!(pair[0].1.y + pair[0].1.height, pair[1].1.y, "cards are contiguous");
@@ -687,7 +707,13 @@ mod tests {
 
     #[test]
     fn cards_turn_compact_when_they_do_not_fit() {
-        let c = cards(Rect::new(0, 0, SIDEBAR_W, 20), &[Kind::Claude; 4]);
+        // Four agent cards take 28 rows: they fit in 28 and turn compact in 27.
+        assert!(
+            cards(Rect::new(0, 0, SIDEBAR_W, 28), &[Kind::Claude; 4])
+                .iter()
+                .all(|c| !c.2)
+        );
+        let c = cards(Rect::new(0, 0, SIDEBAR_W, 27), &[Kind::Claude; 4]);
         assert_eq!(c.len(), 4);
         assert!(c.iter().all(|(_, r, compact)| *compact && r.height == CARD_COMPACT));
     }

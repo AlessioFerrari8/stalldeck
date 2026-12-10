@@ -290,3 +290,76 @@ fn an_exited_pane_says_how_to_restart_it() {
     let footer = text.lines().last().unwrap_or_default();
     assert!(footer.contains("EXITED") && footer.contains("restart"), "{footer}");
 }
+
+/// A shell labelled as Claude (a test must never start the real one), linked to a session in
+/// /work/api that `edit` can change.
+fn linked_pane(edit: impl FnOnce(&mut stalltop::model::Session)) -> Deck {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.panes[0].kind = Kind::Claude;
+    let mut u = session_update(d.panes[0].id, Status::Idle, Utc::now());
+    edit(&mut u.snapshot.sessions[0]);
+    d.absorb(u);
+    d
+}
+
+#[test]
+fn context_badge_on_pane_title() {
+    let mut d = linked_pane(|s| s.context_tokens = 190_000);
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("ctx 95%"), "{text}");
+    assert_eq!(d.log.len(), 1, "and the log has the warning");
+    let header = text.lines().next().unwrap_or_default();
+    assert!(header.contains("! 1"), "the header counts it as unread: {header}");
+}
+
+#[test]
+fn inspector_shows_tools_and_files() {
+    let mut d = linked_pane(|s| {
+        s.tool_counts = [("Edit".to_string(), 3), ("Bash".to_string(), 1)].into();
+        s.files_touched = [PathBuf::from("/work/api/src/a.rs")].into();
+    });
+    d.mode = stalldeck::app::Mode::Inspect;
+    let text = screen(&mut d, 160, 45);
+    for needle in ["1 claude · tmp", "Edit", "███", "src/a.rs", "cache read", "peak"] {
+        assert!(text.contains(needle), "`{needle}` missing:\n{text}");
+    }
+    assert!(!text.contains("/work/api/src"), "files are relative: {text}");
+    // At 80x24 it still opens, cut to the screen.
+    assert!(screen(&mut d, 80, 24).contains("Session"));
+}
+
+#[test]
+fn doing_now_shows_the_request() {
+    let mut d = deck();
+    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.panes[0].kind = Kind::Claude;
+    let what = Status::NeedsYou {
+        what: "Bash: rm -rf build".into(),
+        since: Utc::now(),
+    };
+    d.absorb(session_update(d.panes[0].id, what, Utc::now()));
+    let text = screen(&mut d, 120, 30);
+    let card: String = text
+        .lines()
+        .map(|l| l.chars().take(ui::SIDEBAR_W as usize).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(card.contains("rm -rf build"), "{card}");
+}
+
+#[test]
+fn the_log_lists_alerts_newest_first() {
+    let mut d = deck();
+    d.mode = stalldeck::app::Mode::Log { sel: 0 };
+    assert!(screen(&mut d, 120, 30).contains("nothing yet"));
+    d.alert(None, stalldeck::app::LogLevel::Info, "first".into(), "one".into());
+    d.alert(None, stalldeck::app::LogLevel::Bad, "second".into(), "two".into());
+    let text = screen(&mut d, 80, 24);
+    let row = |s: &str| {
+        text.lines()
+            .position(|l| l.contains(s))
+            .unwrap_or_else(|| panic!("{s}: {text}"))
+    };
+    assert!(row("second  two") < row("first  one"), "{text}");
+}

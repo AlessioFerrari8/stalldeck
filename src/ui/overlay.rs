@@ -1,14 +1,18 @@
-//! Dialogs on top of the panes: new pane, rename, costs, quit, help, and the empty state.
+//! Dialogs on top of the panes: new pane, rename, costs, the alert log, the inspector, quit,
+//! help, and the empty state.
 
-use super::{clip, theme};
-use crate::app::{Deck, Mode};
+use super::sidebar::clip_start;
+use super::{Info, clip, theme};
+use crate::app::{Deck, LogLevel, Mode};
 use crate::pty::Kind;
+use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Padding, Paragraph};
+use stalltop::model::{EventKind, Session};
 use stalltop::ui::format as fmt;
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -107,11 +111,8 @@ fn dialog(f: &mut Frame, area: Rect, w: u16, h: u16, border: Color, title: &str)
     inner
 }
 
-pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
-    if matches!(
-        deck.mode,
-        Mode::NewKind | Mode::NewDir { .. } | Mode::Rename { .. } | Mode::Costs | Mode::ConfirmQuit | Mode::Help
-    ) {
+pub fn render(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>) {
+    if !matches!(deck.mode, Mode::Normal | Mode::Prefix | Mode::Scroll) {
         dim_backdrop(f.buffer_mut(), area);
     }
     let t = theme::t();
@@ -176,6 +177,12 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Costs => costs(f, area, deck),
+        Mode::Log { sel } => log(f, area, deck, *sel),
+        Mode::Inspect => {
+            if let Some(info) = infos.get(deck.focus) {
+                inspect(f, area, info, now);
+            }
+        }
         Mode::ConfirmQuit => {
             let running = deck.panes.iter().filter(|p| !p.exited()).count();
             let lines = vec![
@@ -311,6 +318,258 @@ fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// The colour of a log level's dot.
+fn level_color(level: LogLevel) -> Color {
+    let t = theme::t();
+    match level {
+        LogLevel::Info => t.good,
+        LogLevel::Warn => t.warn,
+        LogLevel::Bad => t.bad,
+    }
+}
+
+/// The alert log, newest first: `HH:MM:SS ● title  body`, the selected row highlighted, and
+/// the keys under it.
+fn log(f: &mut Frame, area: Rect, deck: &Deck, sel: usize) {
+    let t = theme::t();
+    // The box is at most 90×20; the dialog adds the border and the padding around the content.
+    let w = 90.min(area.width.saturating_sub(4)).saturating_sub(4).max(20) as usize;
+    let h = 20.min(area.height.saturating_sub(4)).saturating_sub(4).max(3) as usize;
+    // The list grows with the log up to the room there is, under it a gap and the keys.
+    let rows = (h - 2).min(deck.log.len().max(1));
+    let mut lines = Vec::new();
+    if deck.log.is_empty() {
+        lines.push(Line::from(Span::styled("nothing yet", theme::muted())));
+    }
+    let first = sel.saturating_sub(rows - 1);
+    for i in first..deck.log.len().min(first + rows) {
+        let Some(e) = deck.log_entry(i) else { break };
+        let head = format!("{} ", e.at.format("%H:%M:%S"));
+        let room = w.saturating_sub(head.chars().count() + 2);
+        let title = clip(&e.title, room);
+        let body_room = room.saturating_sub(title.chars().count() + 2);
+        let body = if body_room >= 4 {
+            format!("  {}", clip(&e.body, body_room))
+        } else {
+            String::new()
+        };
+        let used = head.chars().count() + 2 + title.chars().count() + body.chars().count();
+        let mut line = Line::from(vec![
+            Span::styled(head, theme::faint()),
+            Span::styled("● ", Style::new().fg(level_color(e.level))),
+            Span::styled(title, theme::bold()),
+            Span::styled(body, theme::muted()),
+            Span::raw(" ".repeat(w.saturating_sub(used))),
+        ]);
+        if i == sel {
+            line = line.patch_style(Style::new().bg(t.surface_hi));
+        }
+        lines.push(line);
+    }
+    while lines.len() < rows {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        key("↑↓"),
+        Span::styled(" move   ", theme::muted()),
+        key("⏎"),
+        Span::styled(" go to the pane   ", theme::muted()),
+        key("Esc"),
+        Span::styled(" close", theme::muted()),
+    ]));
+    let title = format!("alerts · {}", deck.log.len());
+    let inner = dialog(f, area, w as u16, lines.len() as u16, t.warn, &title);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A section heading of the inspector.
+fn heading(s: &str) -> Line<'static> {
+    Line::from(Span::styled(s.to_string(), theme::muted().add_modifier(Modifier::BOLD)))
+}
+
+/// `label` in a column of its own, then `value`.
+fn field(label: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!(" {label:<14}"), theme::faint()),
+        Span::styled(value, Style::new().fg(theme::t().ink)),
+    ])
+}
+
+/// Everything known about the focused pane: its session, tokens by kind, the tools it used,
+/// the files it wrote, its latest events and an hour of activity. Two columns when there is
+/// room; on a short screen the end of each column is cut.
+fn inspect(f: &mut Frame, area: Rect, info: &Info, now: DateTime<Utc>) {
+    let w = 100.min(area.width.saturating_sub(4)).saturating_sub(4).max(20) as usize;
+    let h = 30.min(area.height.saturating_sub(4)).saturating_sub(4).max(3) as usize;
+    let accent = theme::accent(info.kind);
+    let two = w >= 70;
+    let col = if two { (w - 3) / 2 } else { w };
+    let pid = info.pid.map_or("—".to_string(), |p| p.to_string());
+    let (left, right) = match &info.session {
+        Some(s) => {
+            let (mut left, mut right) = (session_lines(s, col, now), tool_lines(s, col, accent));
+            left.push(Line::raw(""));
+            left.extend(recent_lines(s, col, accent));
+            right.push(Line::raw(""));
+            right.extend(activity_lines(s, col, accent));
+            (left, right)
+        }
+        None => {
+            let mut lines = vec![field("pid", pid), field("cwd", clip(&info.cwd, col.saturating_sub(15)))];
+            if info.kind == crate::pty::Kind::Shell {
+                let state = match (info.exited, info.exit_code) {
+                    (false, _) => "running".to_string(),
+                    (true, Some(c)) => format!("exited, code {c}"),
+                    (true, None) => "exited".to_string(),
+                };
+                lines.push(field("state", state));
+            } else {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled("no session data", theme::muted())));
+            }
+            (lines, Vec::new())
+        }
+    };
+    let mut lines: Vec<Line> = if two {
+        let n = left.len().max(right.len());
+        (0..n)
+            .map(|i| {
+                let l = left.get(i).cloned().unwrap_or_default();
+                let pad = col.saturating_sub(l.width()) + 3;
+                let mut spans = l.spans;
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.extend(right.get(i).cloned().unwrap_or_default().spans);
+                Line::from(spans)
+            })
+            .collect()
+    } else {
+        left.into_iter().chain(right).collect()
+    };
+    lines.truncate(h);
+    let title = format!("{} {} · {}", info.number, info.kind.label(), info.display_name());
+    let inner = dialog(f, area, w as u16, lines.len() as u16, accent, &title);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Session and Tokens: who it is, and what it used, by kind of token.
+fn session_lines(s: &Session, col: usize, now: DateTime<Utc>) -> Vec<Line<'static>> {
+    let ago = |t: DateTime<Utc>| fmt::age((now - t).num_seconds());
+    let started = format!(
+        "{} · {} ago",
+        s.started_at.with_timezone(&Local).format("%H:%M"),
+        ago(s.started_at)
+    );
+    let room = col.saturating_sub(15);
+    let tok = |n: u64| fmt::tokens(n);
+    let t = &s.tokens;
+    vec![
+        heading("Session"),
+        field("id", clip(&s.id, room)),
+        field("model", clip(&fmt::model(s.model.as_deref()), room)),
+        field("started", started),
+        field("last activity", format!("{} ago", ago(s.last_activity))),
+        Line::raw(""),
+        heading("Tokens"),
+        field("input", tok(t.input)),
+        field("output", tok(t.output)),
+        field("cache read", tok(t.cache_read)),
+        field("cache write", tok(t.cache_write_5m + t.cache_write_1h)),
+        field("cost", fmt::cost(s.cost_usd)),
+    ]
+}
+
+/// Tools and Files: the eight most used tools with a bar each, and up to ten files written,
+/// relative to the session's directory.
+fn tool_lines(s: &Session, col: usize, accent: Color) -> Vec<Line<'static>> {
+    let mut lines = vec![heading("Tools")];
+    let mut tools: Vec<(&String, &u32)> = s.tool_counts.iter().collect();
+    tools.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    tools.truncate(8);
+    if tools.is_empty() {
+        lines.push(Line::from(Span::styled(" none yet", theme::faint())));
+    }
+    let max = tools.first().map_or(0, |t| *t.1 as u64);
+    let name_w = tools.iter().map(|t| t.0.chars().count()).max().unwrap_or(0).min(18);
+    let count_w = max.to_string().len();
+    let bar_w = col.saturating_sub(name_w + count_w + 4).max(1);
+    for (name, n) in tools {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {:<name_w$} ", clip(name, name_w)),
+                Style::new().fg(theme::t().ink),
+            ),
+            Span::styled(
+                format!("{:<bar_w$}", theme::hbar(*n as u64, max, bar_w)),
+                Style::new().fg(accent),
+            ),
+            Span::styled(format!(" {n:>count_w$}"), theme::muted()),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(heading("Files"));
+    if s.files_touched.is_empty() {
+        lines.push(Line::from(Span::styled(" none written", theme::faint())));
+    }
+    for p in s.files_touched.iter().take(10) {
+        let shown = p.strip_prefix(&s.cwd).unwrap_or(p).display().to_string();
+        lines.push(Line::from(Span::styled(
+            format!(" {}", clip_start(&shown, col.saturating_sub(1))),
+            Style::new().fg(theme::t().ink),
+        )));
+    }
+    if s.files_touched.len() > 10 {
+        lines.push(Line::from(Span::styled(
+            format!(" … {} more", s.files_touched.len() - 10),
+            theme::faint(),
+        )));
+    }
+    lines
+}
+
+/// Recent: the last eight events, `HH:MM kind text`.
+fn recent_lines(s: &Session, col: usize, accent: Color) -> Vec<Line<'static>> {
+    let t = theme::t();
+    let mut lines = vec![heading("Recent")];
+    if s.recent_events.is_empty() {
+        lines.push(Line::from(Span::styled(" nothing yet", theme::faint())));
+    }
+    let start = s.recent_events.len().saturating_sub(8);
+    for e in &s.recent_events[start..] {
+        let (kind, color) = match e.kind {
+            EventKind::Prompt => ("prompt", t.ink),
+            EventKind::Tool => ("tool", accent),
+            EventKind::Reply => ("reply", t.muted),
+            EventKind::Error => ("error", t.bad),
+        };
+        let text = e.text.replace(['\n', '\r'], " ");
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", e.at.with_timezone(&Local).format("%H:%M")),
+                theme::faint(),
+            ),
+            Span::styled(format!("{kind:<7}"), Style::new().fg(color)),
+            Span::styled(clip(&text, col.saturating_sub(14)), theme::muted()),
+        ]));
+    }
+    lines
+}
+
+/// Activity: tokens per minute over the last hour, and the busiest minute.
+fn activity_lines(s: &Session, col: usize, accent: Color) -> Vec<Line<'static>> {
+    let width = col.saturating_sub(1).clamp(1, 60);
+    let (bars, _) = theme::spark(&s.tokens_per_minute, width);
+    let peak = s.tokens_per_minute.iter().copied().max().unwrap_or(0);
+    vec![
+        heading("Activity"),
+        Line::from(vec![Span::raw(" "), Span::styled(bars, Style::new().fg(accent))]),
+        Line::from(Span::styled(
+            format!(" last 60 min · peak {}/m", fmt::tokens(peak)),
+            theme::faint(),
+        )),
+    ]
+}
+
 /// A row of the help: the key, what it does, and whether it stays on a short screen.
 type HelpRow<'a> = (&'a str, &'a str, bool);
 
@@ -333,8 +592,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         (
             "Layout",
             &[
-                ("z", "tile all panes / show one", true),
-                ("⏎", "zoom the focused pane (in grid)", true),
+                ("z / ⏎", "tile all panes / zoom the focused tile", true),
                 ("s", "hide or show the sidebar", true),
             ],
         ),
@@ -351,6 +609,8 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             "Deck",
             &[
                 ("$", "cost of every session so far", true),
+                ("!", "alert log; Enter goes to the pane", true),
+                ("i", "inspect the focused pane", true),
                 ("?", "this help", true),
                 ("q", "quit", true),
                 (&p, "(twice) send the prefix key itself", true),
@@ -392,6 +652,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         }
     }
     lines.push(Line::raw(""));
+    optional.push(lines.len());
     lines.push(Line::from(Span::styled(
         "Mouse: click to focus, wheel to scroll",
         theme::muted(),
@@ -500,7 +761,7 @@ mod tests {
 
     fn rows(deck: &Deck, w: u16, h: u16) -> Vec<String> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, f.area(), deck)).unwrap();
+        t.draw(|f| render(f, f.area(), deck, &[], chrono::Utc::now())).unwrap();
         let buf = t.backend().buffer();
         (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
@@ -530,6 +791,8 @@ mod tests {
             "restart an exited pane",
             "rename the pane",
             "zoom the focused",
+            "alert log",
+            "inspect the focused pane",
             "scroll the pane's history",
             "cost of every session",
             "Everything else",
