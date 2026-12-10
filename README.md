@@ -31,6 +31,11 @@ takes you to it.**
 - **Restart and resume.** When an agent exits, `Ctrl-]` `r` starts it again in the same slot
   and directory; `Ctrl-]` `R` resumes the session it had (`claude --resume`, `codex resume`,
   `gemini --resume latest`).
+- **Layouts.** The deck remembers what was open when it ended: `stalldeck --last` opens the
+  same agents in the same directories, with their names. `Ctrl-]` `w` saves the deck under a
+  name for `stalldeck -l <name>`, and `--resume` asks each agent to continue its session.
+- **Quick directories.** In the new pane dialog `Tab` completes the folder, `↑` `↓` go
+  through the directories the deck's agents work in.
 - **Names.** `Ctrl-]` `,` names a pane (`review`, `logs`); the name replaces the project in
   its tab, card and border.
 - **Jump to whoever waits.** `Ctrl-]` `Space` focuses the agent that has been waiting longest,
@@ -76,7 +81,7 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 
 | Key after the prefix | Action |
 |---|---|
-| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `s` shell, then the directory (Enter starts it); agents not on `PATH` cannot be picked |
+| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `s` shell, then the directory (Enter starts it); agents not on `PATH` cannot be picked. In the directory: `Tab` completes (the common part first, then once more for each folder that matches), `↑` `↓` the recent directories, `Ctrl-U` clears, `Ctrl-W` drops the last folder |
 | `1`-`9` | focus that pane |
 | `Space` / `a` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones, round again |
 | `Tab` `→` `↓` `l` `j` | next pane |
@@ -84,6 +89,7 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `z` | one pane ↔ all panes tiled |
 | `Enter` | in the grid: zoom the focused pane, and back to the tiles |
 | `s` | sidebar on / off |
+| `w` | save the layout under a name (`last` is offered; letters, digits, `.` `_` `-`) |
 | `[` or `PgUp` | scroll mode: `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `g` top, `G` bottom, `Esc` back |
 | `x` | close the focused pane (stops its program) |
 | `r` | restart the focused pane once its program has exited: same slot, kind and directory (a pane that still runs is left alone) |
@@ -128,6 +134,9 @@ stalldeck · cost by session (API-equivalent)
 | `--home <dir>` | read agent data from another home directory |
 | `--theme <name>` | colours: `ember` (default), `mocha` (Catppuccin), `nord`, `mono`; also `$STALLDECK_THEME` |
 | `--color <depth>` | `truecolor`, `256` or `16`; detected from `$COLORTERM` and `$TERM` when left out |
+| `-l`, `--layout <name>` | open the panes of a saved layout; the `SPEC`s, if any, open after them |
+| `--last` | open the panes the deck had when it last ended |
+| `--resume` | with `-l` or `--last` only: ask each agent to continue the session it had |
 
 `NO_COLOR` (set and not empty) forces `mono`: no colour but one grey for faint text; the
 focus, the alerts and the key chips are drawn with bold, dim and reverse video. The themes colour the deck only; what runs inside a
@@ -135,6 +144,27 @@ pane keeps its own colours.
 
 The sidebar needs a terminal at least 84 columns wide; below that it hides itself and the
 panes get the whole width (the tabs and the footer still show who needs you).
+
+### Layouts
+
+A layout is the deck's panes (kind, directory, name, the id of the agent's last session), the
+focused one, and the view (grid, sidebar). They live in `$XDG_CONFIG_HOME/stalldeck/layouts`
+(`~/.config/stalldeck/layouts` without it), one `<name>.json` each. `Ctrl-]` `w` saves one;
+every time the deck ends with panes open (`q`, or a signal) it writes `last.json`, which
+`--last` opens. The quit dialog says so.
+
+```sh
+stalldeck --last                    # what was open last time, every agent starting afresh
+stalldeck -l work --resume          # the `work` layout, each agent on its last session
+stalldeck -l work shell:~/logs      # the layout, plus one more pane
+```
+
+Resuming is never automatic: without `--resume` every agent starts a new session in its
+directory. With it, a pane that had a session starts with `claude --resume <id>`,
+`codex resume <id>` or `gemini --resume latest` (Gemini resumes by position only, so it
+takes the latest one of that directory); a shell, or an agent whose session was never seen,
+just starts. A pane whose directory is gone, or whose kind this stalldeck does not know, is
+skipped with an entry in the alert log; the others open.
 
 ### Try it without any agent
 
@@ -145,7 +175,7 @@ panes get the whole width (the tabs and the footer still show who needs you).
 starts the deck on three stand-in agents (`demo/agents/claude`, a script that writes real
 session files into a throwaway home) and a shell. Press `Ctrl-]` then `2` and wait a few
 seconds: the first agent stops to ask for a permission and its card turns amber. This is also
-what the GIF above records.
+what the GIF above records. Layouts it saves go to the throwaway home too.
 
 ## How it knows
 
@@ -193,6 +223,8 @@ Only agents running in this deck raise alerts. The design is in
   escape (OSC 52), and the mouse is not passed on to the programs.
 - **No reflow on resize.** A pane that shrinks cuts its lines until the program redraws. The
   agents redraw at once; a plain `cat` of a long line stays cut.
+- **A layout keeps panes, not screens.** It saves which programs ran where; the scrollback
+  and what a shell was doing are not saved, and a shell always starts fresh.
 - **It is not tmux.** There is no detach. Run stalldeck inside tmux if you need that.
 - **The GIF uses stand-in agents**, so it shows no real sessions, paths or money. The cards in
   it are real output of the deck.
@@ -202,7 +234,6 @@ Only agents running in this deck raise alerts. The design is in
 ## Roadmap
 
 - macOS (once stalltop can inspect processes without `/proc`).
-- Saving and restoring a layout: which agents, in which directories.
 - The kitty keyboard protocol, for Shift+Enter and friends.
 
 ## Built for Hack Club Stardance

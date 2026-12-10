@@ -39,13 +39,14 @@ and each pane's `exited` flag.
 | `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis | yes |
 | `stats.rs` | the polling thread around stalltop; produces `Update`s, finds the pane of each alert | thread (`pane_for` is pure) |
-| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger, the alert log, context warnings | state, spawns panes |
+| `layout.rs` | saved layouts: `Layout` and `SavedPane` (serde), where they live, name check, atomic save, load | files only |
+| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger, the alert log, context warnings, the snapshot for a layout, folder completion | state, spawns panes |
 | `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, bars, status marks, tool glyphs | yes (one `OnceLock`) |
 | `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
 | `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane, rename, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
-| `main.rs` | flags, signals, terminal setup, event loop, mouse, panic hook | — |
+| `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
+| `main.rs` | flags, signals, terminal setup, opening a layout, event loop, mouse, panic hook, `last.json` at exit | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
 `keys`, `link`, `context` and `ui/theme` interpret data and are pure functions with unit tests
@@ -122,6 +123,41 @@ output already on screen is cut or padded, not re-wrapped; programs that redraw 
 **Scroll.** `Pane::scroll` is a number of lines above the live screen. `with_screen` applies
 it with `set_scrollback` before reading cells and stores the clamped value back. Typing
 resets it to zero.
+
+## Layouts
+
+`layout.rs` knows files, not panes. A `Layout` is `{ version: 1, panes: [SavedPane], focus,
+grid, sidebar }` and a `SavedPane` is `{ kind, cwd, name, session }`, with `kind` written as
+`Kind::label` so the file reads as text. `layout::dir(XDG_CONFIG_HOME, HOME)` is
+`$XDG_CONFIG_HOME/stalldeck/layouts`, else `$HOME/.config/stalldeck/layouts` (a relative or
+empty value counts as unset, as the XDG spec asks); `main` gives the result to
+`Deck::layouts_dir`, and `None` there means nothing is saved. `valid_name` allows 1 to 64 of
+`A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so a name can never leave the
+directory or hide a file. `save` creates the directory, writes `<name>.json.tmp` and renames
+it over `<name>.json`, so a crash leaves the old file or the new one, never half of one.
+`load` says plainly when the name does not exist and refuses any version other than 1.
+
+`Deck::snapshot` copies each pane's kind, directory, name and `last_session` (the id the last
+poll linked to it), with the focus, `grid` and `sidebar`. `w` opens `Mode::SaveLayout` with
+`last` typed in; Enter checks the name first (a bad one flashes `use letters, digits, . _ -`
+and leaves the dialog open), then saves and flashes `layout saved as {name}` or the error.
+
+At start, `main` reads the layout before the terminal is touched, so `-l nope` is an ordinary
+error. `restore_plan(layout, resume)` is pure: one `(Kind, dir, name, args)` per pane whose
+kind parses, with `Kind::resume_args(Some(session))` as the arguments only when `--resume` was
+given and the pane had a session. `restore` opens them with `Deck::add_pane_with_args` (what
+`add_pane` calls with no arguments), gives back each name and
+`last_session` (so `R` can still resume later, even without `--resume`), and sets `grid`,
+`sidebar` and the focus: the saved one, or the nearest pane before it that opened. A pane
+that cannot open (unknown kind, a directory that is gone, a program that will not start)
+goes to the alert log as `layout {name}` and the next one is tried. The `SPEC`s open after
+the layout's panes. `--resume` requires `--layout` or `--last` (a clap `ArgGroup`), and the
+two of those conflict.
+
+When `run` returns `Ok` (after `q`, and after a signal, which also ends `run`) and panes are
+open, `main` saves the snapshot as `last`. That happens after the terminal is restored; an
+error goes to stderr and does not change the exit code. Nothing is written from the signal
+handler, and an empty deck never overwrites the last real one.
 
 ## Linking panes to sessions
 
@@ -306,8 +342,8 @@ paste draws once.
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `Rename`, `Costs`, `Log { sel }`, `Inspect`, `ConfirmQuit` and `Help`. `Rename`
-edits a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
+`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `ConfirmQuit` and
+`Help`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
 close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; `↑` `↓`
 (or `k` `j`) move, `Enter` focuses the pane whose id the entry carries if that pane is still
 open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close. `i` opens
@@ -321,6 +357,23 @@ how long they have waited, then by index. `next_waiting(cands, focus)` is a pure
 from the focused candidate it moves to the next one, round again at the end; from anywhere
 else to the first. With no candidate the footer says `nobody is waiting`. `Enter` toggles
 `zoom` in the grid; `z` leaves the grid and the zoom together.
+
+`NewDir { kind, input, cands, sel, recent }` is the new pane dialog. `Tab` calls the pure
+`complete(input)`: it splits the input on its last `/` into a parent (`~` expanded to read it,
+but kept in the input) and a prefix, reads the parent's folders (links to folders count,
+files never; hidden ones only when the prefix starts with a dot), sorted, and returns the
+whole path plus `/` for one match, the longest common prefix and the list for several, and
+the input unchanged for none (which flashes `no folder matches`). With a list already there,
+`Tab` steps `sel` through it and puts the chosen name in place of the last segment. `↑` and
+`↓` fill `cands` with `Deck::recent_dirs()` instead (`recent` says which list it is): the
+directories of the open panes and of every session in the last poll, each once, the most
+recently active first (a pane counts from its session's last activity, or from its start),
+existing ones only, at most eight; `↑` goes back in time. `Ctrl-U` clears the input and
+`Ctrl-W` drops its last segment (`/a/b/c` → `/a/b/`); both are matched before the arm for
+plain characters, which would take them as `u` and `w`. Any edit drops the list. The dialog
+always has room for a heading (`matches · 3`, `recent · 4`, or `1–6 of 9` when they do not
+fit) and six rows, so it keeps its size while it is used; before `Tab` or `↑`, those rows
+preview the recent directories.
 
 `Deck::new` reads `PATH` once and keeps `available: [bool; 4]`, one per `Kind::ALL`
 (`on_path`: an existing file with an execute bit, in one of the directories); a shell is
@@ -344,7 +397,8 @@ why selecting text needs Shift.
 ## Leaving
 
 On a normal exit `main` switches off bracketed paste and mouse capture, calls
-`ratatui::restore`, prints `Deck::summary` when the ledger is not empty, and returns; dropping the `Deck` drops every `Pane`, which kills its
+`ratatui::restore`, prints `Deck::summary` when the ledger is not empty, saves the `last`
+layout when panes are open (see Layouts), and returns; dropping the `Deck` drops every `Pane`, which kills its
 program. `ratatui::try_init` also installs a panic hook, but that hook restores only raw mode
 and the alternate screen. `main` adds a hook that first switches off bracketed paste and
 mouse capture, so a panic does not leave the user's shell printing mouse reports.
@@ -377,8 +431,11 @@ protocol, inline images, the clipboard escape (OSC 52).
 
 - Unit tests next to the code: key encoding, matching, the deck's state machine (including the
   jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, the ledger, the
-  alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s),
-  the context levels, `pane_for`, the spec parser in `main.rs`, layout and card heights, the
+  alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s,
+  the snapshot, saving a layout, folder completion and the recent directories),
+  the context levels, `pane_for`, the layout files (roundtrip, names, where they live, save
+  and load in a directory of their own under `temp_dir()`), the spec parser, `restore_plan`,
+  `restore` and the `--resume` rules in `main.rs`, layout and card heights, the
   header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge,
   sparkline, bars, tool glyphs), the cards and their doing-now line, the context badge, the
   help's alignment and the dimmed backdrop.
