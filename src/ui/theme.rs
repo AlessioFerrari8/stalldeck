@@ -9,6 +9,9 @@ use ratatui::style::{Color, Modifier, Style};
 use stalltop::model::Status;
 use std::sync::OnceLock;
 
+/// Kept here so drawing code finds it with the other helpers; it lives in `crate::context`.
+pub use crate::context::context_window;
+
 /// Every colour the deck draws with. The panes' own content keeps the program's colours.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -399,18 +402,27 @@ pub fn spark(values: &[u64], width: usize) -> (String, usize) {
     (s, filler)
 }
 
-/// Context window of a model, in tokens.
-pub fn context_window(kind: Kind, model: Option<&str>) -> u64 {
-    let m = model.unwrap_or("").to_ascii_lowercase();
-    if m.contains("[1m]") || m.contains("-1m") {
-        return 1_000_000;
+/// A glyph for a tool, by its name (case is ignored): `✎` for edits, `$` for a shell, `◔` for
+/// reading, `⌕` for searching, `•` for anything else, which covers the tool names of Gemini CLI
+/// and Codex.
+pub fn tool_glyph(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "edit" | "write" | "multiedit" => "✎",
+        "bash" | "shell" => "$",
+        "read" => "◔",
+        "grep" | "glob" => "⌕",
+        _ => "•",
     }
-    match kind {
-        Kind::Claude => 200_000,
-        Kind::Gemini => 1_000_000,
-        Kind::Codex => 272_000,
-        Kind::Shell => 0,
+}
+
+/// A horizontal bar of `█` for `v` out of `max`, at most `w` cells: rounded, but never empty
+/// for a value above zero.
+pub fn hbar(v: u64, max: u64, w: usize) -> String {
+    if max == 0 || v == 0 {
+        return String::new();
     }
+    let n = ((v.min(max) as f64 / max as f64) * w as f64).round() as usize;
+    "█".repeat(n.clamp(1, w))
 }
 
 #[cfg(test)]
@@ -464,11 +476,19 @@ mod tests {
     }
 
     #[test]
-    fn windows() {
-        assert_eq!(context_window(Kind::Claude, Some("claude-opus-5-5")), 200_000);
-        assert_eq!(context_window(Kind::Claude, Some("claude-opus-5-5[1m]")), 1_000_000);
-        assert_eq!(context_window(Kind::Gemini, None), 1_000_000);
-        assert_eq!(context_window(Kind::Shell, None), 0);
+    fn tools_have_a_glyph_whatever_their_case() {
+        assert_eq!(tool_glyph("Edit"), "✎");
+        assert_eq!(tool_glyph("bash"), "$");
+        assert_eq!(tool_glyph("Grep"), "⌕");
+        assert_eq!(tool_glyph("run_shell_command"), "•");
+    }
+
+    #[test]
+    fn bars_scale_to_the_largest() {
+        assert_eq!(hbar(5, 10, 10).chars().count(), 5);
+        assert_eq!(hbar(10, 10, 8).chars().count(), 8);
+        assert_eq!(hbar(1, 1000, 10).chars().count(), 1, "a value above zero shows");
+        assert_eq!(hbar(0, 10, 10), "");
     }
 
     #[test]

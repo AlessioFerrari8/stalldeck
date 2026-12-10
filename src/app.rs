@@ -1,15 +1,16 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
+use crate::context;
 use crate::keys;
 use crate::link::PaneKey;
 use crate::pty::{Kind, Pane};
 use crate::stats::{Stats, Update};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use stalltop::model::{Session, Status};
 use stalltop::ui::format as fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 const FLASH_FOR: Duration = Duration::from_secs(8);
 /// The longest name a pane can be given.
 pub const NAME_MAX: usize = 24;
+/// How many alerts the log keeps; the oldest go first.
+pub const LOG_CAP: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -42,8 +45,33 @@ pub enum Mode {
     },
     /// The cost of every session seen so far.
     Costs,
+    /// The alert log, newest first; `sel` counts from the newest.
+    Log {
+        sel: usize,
+    },
+    /// Everything known about the focused pane's session.
+    Inspect,
     ConfirmQuit,
     Help,
+}
+
+/// How serious a log entry is; it picks the colour of its dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Bad,
+}
+
+/// One alert, as the log keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    pub at: DateTime<Local>,
+    /// The id of the pane it is about, if any. The pane may be gone since.
+    pub pane: Option<u64>,
+    pub level: LogLevel,
+    pub title: String,
+    pub body: String,
 }
 
 /// What a session cost, as last seen. Kept after its pane is closed, so the deck can say what
@@ -144,6 +172,16 @@ pub struct Deck {
     pub available: [bool; 4],
     /// Every session linked to a pane so far, by `Session::key()`, with its latest numbers.
     pub ledger: BTreeMap<String, LedgerEntry>,
+    /// The alerts so far, oldest first, at most `LOG_CAP`.
+    pub log: VecDeque<LogEntry>,
+    /// Alerts that arrived since the log was last opened.
+    pub unread: usize,
+    /// Whether a context warning rings the terminal bell (`--no-bell` turns it off).
+    pub bell: bool,
+    /// A bell is due: the main loop rings it after the next frame and clears this.
+    pub pending_bell: bool,
+    /// The context warning level of each session, by `Session::key()` (see `context::level`).
+    pub ctx_levels: HashMap<String, u8>,
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -167,6 +205,11 @@ impl Deck {
             pane_size: (24, 80),
             available,
             ledger: BTreeMap::new(),
+            log: VecDeque::new(),
+            unread: 0,
+            bell: false,
+            pending_bell: false,
+            ctx_levels: HashMap::new(),
             stats,
             dirty,
             next_id: 1,
@@ -183,6 +226,30 @@ impl Deck {
 
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), Instant::now()));
+    }
+
+    /// Records an alert: into the log (the oldest goes past `LOG_CAP`), counted as unread
+    /// unless the log is open, and shown in the footer as `title: body`.
+    pub fn alert(&mut self, pane: Option<u64>, level: LogLevel, title: String, body: String) {
+        self.flash(format!("{title}: {body}"));
+        if self.log.len() == LOG_CAP {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogEntry {
+            at: Local::now(),
+            pane,
+            level,
+            title,
+            body,
+        });
+        if !matches!(self.mode, Mode::Log { .. }) {
+            self.unread += 1;
+        }
+    }
+
+    /// The log entry `sel` places from the newest, as the log dialog lists them.
+    pub fn log_entry(&self, sel: usize) -> Option<&LogEntry> {
+        self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
     }
 
     pub fn current_flash(&self) -> Option<&str> {
@@ -300,13 +367,14 @@ impl Deck {
         changed
     }
 
-    /// Takes one poll: its last alert goes to the footer, every linked pane remembers its
-    /// session, and the ledger gets the latest numbers of each linked session. A ledger entry
-    /// is replaced, never added to, since a session's numbers already count everything it
-    /// did.
-    pub fn absorb(&mut self, update: Update) {
-        if let Some((title, body)) = update.alerts.last() {
-            self.flash = Some((format!("{title}: {body}"), Instant::now()));
+    /// Takes one poll: its alerts go to the log (the last one stays in the footer), every
+    /// linked pane remembers its session, the ledger gets the latest numbers of each linked
+    /// session, and a context that crossed a warning level raises an alert of its own. A ledger
+    /// entry is replaced, never added to, since a session's numbers already count everything
+    /// it did.
+    pub fn absorb(&mut self, mut update: Update) {
+        for a in std::mem::take(&mut update.alerts) {
+            self.alert(a.pane, a.level, a.title, a.body);
         }
         let at = update.snapshot.at;
         self.update = Some(update);
@@ -317,6 +385,9 @@ impl Deck {
             .enumerate()
             .filter_map(|(i, p)| self.session(p).map(|s| (i, s.clone())))
             .collect();
+        for (i, s) in &linked {
+            self.check_context(*i, s);
+        }
         for (i, s) in linked {
             let pane = &mut self.panes[i];
             pane.last_session = Some(s.id.clone());
@@ -335,6 +406,35 @@ impl Deck {
                 },
             );
         }
+    }
+
+    /// Compares pane `i`'s context with the level its session had: a climb (85 %, then 95 %)
+    /// is an alert and rings the bell; the new level is always kept, so a context that fell
+    /// below the re-arm line warns again the next time it fills up.
+    fn check_context(&mut self, i: usize, s: &Session) {
+        let pane = &self.panes[i];
+        let Some(frac) = context::fraction(pane.kind, s) else {
+            return;
+        };
+        let key = s.key();
+        let prev = self.ctx_levels.get(&key).copied().unwrap_or(0);
+        let new = context::level(prev, frac);
+        self.ctx_levels.insert(key, new);
+        if new <= prev {
+            return;
+        }
+        let name = pane.name.clone().unwrap_or_else(|| s.project.clone());
+        let title = format!("{} {} · {name}", i + 1, pane.kind.label());
+        let body = format!("context about {:.0}% — consider /compact", frac * 100.0);
+        let level = if new >= 2 { LogLevel::Bad } else { LogLevel::Warn };
+        self.alert(Some(pane.id), level, title, body);
+        // stalltop's alerts ring from the stats thread already; this one is the deck's own.
+        self.pending_bell |= self.bell;
+    }
+
+    /// The context warning level of `s` as of the last poll (0, 1 or 2).
+    pub fn ctx_level(&self, s: &Session) -> u8 {
+        self.ctx_levels.get(&s.key()).copied().unwrap_or(0)
     }
 
     /// The ledger's entries in the order their sessions were first seen.
@@ -548,10 +648,46 @@ impl Deck {
                     Action::None
                 }
             },
-            Mode::Help | Mode::Costs => {
+            Mode::Log { sel } => {
+                self.on_log_key(key, sel);
+                Action::None
+            }
+            Mode::Help | Mode::Costs | Mode::Inspect => {
                 self.mode = Mode::Normal;
                 Action::None
             }
+        }
+    }
+
+    /// The log dialog: move with ↑↓ (or k j), Enter goes to the pane of the entry if it is
+    /// still open, Esc or q closes.
+    fn on_log_key(&mut self, key: KeyEvent, sel: usize) {
+        let last = self.log.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mode = Mode::Log {
+                    sel: sel.saturating_sub(1),
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mode = Mode::Log {
+                    sel: (sel + 1).min(last),
+                }
+            }
+            KeyCode::Enter => {
+                let target = self
+                    .log_entry(sel)
+                    .and_then(|e| e.pane)
+                    .and_then(|id| self.panes.iter().position(|p| p.id == id));
+                match target {
+                    Some(i) => self.focus_index(i),
+                    None if self.log_entry(sel).is_some() => self.flash("that pane is closed"),
+                    None => {}
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('!') => self.mode = Mode::Normal,
+            _ => {}
         }
     }
 
@@ -582,6 +718,17 @@ impl Deck {
                 }
             }
             KeyCode::Char('$') => self.mode = Mode::Costs,
+            KeyCode::Char('!') => {
+                self.unread = 0;
+                self.mode = Mode::Log { sel: 0 };
+            }
+            KeyCode::Char('i') => {
+                if self.panes.is_empty() {
+                    self.flash("no pane to inspect");
+                } else {
+                    self.mode = Mode::Inspect;
+                }
+            }
             KeyCode::Char(' ') | KeyCode::Char('a') => self.focus_waiting(),
             KeyCode::Char('z') => {
                 self.grid = !self.grid;
@@ -1151,6 +1298,187 @@ mod tests {
         assert_eq!(d.mode, Mode::Costs);
         d.on_key(key('q'));
         assert_eq!(d.mode, Mode::Normal);
+    }
+
+    fn alert_msg(pane: Option<u64>, title: &str) -> crate::stats::AlertMsg {
+        crate::stats::AlertMsg {
+            pane,
+            level: LogLevel::Warn,
+            title: title.into(),
+            body: "Bash: ls".into(),
+        }
+    }
+
+    fn empty_update(alerts: Vec<crate::stats::AlertMsg>) -> Update {
+        use stalltop::model::{DayTotals, Snapshot};
+        Update {
+            snapshot: Snapshot {
+                at: Utc::now(),
+                sessions: vec![],
+                today: DayTotals::default(),
+                providers: vec![],
+            },
+            links: std::collections::HashMap::new(),
+            alerts,
+        }
+    }
+
+    #[test]
+    fn every_alert_of_a_poll_goes_to_the_log() {
+        let mut d = deck();
+        d.absorb(empty_update(vec![
+            alert_msg(None, "api needs you"),
+            alert_msg(None, "web needs you"),
+        ]));
+        assert_eq!((d.log.len(), d.unread), (2, 2));
+        assert_eq!(d.current_flash(), Some("web needs you: Bash: ls"), "the last one shows");
+        assert_eq!(d.log_entry(0).map(|e| e.title.as_str()), Some("web needs you"));
+        assert!(!d.pending_bell, "stalltop rings for its own alerts");
+    }
+
+    #[test]
+    fn the_log_keeps_the_last_hundred() {
+        let mut d = deck();
+        for i in 0..150 {
+            d.alert(None, LogLevel::Info, format!("alert {i}"), String::new());
+        }
+        assert_eq!(d.log.len(), LOG_CAP);
+        assert_eq!(d.log.front().map(|e| e.title.as_str()), Some("alert 50"));
+    }
+
+    /// A poll in which pane `pane_id`'s Claude session has `context` tokens in its prompt.
+    fn context_update(pane_id: u64, context: u64) -> Update {
+        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, TokenUsage, into_session};
+        let now = Utc::now();
+        let mut act = Activity::default();
+        act.add_usage(
+            now,
+            &TokenUsage {
+                input: context,
+                output: 100,
+                ..Default::default()
+            },
+            Some(0.1),
+        );
+        let s = into_session(
+            Agent::Claude,
+            "ctx",
+            Some(1),
+            Path::new("/tmp/api"),
+            now,
+            Status::Working { quiet_secs: 0 },
+            &act,
+            now,
+        );
+        Update {
+            snapshot: Snapshot {
+                at: now,
+                sessions: vec![s],
+                today: DayTotals::default(),
+                providers: vec![],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+        }
+    }
+
+    #[test]
+    fn a_filling_context_warns_once_per_level_and_rearms() {
+        let mut d = deck();
+        d.bell = true;
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.panes[0].kind = Kind::Claude;
+        let id = d.panes[0].id;
+
+        d.absorb(context_update(id, 175_000));
+        assert_eq!(d.log.len(), 1);
+        let e = d.log_entry(0).unwrap();
+        assert_eq!((e.level, e.pane), (LogLevel::Warn, Some(id)));
+        assert_eq!(e.title, "1 claude · api");
+        assert!(e.body.contains("88%") && e.body.contains("/compact"), "{}", e.body);
+        assert!(d.pending_bell);
+
+        d.pending_bell = false;
+        d.absorb(context_update(id, 175_000));
+        assert_eq!(d.log.len(), 1, "the same level does not warn twice");
+        assert!(!d.pending_bell);
+
+        d.absorb(context_update(id, 195_000));
+        assert_eq!(d.log.len(), 2);
+        assert_eq!(d.log_entry(0).unwrap().level, LogLevel::Bad);
+
+        d.absorb(context_update(id, 140_000));
+        assert_eq!(d.log.len(), 2, "falling is not news");
+        d.absorb(context_update(id, 175_000));
+        assert_eq!(d.log.len(), 3, "below 75 % the warning re-arms");
+        assert_eq!(d.log_entry(0).unwrap().level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn without_a_bell_a_context_warning_stays_quiet() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.panes[0].kind = Kind::Claude;
+        d.absorb(context_update(d.panes[0].id, 190_000));
+        assert_eq!(d.log.len(), 1);
+        assert!(!d.pending_bell);
+    }
+
+    #[test]
+    fn the_log_opens_marks_read_and_goes_to_the_pane() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.focus_index(0);
+        d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
+        d.alert(None, LogLevel::Info, "other".into(), "y".into());
+        assert_eq!(d.unread, 2);
+        d.on_key(ctrl('b'));
+        d.on_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT));
+        assert_eq!(d.mode, Mode::Log { sel: 0 });
+        assert_eq!(d.unread, 0);
+        d.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        d.on_key(key('j'));
+        assert_eq!(d.mode, Mode::Log { sel: 1 }, "the selection stops at the oldest");
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 1));
+
+        d.on_key(ctrl('b'));
+        d.on_key(key('!'));
+        d.on_key(key('q'));
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn enter_on_the_entry_of_a_closed_pane_stays_put() {
+        let mut d = deck();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
+        d.close_focused();
+        d.mode = Mode::Log { sel: 0 };
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 0));
+        // An empty log does not mind either.
+        d.log.clear();
+        d.mode = Mode::Log { sel: 0 };
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn inspect_needs_a_pane() {
+        let mut d = deck();
+        d.on_key(ctrl('b'));
+        d.on_key(key('i'));
+        assert_eq!(d.mode, Mode::Normal);
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.on_key(ctrl('b'));
+        d.on_key(key('i'));
+        assert_eq!(d.mode, Mode::Inspect);
+        d.on_key(key('x'));
+        assert_eq!(d.mode, Mode::Normal, "any key closes it");
+        assert_eq!(d.panes.len(), 1, "and does nothing else");
     }
 
     #[test]

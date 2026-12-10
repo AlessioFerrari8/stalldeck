@@ -13,7 +13,7 @@ use stalldeck::pty::Kind;
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,6 +134,7 @@ fn main() -> Result<()> {
         dirty.clone(),
     );
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
+    deck.bell = !args.no_bell;
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
@@ -194,6 +195,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicB
         if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
             terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
             last_draw = Instant::now();
+            // After the frame, so the bell never lands in the middle of one.
+            if std::mem::take(&mut deck.pending_bell) {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x07").and_then(|()| out.flush());
+            }
         }
         if !crossterm::event::poll(Duration::from_millis(25))? {
             continue;
