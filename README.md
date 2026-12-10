@@ -18,7 +18,13 @@ takes you to it.**
   notification (and the terminal bell) the moment it happens.
 - **Context at a glance.** A gauge per agent: how much of its context window the prompt fills,
   green, amber, red.
-- **Tokens and cost** per agent and for the whole deck.
+- **Tokens and cost** per agent and for the whole deck, closed panes included: `Ctrl-]` `$`
+  lists every session of the run, and the deck prints that list when it ends.
+- **Restart and resume.** When an agent exits, `Ctrl-]` `r` starts it again in the same slot
+  and directory; `Ctrl-]` `R` resumes the session it had (`claude --resume`, `codex resume`,
+  `gemini --resume latest`).
+- **Names.** `Ctrl-]` `,` names a pane (`review`, `logs`); the name replaces the project in
+  its tab, card and border.
 - **Jump to whoever waits.** `Ctrl-]` `Space` focuses the agent that has been waiting longest,
   then the next one, then the rate-limited ones.
 - **Two layouts.** One pane at full size, or all of them tiled, with `Enter` to zoom one tile
@@ -54,6 +60,7 @@ dialog greys out the others.
 stalldeck                                  # an empty deck: Ctrl-] then n opens a pane
 stalldeck claude gemini                    # two panes in the current directory
 stalldeck claude:~/api claude:~/web shell  # a directory per pane
+stalldeck claude:~/api=review shell=logs   # and a name
 ```
 
 Everything you type goes to the focused pane. Deck commands start with the **prefix**,
@@ -71,6 +78,10 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `s` | sidebar on / off |
 | `[` or `PgUp` | scroll mode: `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `g` top, `G` bottom, `Esc` back |
 | `x` | close the focused pane (stops its program) |
+| `r` | restart the focused pane once its program has exited: same slot, kind and directory (a pane that still runs is left alone) |
+| `R` | the same, resuming the agent's last session: `claude --resume <id>` (or `--continue` when no session was linked), `codex resume <id>` (or `--last`), `gemini --resume latest`; a shell just restarts |
+| `,` | rename the focused pane (24 characters at most; empty brings the project back) |
+| `$` | cost of every session the deck has run, closed panes included |
 | `?` | help |
 | `q` | quit (asks first while anything is still running) |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
@@ -82,12 +93,23 @@ The header has a tab per pane (` 1 ▲ api `: number, status, project), amber wh
 needs you, and on the right how many need you, the deck's cost and tokens, and the time. When
 the tabs do not fit, they lose the project, then the status, then the last tabs make way for a
 `+N`; the focused one always stays. The footer starts with the mode (`NORMAL`, `PREFIX`,
-`SCROLL`, `ZOOM`) and shows the keys of that mode, dropping the least useful ones on a narrow
-terminal.
+`SCROLL`, `ZOOM`, and `EXITED` while the focused program has ended) and shows the keys of
+that mode, dropping the least useful ones on a narrow terminal.
+
+The deck keeps a ledger of every agent session it has linked to a pane, with its latest
+tokens and cost, and it survives closing the pane; the header totals it. When the deck ends
+(`q`, or a signal), it prints the ledger on the normal screen:
+
+```
+stalldeck · cost by session (API-equivalent)
+  claude  review (api)  opus-5-5    320k tok  $0.20
+  claude  web           sonnet-5-5  1.5M tok  $0.55
+  total   2 sessions                1.8M tok  $0.75
+```
 
 | Flag | |
 |---|---|
-| `[SPEC]...` | panes to open at start: `claude`, `gemini`, `codex`, `shell`, each optionally `:directory` |
+| `[SPEC]...` | panes to open at start: `claude`, `gemini`, `codex`, `shell`, each optionally `:directory`, then optionally `=name` (a name holds no `/`, so `shell:/a=b/c` is a directory) |
 | `--prefix <key>` | the prefix key, default `ctrl-]`; also `ctrl-b`, `C-a`, `^a` |
 | `--interval <ms>` | refresh interval of the stats, default 1000, at least 200 |
 | `--no-notify` | no desktop notifications |
@@ -132,7 +154,7 @@ What the card shows comes from the session:
 | Border | the model and the session's age |
 | Status | working, idle, **needs you** (what it waits for), rate-limited, exited |
 | Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]`; ticks at 60 % and 85 %, where it turns amber and red |
-| Tokens, cost | summed over the session; cost is API-equivalent |
+| Tokens, cost | summed over the session; cost is API-equivalent. A resumed session counts what it cost before the deck too |
 | Sparkline | tokens per minute over the last 12 minutes, the current minute in bold |
 
 A shell has a smaller card: running or exited (with the exit code), the project and the

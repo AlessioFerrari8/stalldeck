@@ -38,12 +38,12 @@ and each pane's `exited` flag.
 | `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `vt100` screen, a reader and a writer thread, resize, kill | processes, threads |
 | `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
 | `stats.rs` | the polling thread around stalltop; produces `Update`s | thread |
-| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys | state, spawns panes |
+| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger | state, spawns panes |
 | `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, status marks, context windows | yes (one `OnceLock`) |
 | `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
 | `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane, quit, help, the empty state; dimmed backdrop and shadow | draws |
+| `ui/overlay.rs` | new pane, rename, costs, quit, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, event loop, mouse, panic hook | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
@@ -77,7 +77,23 @@ scrollback) and raises `dirty`. When a read returns 0 bytes or an error (Linux r
 on the master once the program is gone) it marks the pane exited; the exit code is read
 later with `try_wait` (`ui::infos` asks while the pane is exited, and `Pane` keeps the code
 once the program has been reaped). A pane that has exited stays on screen, with its exit code in the
-border, until it is closed.
+border, until it is closed or restarted.
+
+**Restart.** `Deck::respawn(i, resume)` starts a new `Pane` with the old one's kind and
+directory under a new id, in the same slot of `Deck::panes`. The old pane is dropped by the
+assignment, which kills whatever is left of its program. The new pane keeps the old one's
+`name` and `last_session`, and `publish_panes` gives the stats thread the new id, so the
+next poll links the new process. With `resume`, the arguments come from
+`Kind::resume_args(last_session)`: `claude --resume <id>` (`--continue` without an id),
+`codex resume <id>` (`resume --last`), `gemini --resume latest` (Gemini resumes by index or
+`latest` only), nothing for a shell. `r` and `R` act only on a pane whose program has exited;
+on a running one they flash `still running · Ctrl-] x closes it`, so nothing is ever killed by
+a restart key.
+
+**Name.** `Pane::name` is what the user typed with `,` (or `=name` in a spec), trimmed and
+cut to 24 characters; `None` shows the project. `ui::Info::display_name` is the name or the
+project, used by the tab, the card (with the project in faint next to a name) and the pane's
+border, where a name wins over the window title.
 
 **Terminal queries.** Programs ask the terminal questions and wait for the answer. The
 parser's `Callbacks::unhandled_csi` replies to the four that matter: `CSI 6n` (cursor
@@ -128,8 +144,19 @@ and a session that belongs to one pane's process tree is never lent to its neigh
 each alert once per change of state (a session needs you, hit a usage limit, can resume),
 and its first poll only records state, so a session that is already stuck when the deck
 starts stays quiet. Because only linked sessions reach it, agents running outside the deck
-never notify from here. The main thread keeps the newest `Update` and shows the text of the
-last alert in the footer for eight seconds.
+never notify from here. The main thread hands each `Update` to `Deck::absorb`, which keeps
+it, shows the text of its last alert in the footer for eight seconds, and then, for every
+linked pane, stores the session id in `Pane::last_session` (for a later resume) and writes the
+session into the ledger.
+
+**The ledger.** `Deck::ledger` maps `Session::key()` to a `LedgerEntry` (kind, project,
+name, model, cost, tokens, first and last seen). An entry is replaced on every poll, never
+added to: a session's numbers already count everything it did, so a growing session is not
+counted twice. Entries stay when their pane is closed or restarted, which is what makes
+`Deck::totals` (the header) the cost of the whole run. `Ctrl-] $` shows it as a table
+(`Mode::Costs`), and `Deck::summary` turns it into aligned text lines that `main` prints
+after `ratatui::restore`. A resumed session starts from its old transcript, so its cost
+includes what it cost before this deck; the costs dialog says so.
 
 **Why polling.** stalltop remembers how far it has read in each transcript, so a poll reads
 only what was appended since the last one. inotify would add debouncing, replaced files and
@@ -153,7 +180,8 @@ the mouse handler calls the same code to find what was clicked.
   placeholder mark and get the same widths `render` draws with; that is how a click finds its
   tab. With no pane the header says `0 panes`.
 - **The footer** starts with the mode as a label (`NORMAL`, `PREFIX` in amber, `SCROLL` in
-  green, `ZOOM` in the focused agent's colour) and lists the keys of that mode as chips. Each
+  green, `ZOOM` in the focused agent's colour, `EXITED` in red with the restart keys while
+  the focused program has ended) and lists the keys of that mode as chips. Each
   hint carries a priority; `fit_hints` drops the lowest (the rightmost first) until the rest
   fit, keeping their order. An alert or error replaces the row for eight seconds as an amber
   bar, with a `Ctrl-] ␣ jump` chip while some pane waits; in the prefix and scroll modes the
@@ -191,7 +219,13 @@ the mouse handler calls the same code to find what was clicked.
   (` ◼ LIMITED ` in red when rate-limited); its card pulses with it.
 - **Dialogs** dim everything under them (`dim_backdrop`), then draw a rounded box with a
   padding of one cell and a one-cell shadow. The help lists its keys by section, with every
-  key chip as wide as the widest, so the descriptions form one column.
+  key chip as wide as the widest, so the descriptions form one column; on a short screen its
+  blank lines go first, then the keys of the scroll mode (the footer shows them while
+  scrolling). The costs dialog is a table with aligned columns (agent, name or project,
+  model, tokens, cost) and a bold total; when it does not fit, the oldest rows give way to an
+  `… N earlier` line.
+- **An exited pane** says so in its bottom border, with the keys that deal with it:
+  ` exited (code N) · r restart · R resume · x close ` (no `R` for a shell).
 
 **Theme.** `ui::theme::Theme` holds every colour the deck draws with (ink, muted, faint,
 surface, surface_hi, good, warn, bad, on_accent, brand, one accent per agent) and a `mono`
@@ -221,7 +255,8 @@ paste draws once.
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `ConfirmQuit` and `Help`. In `Normal` every key goes to the focused pane, except
+`NewDir`, `Rename`, `Costs`, `ConfirmQuit` and `Help`. `Rename` edits a line like `NewDir`
+(a paste loses its line breaks); `Costs` and `Help` close on any key. In `Normal` every key goes to the focused pane, except
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
 
@@ -254,7 +289,7 @@ why selecting text needs Shift.
 ## Leaving
 
 On a normal exit `main` switches off bracketed paste and mouse capture, calls
-`ratatui::restore`, and returns; dropping the `Deck` drops every `Pane`, which kills its
+`ratatui::restore`, prints `Deck::summary` when the ledger is not empty, and returns; dropping the `Deck` drops every `Pane`, which kills its
 program. `ratatui::try_init` also installs a panic hook, but that hook restores only raw mode
 and the alternate screen. `main` adds a hook that first switches off bracketed paste and
 mouse capture, so a panic does not leave the user's shell printing mouse reports.
@@ -286,7 +321,8 @@ protocol, inline images, the clipboard escape (OSC 52).
 ## Testing
 
 - Unit tests next to the code: key encoding, matching, the deck's state machine (including the
-  jump to waiting panes, the zoom and the agents on `PATH`), layout and card heights, the
+  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename and the ledger, fed
+  through `Deck::absorb` with hand-made `Update`s), the spec parser in `main.rs`, layout and card heights, the
   header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge, sparkline), the
   cards, the help's alignment and the dimmed backdrop.
 - `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
