@@ -125,3 +125,61 @@ fn no_color_keeps_reverse_video() {
     assert!(!has(&out, b"\x1b[m"), "an empty SGR resets the attributes: {text:?}");
     assert!(!has(&out, b"\x1b[;m"), "an empty SGR resets the attributes: {text:?}");
 }
+
+/// The terminal goes away under the deck (a closed window, `tmux kill-server`): the deck must
+/// end instead of spinning, and still write the `last` layout of the panes it had.
+#[test]
+fn a_closed_terminal_ends_the_deck() {
+    let config = std::env::temp_dir().join(format!("stalldeck-hangup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config);
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
+    cmd.args(["--no-notify", "--no-bell", "--home", "/nonexistent", "shell:/tmp"]);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("SHELL", "/bin/sh");
+    cmd.env("XDG_CONFIG_HOME", &config);
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    drop(pty.slave);
+    // The reader is a second handle on the master: the terminal only hangs up once both are
+    // closed, so it reads just until the deck draws, then goes.
+    let started = Arc::new(Mutex::new(false));
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let flag = started.clone();
+    let drain = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            seen.extend_from_slice(&buf[..n]);
+            if n == 0 || has(&seen, BRACKETED_PASTE_ON) {
+                break;
+            }
+        }
+        *flag.lock().unwrap() = true;
+    });
+    wait_for("the deck to start drawing", || *started.lock().unwrap());
+    drain.join().unwrap();
+    // Let the shell start and the deck settle into waiting for keys.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(pty.master);
+
+    let mut exited = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exited && Instant::now() < deadline {
+        exited = child.try_wait().unwrap().is_some();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let saved = config.join("stalldeck/layouts/last.json").is_file();
+    let _ = std::fs::remove_dir_all(&config);
+    assert!(exited, "the deck is still running with its terminal gone");
+    assert!(saved, "the last layout was not written");
+}

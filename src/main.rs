@@ -15,6 +15,7 @@ use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
 use std::io::{IsTerminal, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,15 +267,22 @@ fn main() -> Result<()> {
     }
     deck.focus_index(if saved.is_some() { focus } else { 0 });
 
-    let result = run(&mut terminal, &mut deck, &dirty, &stop);
+    // The deck's own handle on its terminal, only to notice when it goes away (see `wait_tty`).
+    let tty = std::fs::File::open("/dev/tty").ok();
+    let result = run(&mut terminal, &mut deck, &dirty, &stop, tty.as_ref().map(|t| t.as_fd()));
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
-    ratatui::restore();
+    // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
+    if let Err(e) = ratatui::try_restore() {
+        let _ = writeln!(std::io::stderr(), "stalldeck: cannot restore the terminal: {e}");
+    }
     // What the run cost, once the screen is back: also after a signal, which ends `run` too.
+    // `writeln!`, not `println!`: with the terminal gone the write fails, and that is fine.
     let summary = deck.summary();
     if !summary.is_empty() {
-        println!("stalldeck · cost by session (API-equivalent)");
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "stalldeck · cost by session (API-equivalent)");
         for line in summary {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
     // What was open, for `--last`. Only after a normal end (a signal is one too: `run` returns
@@ -288,7 +296,57 @@ fn main() -> Result<()> {
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicBool, stop: &AtomicBool) -> Result<()> {
+/// What the terminal has for the deck.
+#[derive(Debug, PartialEq)]
+enum Tty {
+    /// Bytes to read.
+    Input,
+    /// Nothing within the timeout.
+    Quiet,
+    /// Hung up: the window was closed or the multiplexer killed.
+    Gone,
+}
+
+/// Waits up to `timeout` for the terminal behind `fd`. crossterm cannot be asked this: on a
+/// terminal that hung up, its event reader loops forever on reads that return nothing, so the
+/// deck must find out first and never call it then.
+fn wait_tty(fd: BorrowedFd, timeout: Duration) -> std::io::Result<Tty> {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: one valid `pollfd` that lives across the call, and a count of 1.
+    let n = unsafe { libc::poll(&mut p, 1, ms) };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        // A signal (a resize, or one that ends the deck): the loop looks at it next.
+        return if e.kind() == std::io::ErrorKind::Interrupted {
+            Ok(Tty::Quiet)
+        } else {
+            Err(e)
+        };
+    }
+    Ok(if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        Tty::Gone
+    } else if p.revents & libc::POLLIN != 0 {
+        Tty::Input
+    } else {
+        Tty::Quiet
+    })
+}
+
+/// The event loop. `tty`, when the deck could open `/dev/tty`, is watched for a hang-up, which
+/// ends the loop like `q` does; without it the deck relies on `SIGHUP` alone.
+fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    deck: &mut Deck,
+    dirty: &AtomicBool,
+    stop: &AtomicBool,
+    tty: Option<BorrowedFd>,
+) -> Result<()> {
+    let gone = || tty.is_some_and(|fd| wait_tty(fd, Duration::ZERO).is_ok_and(|t| t == Tty::Gone));
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -297,7 +355,10 @@ fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicB
         deck.poll_stats();
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
         if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
-            terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
+            if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
+                // A terminal that hung up mid-frame is an end, not an error.
+                return if gone() { Ok(()) } else { Err(e.into()) };
+            }
             last_draw = Instant::now();
             // After the frame, so the bell never lands in the middle of one.
             if std::mem::take(&mut deck.pending_bell) {
@@ -305,7 +366,16 @@ fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicB
                 let _ = out.write_all(b"\x07").and_then(|()| out.flush());
             }
         }
-        if !crossterm::event::poll(Duration::from_millis(25))? {
+        let ready = match tty {
+            Some(fd) => match wait_tty(fd, Duration::from_millis(25))? {
+                Tty::Gone => return Ok(()),
+                Tty::Quiet => false,
+                // Bytes may be half an escape sequence: crossterm decides whether they are an event.
+                Tty::Input => crossterm::event::poll(Duration::ZERO)?,
+            },
+            None => crossterm::event::poll(Duration::from_millis(25))?,
+        };
+        if !ready {
             continue;
         }
         // Drain what is waiting so a burst of keys or paste draws once.
@@ -321,7 +391,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, deck: &mut Deck, dirty: &AtomicB
                 _ => {}
             }
             dirty.store(true, Ordering::Release);
-            if !crossterm::event::poll(Duration::ZERO)? {
+            if gone() || !crossterm::event::poll(Duration::ZERO)? {
                 break;
             }
         }
@@ -450,6 +520,17 @@ mod tests {
         assert_eq!(d.log.len(), 2, "one entry per skipped pane");
         assert!(d.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
         assert!(d.log.iter().any(|e| e.body.contains("/definitely/not/here")));
+    }
+
+    #[test]
+    fn a_hang_up_is_told_apart_from_quiet() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let wait = |t| wait_tty(reader.as_fd(), t).unwrap();
+        assert_eq!(wait(Duration::from_millis(10)), Tty::Quiet);
+        writer.write_all(b"x").unwrap();
+        assert_eq!(wait(Duration::ZERO), Tty::Input);
+        drop(writer);
+        assert_eq!(wait(Duration::ZERO), Tty::Gone, "the other end is closed");
     }
 
     #[test]

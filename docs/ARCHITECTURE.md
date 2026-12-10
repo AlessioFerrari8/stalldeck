@@ -411,6 +411,17 @@ raises a flag) and the loop returns when it sees the flag, so the normal exit ab
 second signal ends the process at once, in case the first finds the loop stuck on a blocked
 terminal; that one does not restore anything.
 
+A terminal that goes away (the window closed, `tmux kill-server`) ends the deck the same
+way. `SIGHUP` alone is not enough: once the terminal hangs up, crossterm's event reader
+loops for ever on reads that return nothing, so the loop would never get back to the flag
+and the deck would spin at full CPU. `main` therefore opens `/dev/tty` once and waits on it
+with `poll(2)` itself (`wait_tty`, 25 ms): `POLLHUP` (or an error) returns from `run`,
+`POLLIN` lets crossterm read, and crossterm is never asked while nothing is there. The drain
+loop and a failed frame check for the hang-up too. Leaving then restores with
+`ratatui::try_restore` and writes the summary with `writeln!`, never `println!` or
+`ratatui::restore` (which calls `eprintln!`): those panic on a terminal that is gone; the
+`last` layout is still saved.
+
 Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal) are
 reported before the terminal is touched.
 
@@ -447,7 +458,8 @@ protocol, inline images, the clipboard escape (OSC 52).
   test may start a real `claude`, `gemini` or `codex` (it would use the user's account).
 - `tests/signals.rs` runs the real binary on a pty, sends it `SIGTERM`, `SIGHUP` and `SIGINT`,
   and checks that it exits and switches off the alternate screen, the mouse and bracketed
-  paste. It also checks that under `NO_COLOR` the output keeps reverse video and never
+  paste. It also closes the pty under a deck with a shell open and checks that the deck ends
+  and writes `last.json`. It also checks that under `NO_COLOR` the output keeps reverse video and never
   contains an empty SGR.
 - `demo/run.sh` runs the real binary on stand-in agents that write real session files, so
   the sidebar is exercised end to end; `demo/demo.tape` records the GIF in the README.
