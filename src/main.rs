@@ -12,6 +12,7 @@ use stalldeck::app::{Action, Deck, Prefix};
 use stalldeck::pty::Kind;
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
+use stalldeck::ui::theme::{self, Depth, Palette};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +41,41 @@ struct Args {
     /// Read agent data from this directory instead of $HOME.
     #[arg(long)]
     home: Option<PathBuf>,
+    /// Colour theme. NO_COLOR, when set, forces mono.
+    #[arg(long, value_enum, env = "STALLDECK_THEME", default_value = "ember")]
+    theme: Palette,
+    /// Colours the terminal can show. Detected from $COLORTERM and $TERM when left out.
+    #[arg(long, value_enum)]
+    color: Option<DepthArg>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DepthArg {
+    /// 24-bit colour.
+    Truecolor,
+    /// The xterm 256-colour palette.
+    #[value(name = "256")]
+    Ansi256,
+    /// The 16 named colours.
+    #[value(name = "16")]
+    Ansi16,
+}
+
+/// The palette and depth to draw with: flags first, then the environment.
+fn look(args: &Args) -> (Palette, Depth) {
+    let env = |k: &str| std::env::var(k).ok();
+    let palette = if env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        Palette::Mono
+    } else {
+        args.theme
+    };
+    let depth = match args.color {
+        Some(DepthArg::Truecolor) => Depth::Truecolor,
+        Some(DepthArg::Ansi256) => Depth::Ansi256,
+        Some(DepthArg::Ansi16) => Depth::Ansi16,
+        None => theme::detect_depth(env("COLORTERM").as_deref(), env("TERM").as_deref()),
+    };
+    (palette, depth)
 }
 
 fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf)> {
@@ -92,6 +128,8 @@ fn main() -> Result<()> {
         dirty.clone(),
     );
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
+    let (palette, depth) = look(&args);
+    theme::init(palette, depth);
 
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;

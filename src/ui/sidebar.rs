@@ -36,11 +36,11 @@ pub fn render(f: &mut Frame, _area: Rect, frames: &Frames, infos: &[Info], now: 
 fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc>, tick: u64) {
     let accent = theme::accent(info.kind);
     let border = if info.needs_you() {
-        theme::WARN
+        theme::t().warn
     } else if info.focused {
         accent
     } else {
-        theme::FAINT
+        theme::t().faint
     };
     let title_style = if info.focused {
         Style::new().fg(accent).add_modifier(Modifier::BOLD)
@@ -92,7 +92,7 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
                 if info.focused {
                     theme::bold()
                 } else {
-                    Style::new().fg(theme::INK)
+                    Style::new().fg(theme::t().ink)
                 },
             ),
             Span::styled(
@@ -126,7 +126,7 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         if info.focused {
             theme::bold()
         } else {
-            Style::new().fg(theme::INK)
+            Style::new().fg(theme::t().ink)
         },
     )));
 
@@ -135,13 +135,14 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         (Some(frac), Some(s)) => {
             let label = format!(" {:>3.0}% {}", frac * 100.0, fmt::tokens(s.context_tokens));
             let bar = w.saturating_sub(label.chars().count() + 4).clamp(4, 24);
-            let (on, off) = theme::gauge(frac, bar);
-            lines.push(Line::from(vec![
-                Span::styled("ctx ", theme::faint()),
-                Span::styled(on, Style::new().fg(theme::fill(frac))),
-                Span::styled(off, theme::faint()),
-                Span::styled(label, theme::muted()),
-            ]));
+            let mut spans = vec![Span::styled("ctx ", theme::faint())];
+            spans.extend(
+                theme::gauge(frac, bar, &theme::MARKS)
+                    .into_iter()
+                    .map(|(s, c)| Span::styled(s, Style::new().fg(c))),
+            );
+            spans.push(Span::styled(label, theme::muted()));
+            lines.push(Line::from(spans));
         }
         _ => lines.push(Line::from(Span::styled("ctx —", theme::faint()))),
     }
@@ -151,12 +152,12 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         Some(s) => {
             let text = format!("{} · {} tok", fmt::cost(s.cost_usd), fmt::tokens(s.tokens.total()));
             let spark_w = w.saturating_sub(text.chars().count() + 1).min(12);
-            let recent = &s.tokens_per_minute[s.tokens_per_minute.len().saturating_sub(spark_w)..];
-            let pad = w.saturating_sub(text.chars().count() + recent.len());
+            let (spark, _) = theme::spark(&s.tokens_per_minute, spark_w);
+            let pad = w.saturating_sub(text.chars().count() + spark_w);
             lines.push(Line::from(vec![
                 Span::styled(text, theme::muted()),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(theme::spark(recent), Style::new().fg(theme::accent(info.kind))),
+                Span::styled(spark, Style::new().fg(theme::accent(info.kind))),
             ]));
         }
         None => lines.push(Line::from(Span::styled("no session data yet", theme::faint()))),

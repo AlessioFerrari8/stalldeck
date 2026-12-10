@@ -20,11 +20,11 @@ pub fn render(
 ) -> Option<(u16, u16)> {
     let accent = theme::accent(info.kind);
     let border = if info.needs_you() {
-        theme::WARN
+        theme::t().warn
     } else if info.focused {
         accent
     } else {
-        theme::FAINT
+        theme::t().faint
     };
 
     let name = if info.window_title.is_empty() {
@@ -34,7 +34,7 @@ pub fn render(
     };
     let name = clip(&name, (rect.width as usize).saturating_sub(24).max(8));
     let head = Style::new()
-        .fg(if info.focused { accent } else { theme::MUTED })
+        .fg(if info.focused { accent } else { theme::t().muted })
         .add_modifier(Modifier::BOLD);
     let mut block = rounded(border).title(Line::from(vec![
         Span::styled(format!(" {} {} ", info.number, info.kind.label()), head),
@@ -46,11 +46,11 @@ pub fn render(
     }
     if pane.scroll > 0 {
         let note = format!(" scrollback · {} lines up ", pane.scroll);
-        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::WARN))).right_aligned());
+        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))).right_aligned());
     } else if pane.exited() {
         let code = pane.exit_code().map(|c| format!(" (code {c})")).unwrap_or_default();
         let note = format!(" exited{code} · close with the prefix, then x ");
-        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::BAD))).right_aligned());
+        block = block.title_bottom(Line::from(Span::styled(note, Style::new().fg(theme::t().bad))).right_aligned());
     }
     let inner = super::inner(rect);
     f.render_widget(block, rect);

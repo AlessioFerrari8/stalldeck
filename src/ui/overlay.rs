@@ -21,7 +21,10 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn key(k: &str) -> Span<'static> {
-    Span::styled(format!(" {k} "), Style::new().fg(theme::INK).bg(theme::FAINT))
+    Span::styled(
+        format!(" {k} "),
+        Style::new().fg(theme::t().ink).bg(theme::t().surface_hi),
+    )
 }
 
 pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
@@ -42,7 +45,7 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
                     key(letter),
                     Span::raw("  "),
                     Span::styled("●", Style::new().fg(theme::accent(kind))),
-                    Span::styled(format!(" {}", kind.label()), Style::new().fg(theme::INK)),
+                    Span::styled(format!(" {}", kind.label()), Style::new().fg(theme::t().ink)),
                 ]));
             }
             lines.push(Line::raw(""));
@@ -99,7 +102,7 @@ pub fn render(f: &mut Frame, area: Rect, deck: &Deck) {
                 ]),
             ];
             f.render_widget(
-                Paragraph::new(lines).block(super::rounded(theme::WARN).title(" quit ")),
+                Paragraph::new(lines).block(super::rounded(theme::t().warn).title(" quit ")),
                 r,
             );
         }
@@ -131,7 +134,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         lines.push(Line::from(vec![
             Span::raw("  "),
             key(k),
-            Span::styled(format!("  {what}"), Style::new().fg(theme::INK)),
+            Span::styled(format!("  {what}"), Style::new().fg(theme::t().ink)),
         ]));
     }
     lines.push(Line::raw(""));
@@ -150,10 +153,7 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
     let r = centered(area, 52, 9);
     let lines = vec![
-        Line::from(Span::styled(
-            "◆ stalldeck",
-            Style::new().fg(theme::accent(Kind::Claude)).bold(),
-        )),
+        Line::from(Span::styled("◆ stalldeck", Style::new().fg(theme::t().brand).bold())),
         Line::raw(""),
         Line::from(Span::styled("Several agents, one terminal.", theme::bold())),
         Line::from(Span::styled("Context, cost and status of each, live.", theme::muted())),

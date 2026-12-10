@@ -222,20 +222,20 @@ fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info]) {
         .filter(|i| matches!(i.status(), Some(Status::Working { .. })))
         .count();
     let mut left = vec![
-        Span::styled(" ◆ ", Style::new().fg(theme::accent(Kind::Claude))),
+        Span::styled(" ◆ ", Style::new().fg(theme::t().brand)),
         Span::styled("stalldeck", theme::bold()),
         Span::styled(format!("   {n} pane{}", if n == 1 { "" } else { "s" }), theme::muted()),
     ];
     if working > 0 {
         left.push(Span::styled(
             format!(" · {working} working"),
-            Style::new().fg(theme::GOOD),
+            Style::new().fg(theme::t().good),
         ));
     }
     if needs > 0 {
         left.push(Span::styled(
             format!(" · ▲ {needs} needs you"),
-            Style::new().fg(theme::WARN).bold(),
+            Style::new().fg(theme::t().warn).bold(),
         ));
     }
     let right = format!("{} · {} tok ", fmt::cost(Some(cost)), fmt::tokens(tokens));
@@ -250,8 +250,8 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
     let line = if let Some(text) = deck.current_flash() {
         Line::from(vec![
-            Span::styled(" ▲ ", Style::new().fg(theme::WARN)),
-            Span::styled(text.to_string(), Style::new().fg(theme::INK)),
+            Span::styled(" ▲ ", Style::new().fg(theme::t().warn)),
+            Span::styled(text.to_string(), Style::new().fg(theme::t().ink)),
         ])
     } else {
         match &deck.mode {
@@ -259,11 +259,11 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
                 format!(
                     " {p} …  n new · 1-9 go · tab next · z grid · s sidebar · [ scroll · x close · ? help · q quit"
                 ),
-                Style::new().fg(theme::WARN),
+                Style::new().fg(theme::t().warn),
             )),
             Mode::Scroll => Line::from(Span::styled(
                 " scroll  ↑↓ line · PgUp/PgDn page · g top · G bottom · Esc back",
-                Style::new().fg(theme::WARN),
+                Style::new().fg(theme::t().warn),
             )),
             _ => Line::from(Span::styled(
                 format!(" {p} then  n new · 1-9 go · z grid · s sidebar · ? help"),
