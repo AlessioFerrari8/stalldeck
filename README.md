@@ -96,7 +96,7 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `R` | the same, resuming the agent's last session: `claude --resume <id>` (or `--continue` when no session was linked), `codex resume <id>` (or `--last`), `gemini --resume latest`; a shell just restarts |
 | `,` | rename the focused pane (24 characters at most; empty brings the project back) |
 | `$` | cost of every session the deck has run, closed panes included |
-| `!` | alert log, newest first: `↑` `↓` to choose, `Enter` focuses the pane it was about, `Esc` closes |
+| `!` | alert log, newest first: `↑` `↓` to choose (the choice stays put when a new alert arrives), `Enter` focuses the pane it was about, `Esc` closes |
 | `i` | inspect the focused pane: session, tokens by kind, tools, files written, recent events, the last hour of activity (any key closes) |
 | `?` | help |
 | `q` | quit (asks first while anything is still running) |
@@ -111,7 +111,8 @@ cost and tokens, and the time. When
 the tabs do not fit, they lose the project, then the status, then the last tabs make way for a
 `+N`; the focused one always stays. The footer starts with the mode (`NORMAL`, `PREFIX`,
 `SCROLL`, `ZOOM`, and `EXITED` while the focused program has ended) and shows the keys of
-that mode, dropping the least useful ones on a narrow terminal.
+that mode, dropping the least useful ones on a narrow terminal. While a dialog is open it
+names the dialog (`LOG`, `QUIT`, `NEW PANE`, ...) and lists the dialog's own keys instead.
 
 The deck keeps a ledger of every agent session it has linked to a pane, with its latest
 tokens and cost, and it survives closing the pane; the header totals it. When the deck ends
@@ -147,7 +148,7 @@ panes get the whole width (the tabs and the footer still show who needs you).
 
 ### Layouts
 
-A layout is the deck's panes (kind, directory, name, the id of the agent's last session), the
+A layout is the deck's panes (kind, absolute directory, name, the id of the agent's last session), the
 focused one, and the view (grid, sidebar). They live in `$XDG_CONFIG_HOME/stalldeck/layouts`
 (`~/.config/stalldeck/layouts` without it), one `<name>.json` each. `Ctrl-]` `w` saves one;
 every time the deck ends with panes open (`q`, or a signal) it writes `last.json`, which
@@ -195,7 +196,7 @@ What the card shows comes from the session:
 | Border | the model and the session's age |
 | Status | working, idle, **needs you** (for how long), rate-limited (until when), exited |
 | Doing now | the request it waits on, in amber; otherwise its latest tool call with a glyph (`✎` edits, `$` shell, `◔` reads, `⌕` searches, `•` anything else); otherwise `idle since 3m` |
-| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]`; ticks at 60 % and 85 %, where it turns amber and red; `⚠` once the deck has warned about it |
+| Context | the size of the latest prompt (input plus cache reads and writes) divided by the model's window: 200k for Claude, 1M for Gemini, 272k for Codex, 1M for models marked `[1m]` or for a context already past the named window (Claude Code does not record the 1M window in its transcripts); ticks at 60 % and 85 %, where it turns amber and red; `⚠` once the deck has warned about it |
 | Tokens, cost | summed over the session; cost is API-equivalent. A resumed session counts what it cost before the deck too |
 | Sparkline | tokens per minute over the last 12 minutes, the current minute in bold |
 
@@ -213,7 +214,9 @@ Only agents running in this deck raise alerts. The design is in
 - **Cost is API-equivalent.** It is what the tokens would cost at API list prices. On a
   subscription it is not money you actually spent. Models without a known price are left out.
 - **The context percentage is an estimate.** The windows are constants per agent (plus the
-  `[1m]` hint); a model with another window shows a wrong percentage.
+  `[1m]` hint); a model with another window shows a wrong percentage. A Claude session on
+  the 1M window is only recognised once its context passes 200k, since its transcript
+  carries the bare model id: until then it is measured against 200k, so it can warn early.
 - **Claude Code is the tested path.** Gemini CLI and Codex run in panes and stalltop reads
   their files, but I have not seen a live Gemini or Codex pane linked yet (Gemini CLI was only
   run up to its folder-trust prompt). Neither exposes a permission state, so their cards are

@@ -133,11 +133,15 @@ grid, sidebar }` and a `SavedPane` is `{ kind, cwd, name, session }`, with `kind
 empty value counts as unset, as the XDG spec asks); `main` gives the result to
 `Deck::layouts_dir`, and `None` there means nothing is saved. `valid_name` allows 1 to 64 of
 `A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so a name can never leave the
-directory or hide a file. `save` creates the directory, writes `<name>.json.tmp` and renames
-it over `<name>.json`, so a crash leaves the old file or the new one, never half of one.
+directory or hide a file. `save` creates the directory, writes `<name>.json.<pid>-<n>.tmp`
+and renames it over `<name>.json`, so a crash leaves the old file or the new one, never half
+of one; the pid and the counter keep decks that end together (a killed tmux server) from
+renaming each other's file. A failed write or rename removes the temporary file.
 `load` says plainly when the name does not exist and refuses any version other than 1.
 
-`Deck::snapshot` copies each pane's kind, directory, name and `last_session` (the id the last
+`Deck::add_pane_with_args` joins a relative directory (from a `SPEC` or the new pane
+dialog) to `launch_cwd` and makes it absolute, so `Pane::cwd` is always absolute and a layout
+opens the same folders wherever it is restored from. `Deck::snapshot` copies each pane's kind, directory, name and `last_session` (the id the last
 poll linked to it), with the focus, `grid` and `sidebar`. `w` opens `Mode::SaveLayout` with
 `last` typed in; Enter checks the name first (a bad one flashes `use letters, digits, . _ -`
 and leaves the dialog open), then saves and flashes `layout saved as {name}` or the error.
@@ -156,7 +160,9 @@ two of those conflict.
 
 When `run` returns `Ok` (after `q`, and after a signal, which also ends `run`) and panes are
 open, `main` saves the snapshot as `last`. That happens after the terminal is restored; an
-error goes to stderr and does not change the exit code. Nothing is written from the signal
+error goes to stderr with `writeln!` (never `eprintln!`, which panics when that terminal has
+hung up) and does not change the exit code. The quit dialog says `the layout is kept`, not
+that it was saved: nothing is written until the answer is `y`. Nothing is written from the signal
 handler, and an empty deck never overwrites the last real one.
 
 ## Linking panes to sessions
@@ -204,7 +210,8 @@ The log keeps the last 100 alerts (`LOG_CAP`). Flashes that are not alerts (a pa
 not start, `nobody is waiting`, `still running`) stay out of it.
 
 **Context warnings.** `context::fraction(kind, session)` is `context_tokens` over
-`context_window(kind, model)`. `context::level(prev, frac)` is pure: 2 from 95 %, 1 from 85 %,
+`effective_window(kind, model, context_tokens)`: the window the model name implies, or 1M
+once the context holds more than that, since a session cannot hold more than its window. `context::level(prev, frac)` is pure: 2 from 95 %, 1 from 85 %,
 0 below; a level that was reached holds while the fraction stays at 75 % or more and never
 steps down above that line, so a context that wobbles around a threshold warns once. The deck
 keeps the level of every session in `ctx_levels` (by `Session::key()`); when a poll's level is
@@ -244,7 +251,8 @@ the mouse handler calls the same code to find what was clicked.
   project, then the number only, and after that tabs are hidden from the end behind a `+K`
   (the focused one never is). Every mark is one cell, so `layout` can run it with a
   placeholder mark and get the same widths `render` draws with; that is how a click finds its
-  tab. With no pane the header says `0 panes`.
+  tab. With no pane the header says `0 panes`. While alerts are unread it shows `! N` in
+  amber, before the rest of its right end; opening the log clears it.
 - **The footer** starts with the mode as a label (`NORMAL`, `PREFIX` in amber, `SCROLL` in
   green, `ZOOM` in the focused agent's colour, `EXITED` in red with the restart keys while
   the focused program has ended) and lists the keys of that mode as chips. Each
@@ -278,10 +286,17 @@ the mouse handler calls the same code to find what was clicked.
   style into the ratatui buffer, skips the continuation cell of a wide character so that
   later cells stay aligned, and returns the cursor position for the focused pane.
 - **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
-  and 1M when the model name carries `[1m]` or `-1m`. It fills in eighths of a cell
+  and 1M when the model name carries `[1m]` or `-1m`, or when the context is already larger
+  than the window the name implies (`context::effective_window`: Claude Code writes the bare
+  model id to its transcripts even for a 1M session). It fills in eighths of a cell
   (`▏`…`▉`), and every filled cell takes the colour of its place: green below 60 %, amber
   below 85 %, red above. The empty part is a faint line with a `┊` tick on each threshold.
   The percentage turns bold red at 85 %. A shell has no window and no gauge.
+- **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
+  input side (fresh input plus cache reads and writes) of the latest billed message. Total
+  tokens cannot give this, because they keep growing after the context is compacted. For
+  Codex, which writes cumulative counters, it comes from the difference between two
+  snapshots.
 - **The sparkline** is always as wide as its slot, aligned right, with a faint `▁` baseline
   for minutes without tokens; older minutes are the agent's colour dimmed, the current one
   bold.
@@ -291,7 +306,11 @@ the mouse handler calls the same code to find what was clicked.
   (` ◼ LIMITED ` in red when rate-limited); its card pulses with it. From 85 % of the context
   the bottom border carries ` ctx 92% ` on the left, as a label in the gauge's colour; the
   scrollback or exit note on the right wins when both do not fit.
-- **Dialogs** dim everything under them (`dim_backdrop`), then draw a rounded box with a
+- **Dialogs** fade everything under them but the footer (`dim_backdrop`): text turns faint,
+  any background becomes `surface` and reverse video goes, so no coloured label stays a bright
+  block behind the dialog. While a dialog is open the footer names it (`LOG`, `QUIT`,
+  `NEW PANE`, ...) and lists its own keys without the prefix chip (`dialog_footer`), since the
+  dialog takes every key. They then draw a rounded box with a
   padding of one cell and a one-cell shadow. The help lists its keys by section, with every
   key chip as wide as the widest, so the descriptions form one column; on a short screen its
   blank lines go first, then the keys of the scroll mode (the footer shows them while
@@ -309,8 +328,6 @@ the mouse handler calls the same code to find what was clicked.
   and Activity (`spark` of the sixty minutes with the peak) on the right. A pane without a
   session shows its pid and directory (and a shell its state and exit code). On a short
   screen the end of each column is cut.
-- **The header** shows `! N` in amber, before the rest of its right end, while alerts are
-  unread; opening the log clears it.
 - **An exited pane** says so in its bottom border, with the keys that deal with it:
   ` exited (code N) · r restart · R resume · x close ` (no `R` for a shell).
 
@@ -328,11 +345,6 @@ code reads `theme::t()` and never thinks about depth. Without `init`, `t()` is e
 24-bit colour whatever the environment says, which keeps the tests deterministic. In mono,
 labels and key chips are reverse video and the gauge is drawn with `#`, `-` and `|`. The
 content of the panes is never themed: `draw_screen` copies the program's own colours.
-- **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
-  input side (fresh input plus cache reads and writes) of the latest billed message. Total
-  tokens cannot give this, because they keep growing after the context is compacted. For
-  Codex, which writes cumulative counters, it comes from the difference between two
-  snapshots.
 
 **When it redraws.** The loop in `main.rs` drains the stats channel, then draws if `dirty`
 was raised or 140 ms have passed (that tick moves the spinners and the pulse), then waits up
@@ -344,7 +356,9 @@ paste draws once.
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
 `NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `ConfirmQuit` and
 `Help`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
-close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; `↑` `↓`
+close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
+that arrives while it is open moves `sel` down one, so the highlight stays on the same entry
+(on the oldest, if that one fell off the full log); `↑` `↓`
 (or `k` `j`) move, `Enter` focuses the pane whose id the entry carries if that pane is still
 open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close. `i` opens
 `Inspect` when there is a pane. In `Normal` every key goes to the focused pane, except
