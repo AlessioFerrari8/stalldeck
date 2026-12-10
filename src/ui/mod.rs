@@ -7,7 +7,7 @@ pub mod theme;
 
 use crate::app::{Deck, Mode};
 use crate::pty::Kind;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -77,7 +77,139 @@ pub struct Frames {
     pub cards: Vec<(usize, Rect, bool)>,
     /// Visible panes: (pane index, rect including the border).
     pub panes: Vec<(usize, Rect)>,
+    /// Header tabs that are shown: (pane index, rect).
+    pub tabs: Vec<(usize, Rect)>,
     pub body: Rect,
+}
+
+/// What a header tab needs to know about its pane.
+#[derive(Debug, Clone)]
+pub struct TabInfo {
+    pub number: usize,
+    /// One cell: the status mark, `●` while there is no session, `○` once the program ended.
+    pub mark: String,
+    /// The project, which `tab_labels` clips.
+    pub name: String,
+    pub focused: bool,
+}
+
+/// The left end of the header.
+const BRAND: &str = " ◆ stalldeck ";
+/// The longest project name a tab shows.
+const TAB_NAME_MAX: usize = 12;
+
+/// Cells `s` takes on screen.
+fn cells(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// `s` cut to `max` characters, with `…` as the last one when something was cut.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The tab labels that fit in `width` cells, one per tab ("" for a hidden one), and how many
+/// are hidden. Tabs are separated by a space. When the full labels (` 1 ● api `) do not fit
+/// the names go, then the marks (` 1 `); after that tabs are hidden from the end, leaving room
+/// for a ` +K` that counts them. The focused tab is always shown.
+pub fn tab_labels(tabs: &[TabInfo], width: usize) -> (Vec<String>, usize) {
+    let fits =
+        |labels: &[String]| labels.iter().map(|l| cells(l)).sum::<usize>() + labels.len().saturating_sub(1) <= width;
+    let full: Vec<String> = tabs
+        .iter()
+        .map(|t| format!(" {} {} {} ", t.number, t.mark, clip(&t.name, TAB_NAME_MAX)))
+        .collect();
+    if fits(&full) {
+        return (full, 0);
+    }
+    let marked: Vec<String> = tabs.iter().map(|t| format!(" {} {} ", t.number, t.mark)).collect();
+    if fits(&marked) {
+        return (marked, 0);
+    }
+    let bare: Vec<String> = tabs.iter().map(|t| format!(" {} ", t.number)).collect();
+    if fits(&bare) {
+        return (bare, 0);
+    }
+    // Every shown tab costs its label and the space after it; the space before `+K` is the
+    // last of those, so the counter itself needs its own width only.
+    let mut budget = width.saturating_sub(cells(&format!("+{}", tabs.len())));
+    let mut shown = vec![false; tabs.len()];
+    if let Some(f) = tabs.iter().position(|t| t.focused) {
+        shown[f] = true;
+        budget = budget.saturating_sub(cells(&bare[f]) + 1);
+    }
+    for (i, label) in bare.iter().enumerate() {
+        if shown[i] {
+            continue;
+        }
+        let cost = cells(label) + 1;
+        if cost > budget {
+            break;
+        }
+        shown[i] = true;
+        budget -= cost;
+    }
+    let hidden = shown.iter().filter(|s| !**s).count();
+    let labels = bare
+        .into_iter()
+        .zip(shown)
+        .map(|(l, s)| if s { l } else { String::new() })
+        .collect();
+    (labels, hidden)
+}
+
+/// A piece of the header: where it goes and its text.
+type Placed = (Rect, String);
+
+/// Where the tabs go in the header row `area`, with `right` cells kept for the totals: the
+/// shown tabs as (pane index, rect, label), and the `+K` counter of the hidden ones.
+fn tab_strip(area: Rect, right: usize, tabs: &[TabInfo]) -> (Vec<(usize, Placed)>, Option<Placed>) {
+    let start = area.x as usize + cells(BRAND);
+    let room = (area.width as usize).saturating_sub(cells(BRAND) + right + 1);
+    let (labels, hidden) = tab_labels(tabs, room);
+    let mut x = start;
+    let mut out = Vec::new();
+    for (i, label) in labels.into_iter().enumerate() {
+        if label.is_empty() {
+            continue;
+        }
+        let w = cells(&label);
+        out.push((i, (Rect::new(x as u16, area.y, w as u16, 1), label)));
+        x += w + 1;
+    }
+    let more = (hidden > 0).then(|| {
+        let text = format!("+{hidden}");
+        (Rect::new(x as u16, area.y, cells(&text) as u16, 1), text)
+    });
+    (out, more)
+}
+
+/// The right end of the header: `▲ N` while some agents need you, then cost, tokens and the
+/// time.
+fn header_right(deck: &Deck, clock: &str) -> Vec<Span<'static>> {
+    let (cost, tokens) = deck.totals();
+    let needs = deck.needs_you();
+    let mut spans = Vec::new();
+    if needs > 0 {
+        spans.push(Span::styled(
+            format!("▲ {needs}  "),
+            Style::new().fg(theme::t().warn).bold(),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("{} · {} tok · {clock} ", fmt::cost(Some(cost)), fmt::tokens(tokens)),
+        theme::muted(),
+    ));
+    spans
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(Span::width).sum()
 }
 
 /// Rect inside a bordered block.
@@ -114,12 +246,31 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
     } else {
         vec![(deck.focus.min(n - 1), body)]
     };
+    // Every mark is one cell, so placeholders give the same widths as the real ones.
+    let tab_infos: Vec<TabInfo> = deck
+        .panes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| TabInfo {
+            number: i + 1,
+            mark: "●".into(),
+            name: stalltop::model::project_name(&p.cwd),
+            focused: i == deck.focus,
+        })
+        .collect();
+    let right = spans_width(&header_right(deck, "00:00"));
+    let tabs = tab_strip(header, right, &tab_infos)
+        .0
+        .into_iter()
+        .map(|(i, (r, _))| (i, r))
+        .collect();
     Frames {
         header,
         footer,
         sidebar,
         cards,
         panes,
+        tabs,
         body,
     }
 }
@@ -234,7 +385,7 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
     let tick = (now.timestamp_millis() / 100) as u64;
     let infos = infos(deck);
 
-    header(f, frames.header, deck, &infos);
+    header(f, frames.header, deck, &infos, now, tick);
     if let Some(s) = frames.sidebar {
         sidebar::render(f, s, &frames, &infos, now, tick);
     }
@@ -255,65 +406,200 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
     }
 }
 
-fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info]) {
-    let (cost, tokens) = deck.totals();
-    let n = infos.len();
-    let needs = infos.iter().filter(|i| i.needs_you()).count();
-    let working = infos
+fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>, tick: u64) {
+    let t = theme::t();
+    f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
+    let brand = Line::from(vec![
+        Span::styled(" ◆ ", Style::new().fg(t.brand)),
+        Span::styled("stalldeck ", theme::bold()),
+    ]);
+    f.render_widget(Paragraph::new(brand), area);
+
+    let clock = now.with_timezone(&Local).format("%H:%M").to_string();
+    let right = header_right(deck, &clock);
+    let right_w = spans_width(&right);
+    let x = area.right().saturating_sub(right_w as u16).max(area.x);
+    f.render_widget(
+        Paragraph::new(Line::from(right)),
+        Rect::new(x, area.y, area.right() - x, 1),
+    );
+
+    let left = Rect::new(
+        area.x + cells(BRAND) as u16,
+        area.y,
+        area.width.saturating_sub(cells(BRAND) as u16),
+        1,
+    )
+    .intersection(area);
+    if infos.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled(" 0 panes", theme::muted())), left);
+        return;
+    }
+    let tabs: Vec<TabInfo> = infos
         .iter()
-        .filter(|i| matches!(i.status(), Some(Status::Working { .. })))
-        .count();
-    let mut left = vec![
-        Span::styled(" ◆ ", Style::new().fg(theme::t().brand)),
-        Span::styled("stalldeck", theme::bold()),
-        Span::styled(format!("   {n} pane{}", if n == 1 { "" } else { "s" }), theme::muted()),
-    ];
-    if working > 0 {
-        left.push(Span::styled(
-            format!(" · {working} working"),
-            Style::new().fg(theme::t().good),
-        ));
+        .map(|i| TabInfo {
+            number: i.number,
+            mark: tab_mark(i, tick).0.into(),
+            name: i.project.clone(),
+            focused: i.focused,
+        })
+        .collect();
+    let (shown, more) = tab_strip(area, right_w, &tabs);
+    for (i, (r, label)) in shown {
+        f.render_widget(Paragraph::new(tab_line(&infos[i], &label, tick)), r);
     }
-    if needs > 0 {
-        left.push(Span::styled(
-            format!(" · ▲ {needs} needs you"),
-            Style::new().fg(theme::t().warn).bold(),
-        ));
+    if let Some((r, text)) = more {
+        f.render_widget(Paragraph::new(Span::styled(text, theme::muted())), r);
     }
-    let right = format!("{} · {} tok ", fmt::cost(Some(cost)), fmt::tokens(tokens));
-    let pad = (area.width as usize)
-        .saturating_sub(left.iter().map(|s| s.content.chars().count()).sum::<usize>() + right.chars().count());
-    left.push(Span::raw(" ".repeat(pad)));
-    left.push(Span::styled(right, theme::muted()));
-    f.render_widget(Paragraph::new(Line::from(left)), area);
+}
+
+/// A tab's mark and its colour: the status, `○` once the program ended, `●` in the agent's
+/// colour while there is no session.
+fn tab_mark(info: &Info, tick: u64) -> (&'static str, Style) {
+    if info.exited {
+        return ("○", theme::faint());
+    }
+    match info.status() {
+        Some(s) => theme::status_mark(s, tick),
+        None => ("●", Style::new().fg(theme::accent(info.kind))),
+    }
+}
+
+/// A tab as drawn: the focused one is a label in its agent's colour, one that needs you is
+/// amber and bold, the rest are muted with a coloured mark.
+fn tab_line(info: &Info, label: &str, tick: u64) -> Line<'static> {
+    if info.focused {
+        return Line::from(Span::styled(label.to_string(), theme::label(theme::accent(info.kind))));
+    }
+    if info.needs_you() {
+        return Line::from(Span::styled(label.to_string(), Style::new().fg(theme::t().warn).bold()));
+    }
+    let (mark, style) = tab_mark(info, tick);
+    let head = format!(" {} ", info.number);
+    match label.strip_prefix(&head).and_then(|rest| rest.strip_prefix(mark)) {
+        Some(rest) => Line::from(vec![
+            Span::styled(head, theme::muted()),
+            Span::styled(mark, style),
+            Span::styled(rest.to_string(), theme::muted()),
+        ]),
+        None => Line::from(Span::styled(label.to_string(), theme::muted())),
+    }
+}
+
+/// A footer hint: (key, what it does, priority). The lowest priority goes first when the row
+/// is too narrow.
+type Hint = (&'static str, &'static str, u8);
+
+const HINTS_PREFIX: &[Hint] = &[
+    ("n", "new", 9),
+    ("1-9", "go", 7),
+    ("␣", "waiting", 8),
+    ("tab", "next", 5),
+    ("z", "grid", 6),
+    ("⏎", "zoom", 4),
+    ("s", "sidebar", 3),
+    ("[", "scroll", 4),
+    ("x", "close", 5),
+    ("?", "help", 9),
+    ("q", "quit", 7),
+];
+const HINTS_NORMAL: &[Hint] = &[("n", "new", 9), ("␣", "waiting", 7), ("?", "help", 9)];
+const HINTS_ZOOM: &[Hint] = &[
+    ("n", "new", 9),
+    ("⏎", "tile again", 8),
+    ("␣", "waiting", 7),
+    ("?", "help", 9),
+];
+const HINTS_SCROLL: &[Hint] = &[
+    ("↑↓", "line", 9),
+    ("PgUp PgDn", "page", 7),
+    ("g", "top", 5),
+    ("G", "bottom", 5),
+    ("Esc", "back", 9),
+];
+
+/// Cells a hint takes: the chip (the key with a space each side), a space, the action, and
+/// three spaces before the next.
+fn hint_width(h: &Hint) -> usize {
+    cells(h.0) + 2 + 1 + cells(h.1) + 3
+}
+
+/// The hints that fit in `width` cells: the lowest priority (the rightmost of them first)
+/// goes until the rest fit. The order stays the original one.
+fn fit_hints(h: &[Hint], width: usize) -> Vec<&Hint> {
+    let mut keep = vec![true; h.len()];
+    loop {
+        let total: usize = h
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(h, _)| hint_width(h))
+            .sum();
+        if total <= width {
+            break;
+        }
+        let drop = h
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .min_by_key(|(i, h)| (h.2, std::cmp::Reverse(*i)))
+            .map(|(i, _)| i);
+        match drop {
+            Some(i) => keep[i] = false,
+            None => break,
+        }
+    }
+    h.iter().zip(keep).filter(|(_, k)| *k).map(|(h, _)| h).collect()
+}
+
+fn hint_spans(h: &[&Hint]) -> Vec<Span<'static>> {
+    h.iter()
+        .flat_map(|(k, what, _)| {
+            [
+                overlay::key(k),
+                Span::styled(format!(" {what}"), theme::muted()),
+                Span::raw("   "),
+            ]
+        })
+        .collect()
 }
 
 fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
+    let t = theme::t();
     let p = deck.prefix.label();
-    let line = if let Some(text) = deck.current_flash() {
-        Line::from(vec![
-            Span::styled(" ▲ ", Style::new().fg(theme::t().warn)),
-            Span::styled(text.to_string(), Style::new().fg(theme::t().ink)),
-        ])
-    } else {
-        match &deck.mode {
-            Mode::Prefix => Line::from(Span::styled(
-                format!(
-                    " {p} …  n new · 1-9 go · tab next · z grid · s sidebar · [ scroll · x close · ? help · q quit"
-                ),
-                Style::new().fg(theme::t().warn),
-            )),
-            Mode::Scroll => Line::from(Span::styled(
-                " scroll  ↑↓ line · PgUp/PgDn page · g top · G bottom · Esc back",
-                Style::new().fg(theme::t().warn),
-            )),
-            _ => Line::from(Span::styled(
-                format!(" {p} then  n new · 1-9 go · z grid · s sidebar · ? help"),
-                theme::faint(),
-            )),
+    let width = area.width as usize;
+    let in_command = matches!(deck.mode, Mode::Prefix | Mode::Scroll);
+    if let Some(text) = deck.current_flash().filter(|_| !in_command) {
+        let style = theme::label(t.warn);
+        let chip = (!deck.waiting().is_empty()).then(|| format!("{p} ␣"));
+        let chip_w = chip.as_ref().map_or(0, |c| cells(c) + 2 + cells(" jump "));
+        let room = width.saturating_sub(chip_w + 4);
+        let mut spans = vec![Span::styled(format!(" ▲ {} ", clip(text, room)), style)];
+        if let Some(c) = chip {
+            spans.push(overlay::key(&c));
+            spans.push(Span::styled(" jump ", style));
         }
+        f.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+        return;
+    }
+    let (label, label_style, hints): (&str, Style, &[Hint]) = match deck.mode {
+        Mode::Prefix => (" PREFIX ", theme::label(t.warn), HINTS_PREFIX),
+        Mode::Scroll => (" SCROLL ", theme::label(t.good), HINTS_SCROLL),
+        _ if deck.zoom && deck.grid => {
+            let accent = deck.panes.get(deck.focus).map_or(t.brand, |p| theme::accent(p.kind));
+            (" ZOOM ", theme::label(accent), HINTS_ZOOM)
+        }
+        _ => (" NORMAL ", theme::faint().bg(t.surface), HINTS_NORMAL),
     };
-    f.render_widget(Paragraph::new(line), area);
+    let mut spans = vec![Span::styled(label, label_style), Span::raw(" ")];
+    if !in_command {
+        // Outside a command the keys only work after the prefix.
+        spans.push(overlay::key(&p));
+        spans.push(Span::styled(" then  ", theme::faint()));
+    }
+    let used = spans_width(&spans);
+    spans.extend(hint_spans(&fit_hints(hints, width.saturating_sub(used))));
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// A sidebar card: rounded, with a column of space inside each side.
@@ -373,6 +659,67 @@ mod tests {
         assert_eq!(tilde(std::path::Path::new("/home/a/web"), Some(home)), "~/web");
         assert_eq!(tilde(home, Some(home)), "~");
         assert_eq!(tilde(std::path::Path::new("/tmp"), Some(home)), "/tmp");
+    }
+
+    fn tabs(n: usize, focus: usize) -> Vec<TabInfo> {
+        (0..n)
+            .map(|i| TabInfo {
+                number: i + 1,
+                mark: "●".into(),
+                name: format!("project-{i}"),
+                focused: i == focus,
+            })
+            .collect()
+    }
+
+    fn strip_width(labels: &[String], hidden: usize) -> usize {
+        let shown: Vec<_> = labels.iter().filter(|l| !l.is_empty()).collect();
+        let tabs = shown.iter().map(|l| cells(l)).sum::<usize>() + shown.len().saturating_sub(1);
+        if hidden > 0 {
+            tabs + 1 + cells(&format!("+{hidden}"))
+        } else {
+            tabs
+        }
+    }
+
+    #[test]
+    fn tabs_drop_names_then_marks_then_hide() {
+        let t = tabs(3, 0);
+        let (full, hidden) = tab_labels(&t, 200);
+        assert_eq!((full[0].as_str(), hidden), (" 1 ● project-0 ", 0));
+        let (marked, _) = tab_labels(&t, 20);
+        assert_eq!(marked, [" 1 ● ", " 2 ● ", " 3 ● "]);
+        let (bare, _) = tab_labels(&t, 12);
+        assert_eq!(bare, [" 1 ", " 2 ", " 3 "]);
+        let long = TabInfo {
+            name: "a-very-long-project-name".into(),
+            ..t[0].clone()
+        };
+        assert_eq!(tab_labels(&[long], 200).0[0], " 1 ● a-very-long… ");
+    }
+
+    #[test]
+    fn many_tabs_in_a_narrow_header_keep_the_focused_one() {
+        let t = tabs(9, 8);
+        // Nine bare tabs and their spaces take 35 cells, so 30 must hide some.
+        assert_eq!(tab_labels(&t, 35).1, 0);
+        let (labels, hidden) = tab_labels(&t, 30);
+        assert!(hidden > 0);
+        assert_eq!(labels[8], " 9 ", "the focused tab is shown");
+        assert_eq!(labels.iter().filter(|l| l.is_empty()).count(), hidden);
+        assert!(strip_width(&labels, hidden) <= 30);
+    }
+
+    #[test]
+    fn hints_fit_by_priority_and_keep_their_order() {
+        let fit = fit_hints(HINTS_PREFIX, 80);
+        assert!(fit.iter().map(|h| hint_width(h)).sum::<usize>() <= 80);
+        assert!(fit.iter().any(|h| h.0 == "n") && fit.iter().any(|h| h.0 == "?"));
+        assert!(fit.len() < HINTS_PREFIX.len());
+        let all = fit_hints(HINTS_PREFIX, 200);
+        assert_eq!(all.into_iter().copied().collect::<Vec<_>>(), HINTS_PREFIX);
+        let order: Vec<_> = HINTS_PREFIX.iter().filter(|h| fit.contains(h)).collect();
+        assert_eq!(order, fit, "the order is the original one");
     }
 
     #[test]

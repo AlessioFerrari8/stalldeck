@@ -77,7 +77,10 @@ fn empty_deck_shows_the_welcome() {
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("Several agents, one terminal"), "{text}");
     assert!(text.contains("0 panes"), "{text}");
-    assert!(text.contains("shell") && text.contains("✓"), "a shell is always found: {text}");
+    assert!(
+        text.contains("shell") && text.contains("✓"),
+        "a shell is always found: {text}"
+    );
     assert!(text.contains("started in /tmp"), "{text}");
 }
 
@@ -115,18 +118,70 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
         "context 100k of 200k: {text}"
     );
     assert!(text.contains("$1.25"), "{text}");
-    assert!(text.contains("1 needs you"), "header counts it: {text}");
+    let header = text.lines().next().unwrap_or_default();
+    assert!(header.contains("▲ 1"), "the header counts it: {text}");
     let pane_title = text.lines().nth(1).unwrap_or_default();
     assert!(pane_title.contains("NEEDS YOU"), "the pane's border says it: {text}");
 }
 
 #[test]
-fn the_header_counts_one_pane_in_the_singular() {
+fn an_empty_header_says_0_panes() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("1 pane"), "{text}");
-    assert!(!text.contains("1 panes"), "{text}");
+    let header = text.lines().next().unwrap_or_default();
+    assert!(header.contains("stalldeck") && header.contains("0 panes"), "{text}");
+}
+
+#[test]
+fn header_has_a_tab_per_pane() {
+    let mut d = deck();
+    for _ in 0..3 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    let text = screen(&mut d, 120, 30);
+    let header = text.lines().next().unwrap_or_default();
+    for tab in [" 1 ", " 2 ", " 3 ", "tmp"] {
+        assert!(header.contains(tab), "`{tab}` missing: {header}");
+    }
+}
+
+#[test]
+fn at_80x24_tabs_show_who_waits() {
+    let mut d = deck();
+    for _ in 0..3 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    let id = d.panes[1].id;
+    d.update = Some(session_update(
+        id,
+        Status::NeedsYou {
+            what: "Bash: ls".into(),
+            since: Utc::now(),
+        },
+        Utc::now(),
+    ));
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 80, 24), &d);
+    assert!(frames.sidebar.is_none());
+    let text = screen(&mut d, 80, 24);
+    let header = text.lines().next().unwrap_or_default();
+    assert!(header.contains('▲'), "{header}");
+    assert_eq!(frames.tabs.len(), 3, "three tabs fit in 80 columns: {header}");
+}
+
+#[test]
+fn a_click_on_a_tab_lands_on_its_number() {
+    let mut d = deck();
+    for _ in 0..3 {
+        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    }
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
+    let (index, r) = frames.tabs[1];
+    assert_eq!(index, 1);
+    let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    t.draw(|f| ui::render(f, &mut d, Utc::now())).unwrap();
+    let buf = t.backend().buffer();
+    assert_eq!(buf[(r.x + 1, r.y)].symbol(), "2", "the tab rect starts at ` 2 `");
+    assert!(r.contains(ratatui::layout::Position::new(r.x + 1, 0)));
 }
 
 #[test]

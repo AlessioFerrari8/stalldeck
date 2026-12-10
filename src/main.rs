@@ -201,7 +201,9 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
     let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if let Some((i, _, _)) = frames.cards.iter().find(|(_, r, _)| r.contains(at)) {
+            if let Some((i, _)) = frames.tabs.iter().find(|(_, r)| r.contains(at)) {
+                deck.focus_index(*i);
+            } else if let Some((i, _, _)) = frames.cards.iter().find(|(_, r, _)| r.contains(at)) {
                 deck.focus_index(*i);
             } else if let Some(i) = pane {
                 deck.focus_index(i);
