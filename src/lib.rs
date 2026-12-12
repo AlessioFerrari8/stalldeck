@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod context;
+pub mod emu;
 pub mod keys;
 pub mod layout;
 pub mod link;

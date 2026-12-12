@@ -1,0 +1,252 @@
+//! The terminal emulator of one pane, on `alacritty_terminal`.
+//!
+//! This is the only module that names `alacritty_terminal` types: the rest of stalldeck sees
+//! plain bytes, strings and numbers, so the emulator can change again without touching it.
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// Smallest screen the emulator accepts. `alacritty_terminal` needs two columns, so that a
+/// wide character always fits, and one line; a pane squeezed to nothing keeps this size
+/// rather than reaching a grid that cannot hold the cursor.
+const MIN_ROWS: u16 = 1;
+const MIN_COLS: u16 = 2;
+
+/// Collects what the terminal asks of its host while bytes are parsed. `Term` calls it from
+/// inside `Processor::advance`, where the emulator is borrowed, so events are queued and read
+/// once parsing returns.
+struct Listener(Sender<Event>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// The screen size in the shape `alacritty_terminal` takes it.
+struct Size {
+    rows: usize,
+    cols: usize,
+}
+
+impl Size {
+    fn new(rows: u16, cols: u16) -> Size {
+        Size {
+            rows: rows.max(MIN_ROWS) as usize,
+            cols: cols.max(MIN_COLS) as usize,
+        }
+    }
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// Terminal modes a host needs to encode input for the program.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub application_cursor: bool,
+    pub bracketed_paste: bool,
+    /// Any mouse reporting (click, drag or motion) is on.
+    pub mouse: bool,
+    /// The kitty keyboard flags in effect (bit 1 disambiguate … bit 16 associated text).
+    pub kitty_flags: u8,
+}
+
+pub struct Emulator {
+    term: Term<Listener>,
+    proc: Processor,
+    events: Receiver<Event>,
+    replies: Vec<Vec<u8>>,
+    title: String,
+    bell: bool,
+}
+
+impl Emulator {
+    /// A blank screen of `rows` × `cols` that keeps `history` lines of scrollback.
+    pub fn new(rows: u16, cols: u16, history: usize) -> Emulator {
+        let (tx, events) = channel();
+        let config = Config {
+            scrolling_history: history,
+            // Off until keys.rs can encode the protocol; the query then gets no reply and
+            // programs fall back to legacy keys.
+            kitty_keyboard: false,
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        Emulator {
+            term: Term::new(config, &Size::new(rows, cols), Listener(tx)),
+            proc: Processor::new(),
+            events,
+            replies: Vec::new(),
+            title: String::new(),
+            bell: false,
+        }
+    }
+
+    /// Parses output of the program; replies, title and bell are queued for the host.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.proc.advance(&mut self.term, bytes);
+        self.drain_events();
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Title(title) => {
+                    self.title = title.chars().filter(|c| !c.is_control()).collect();
+                }
+                Event::ResetTitle => self.title.clear(),
+                Event::Bell => self.bell = true,
+                Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_) => {}
+                // Not acted on yet: the clipboard (phase 3), and what only matters to a
+                // windowed terminal or to alacritty's own event loop, which stalldeck does not
+                // use.
+                Event::ClipboardStore(..)
+                | Event::ClipboardLoad(..)
+                | Event::CursorBlinkingChange
+                | Event::MouseCursorDirty
+                | Event::Wakeup
+                | Event::Exit
+                | Event::ChildExit(_) => {}
+            }
+        }
+    }
+
+    /// Bytes to write back to the program, in the order its queries came.
+    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.replies)
+    }
+
+    /// Whether the bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell)
+    }
+
+    /// The window title the program set, without control characters.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Re-wraps the normal screen to the new width. Sizes below one line and two columns are
+    /// raised to that.
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.term.resize(Size::new(rows, cols));
+    }
+
+    /// Lines of scrollback above the screen.
+    pub fn history(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn modes(&self) -> Modes {
+        let mode = *self.term.mode();
+        Modes {
+            application_cursor: mode.contains(TermMode::APP_CURSOR),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            mouse: mode.intersects(TermMode::MOUSE_MODE),
+            kitty_flags: ((mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
+                >> TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros()) as u8,
+        }
+    }
+
+    /// The text of screen line `row`, without trailing blanks. For tests and diagnostics; the
+    /// UI draws frames.
+    pub fn line_text(&self, row: usize) -> String {
+        let grid = self.term.grid();
+        if row >= grid.screen_lines() {
+            return String::new();
+        }
+        let line = &grid[Line(row as i32)];
+        (0..grid.columns())
+            .map(|x| &line[Column(x)])
+            .filter(|cell| {
+                !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            })
+            .map(|cell| cell.c)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_reaches_the_grid() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"hello");
+        assert_eq!(emu.line_text(0), "hello");
+    }
+
+    #[test]
+    fn title_is_kept_without_control_chars() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x1b]2;a\x07b\x07");
+        assert_eq!(emu.title(), "a");
+        emu.feed(b"\x1b]2;x\x01y\x07");
+        assert_eq!(emu.title(), "xy");
+    }
+
+    #[test]
+    fn bell_is_counted() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x07");
+        assert!(emu.take_bell());
+        assert!(!emu.take_bell());
+    }
+
+    #[test]
+    fn tiny_and_zero_sizes_are_raised_to_the_minimum() {
+        let size = |emu: &Emulator| (emu.term.screen_lines(), emu.term.columns());
+        let mut emu = Emulator::new(0, 0, 100);
+        assert_eq!(size(&emu), (1, 2));
+        emu.feed("漢x\r\nline two\r\n".as_bytes());
+        emu.resize(5, 40);
+        emu.feed(&[b'A'; 70]);
+        for (rows, cols, want) in [
+            (0, 0, (1, 2)),
+            (1, 1, (1, 2)),
+            (0, 40, (1, 40)),
+            (5, 0, (5, 2)),
+            (1, 2, (1, 2)),
+        ] {
+            emu.resize(rows, cols);
+            assert_eq!(size(&emu), want, "after resize({rows}, {cols})");
+            emu.feed("漢y\r\n".as_bytes());
+        }
+        emu.resize(5, 40);
+        emu.feed(b"back");
+        assert_eq!(size(&emu), (5, 40));
+    }
+
+    #[test]
+    fn modes_follow_the_program() {
+        let mut emu = Emulator::new(5, 20, 100);
+        assert_eq!(emu.modes(), Modes::default());
+        emu.feed(b"\x1b[?1h\x1b[?2004h\x1b[?1000h");
+        let modes = emu.modes();
+        assert!(modes.application_cursor && modes.bracketed_paste && modes.mouse);
+        emu.feed(b"\x1b[?1l\x1b[?2004l\x1b[?1000l");
+        assert_eq!(emu.modes(), Modes::default());
+    }
+}
