@@ -1,15 +1,18 @@
-//! One agent running in a pseudo-terminal, with its screen kept up to date by `vt100`.
+//! One agent running in a pseudo-terminal, with its screen kept up to date by an [`Emulator`].
 
+use crate::emu::Emulator;
+use crate::frame::Frame;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use stalltop::model::Agent;
-use std::io::{Read, Write};
-use std::num::NonZeroU16;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Lines of history kept per pane for scrolling back.
 pub const SCROLLBACK: usize = 5000;
@@ -79,56 +82,6 @@ impl Kind {
     }
 }
 
-/// State shared with the reader thread: answers the terminal queries agents send
-/// (cursor position, device attributes) and remembers the window title.
-struct Callbacks {
-    input: Sender<Vec<u8>>,
-    title: Arc<Mutex<String>>,
-}
-
-impl Callbacks {
-    /// Queues a reply. It never writes to the pty itself: the reader thread must keep
-    /// draining the program's output even while the program is not reading its input.
-    fn reply(&self, bytes: &[u8]) {
-        let _ = self.input.send(bytes.to_vec());
-    }
-}
-
-impl vt100::Callbacks for Callbacks {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        if let Ok(mut t) = self.title.lock() {
-            *t = String::from_utf8_lossy(title)
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-        }
-    }
-
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut vt100::Screen,
-        i1: Option<u8>,
-        _i2: Option<u8>,
-        params: &[&[u16]],
-        c: char,
-    ) {
-        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-        match (i1, c, first) {
-            // Cursor position report.
-            (None, 'n', 6) => {
-                let (row, col) = screen.cursor_position();
-                self.reply(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
-            }
-            // Device status: "OK".
-            (None, 'n', 5) => self.reply(b"\x1b[0n"),
-            // Primary and secondary device attributes.
-            (None, 'c', 0) => self.reply(b"\x1b[?62;c"),
-            (Some(b'>'), 'c', 0) => self.reply(b"\x1b[>0;0;0c"),
-            _ => {}
-        }
-    }
-}
-
 pub struct Pane {
     pub id: u64,
     pub kind: Kind,
@@ -141,9 +94,11 @@ pub struct Pane {
     pub last_session: Option<String>,
     /// Lines scrolled back from the live screen (0 = live).
     pub scroll: usize,
-    parser: Arc<Mutex<vt100::Parser<Callbacks>>>,
-    title: Arc<Mutex<String>>,
-    /// Bytes for the program, written to the pty by a thread of its own.
+    /// The screen, fed by the reader thread. Its lock is also held while the pty is resized, so
+    /// the program's size and the screen's never disagree for a reader or a draw.
+    emu: Arc<Mutex<Emulator>>,
+    /// Bytes for the program, written to the pty by a thread of its own: what the user types,
+    /// and the replies to the program's terminal queries, in the order they come.
     input: Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -151,10 +106,6 @@ pub struct Pane {
     /// Exit code, kept once the program has been reaped.
     exit: Option<u32>,
     size: (u16, u16),
-}
-
-fn nz(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n.max(1)).unwrap_or(NonZeroU16::MIN)
 }
 
 impl Pane {
@@ -192,20 +143,11 @@ impl Pane {
             .map_err(|e| anyhow!("cannot start `{program}`: {e}"))?;
         drop(pair.slave);
         let pid = child.process_id();
-        let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
+        let watch = watch_fd(pair.master.as_ref())?;
+        let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let (input, queued) = mpsc::channel::<Vec<u8>>();
-        let title = Arc::new(Mutex::new(String::new()));
-        let callbacks = Callbacks {
-            input: input.clone(),
-            title: title.clone(),
-        };
-        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
-            nz(rows),
-            nz(cols),
-            SCROLLBACK,
-            callbacks,
-        )));
+        let emu = Arc::new(Mutex::new(Emulator::new(rows, cols, SCROLLBACK)));
         let exited = Arc::new(AtomicBool::new(false));
 
         // From here on an error drops the pane, which kills the program.
@@ -218,9 +160,8 @@ impl Pane {
             name: None,
             last_session: None,
             scroll: 0,
-            parser: parser.clone(),
-            title,
-            input,
+            emu: emu.clone(),
+            input: input.clone(),
             master: pair.master,
             child,
             exited: exited.clone(),
@@ -228,24 +169,16 @@ impl Pane {
             size: (rows, cols),
         };
 
-        let (p, e, d) = (parser, exited, dirty);
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
             .spawn(move || {
-                let mut buf = [0u8; 16 * 1024];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if let Ok(mut parser) = p.lock() {
-                                parser.process(&buf[..n]);
-                            }
-                            d.store(true, Ordering::Release);
-                        }
-                    }
+                read_output(watch, reader, &emu, &input, &dirty);
+                // A program that ended inside a synchronized update leaves its last screen.
+                if let Ok(mut emu) = emu.lock() {
+                    emu.flush_sync();
                 }
-                e.store(true, Ordering::Release);
-                d.store(true, Ordering::Release);
+                exited.store(true, Ordering::Release);
+                dirty.store(true, Ordering::Release);
             })
             .context("cannot start the pty reader thread")?;
 
@@ -284,15 +217,16 @@ impl Pane {
             return;
         }
         self.size = (rows, cols);
+        // Output the program wrote for the old size is fed either before both change or after
+        // (re-wrapped by the emulator), never in between.
+        let Ok(mut emu) = self.emu.lock() else { return };
         let _ = self.master.resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
         });
-        if let Ok(mut p) = self.parser.lock() {
-            p.set_size(nz(rows), nz(cols));
-        }
+        emu.resize(rows, cols);
     }
 
     pub fn exited(&self) -> bool {
@@ -309,41 +243,28 @@ impl Pane {
     }
 
     pub fn title(&self) -> String {
-        self.title.lock().map(|t| t.clone()).unwrap_or_default()
+        self.emu.lock().map(|e| e.title().to_string()).unwrap_or_default()
     }
 
-    /// Runs `f` on the emulated screen, scrolled back by `self.scroll` lines.
-    pub fn with_screen<R>(&mut self, f: impl FnOnce(&vt100::Screen) -> R) -> Option<R> {
-        let mut parser = self.parser.lock().ok()?;
-        parser.screen_mut().set_scrollback(self.scroll);
-        // The screen clamps the offset to the history that exists.
-        self.scroll = parser.screen().scrollback();
-        let out = f(parser.screen());
-        Some(out)
+    /// The screen as it shows `self.scroll` lines back, which is first clamped to the history
+    /// there is. The lock is held only while the frame is built, not while it is drawn.
+    pub fn frame(&mut self) -> Option<Frame> {
+        let emu = self.emu.lock().ok()?;
+        self.scroll = self.scroll.min(emu.history());
+        Some(emu.frame(self.scroll))
     }
 
     /// Lines of history available above the live screen.
     pub fn history(&self) -> usize {
-        let Ok(mut p) = self.parser.lock() else { return 0 };
-        let keep = p.screen().scrollback();
-        p.screen_mut().set_scrollback(usize::MAX);
-        let n = p.screen().scrollback();
-        p.screen_mut().set_scrollback(keep);
-        n
+        self.emu.lock().map(|e| e.history()).unwrap_or(0)
     }
 
     pub fn application_cursor(&self) -> bool {
-        self.parser
-            .lock()
-            .map(|p| p.screen().application_cursor())
-            .unwrap_or(false)
+        self.emu.lock().is_ok_and(|e| e.modes().application_cursor)
     }
 
     pub fn bracketed_paste(&self) -> bool {
-        self.parser
-            .lock()
-            .map(|p| p.screen().bracketed_paste())
-            .unwrap_or(false)
+        self.emu.lock().is_ok_and(|e| e.modes().bracketed_paste)
     }
 
     /// Asks the program to stop. Dropping the pane kills it as well.
@@ -355,6 +276,107 @@ impl Pane {
 impl Drop for Pane {
     fn drop(&mut self) {
         let _ = self.child.kill();
+    }
+}
+
+/// A descriptor of the pty master of its own, for the reader thread to `poll(2)`. The master's
+/// descriptor itself cannot be used: the pane closes it when dropped, and its number could
+/// then name another file while the thread still waits on it.
+fn watch_fd(master: &(dyn MasterPty + Send)) -> Result<OwnedFd> {
+    let fd = master.as_raw_fd().context("the pty has no file descriptor")?;
+    // SAFETY: `fd` is open for as long as `master` lives, which spans the call.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot watch the pty");
+    }
+    // SAFETY: `dup` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
+/// What `poll(2)` saw on the pty.
+enum Ready {
+    /// Output to read, or a hang-up or error that the next read reports.
+    Read,
+    /// The synchronized-update deadline passed with nothing to read.
+    Timeout,
+    /// A signal interrupted the wait.
+    Again,
+    /// The descriptor is unusable.
+    Gone,
+}
+
+/// Waits for the pty until `deadline`, or for ever without one.
+fn wait(fd: &OwnedFd, deadline: Option<Instant>) -> Ready {
+    let ms = deadline.map_or(-1, |d| {
+        // Rounded up, so the wait never ends just before the deadline and comes back at once.
+        let left = d.saturating_duration_since(Instant::now());
+        left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+    });
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd` that lives across the call, and a count of 1.
+    let n = unsafe { libc::poll(&mut p, 1, ms) };
+    if n < 0 {
+        return if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            Ready::Again
+        } else {
+            Ready::Gone
+        };
+    }
+    if n == 0 {
+        Ready::Timeout
+    } else if p.revents & libc::POLLNVAL != 0 {
+        Ready::Gone
+    } else {
+        // `POLLHUP` and `POLLERR` are read too: the read drains what is left, then returns the
+        // end (EIO once the program's side is closed), so the loop stops instead of polling a
+        // hung-up descriptor again and again.
+        Ready::Read
+    }
+}
+
+/// The reader thread's loop, until the program's side of the pty closes. It never writes to
+/// the pty: replies to the program's queries go through the writer's queue, because a write
+/// waits once the program stops reading, and the program's output must keep being drained.
+fn read_output(
+    watch: OwnedFd,
+    mut reader: Box<dyn Read + Send>,
+    emu: &Mutex<Emulator>,
+    input: &Sender<Vec<u8>>,
+    dirty: &AtomicBool,
+) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let Some(deadline) = emu.lock().ok().map(|e| e.sync_deadline()) else {
+            return;
+        };
+        let replies = match wait(&watch, deadline) {
+            Ready::Gone => return,
+            Ready::Again => continue,
+            Ready::Timeout => {
+                // A synchronized update the program never ended: show what it holds.
+                let Ok(mut emu) = emu.lock() else { return };
+                emu.flush_sync();
+                emu.take_replies()
+            }
+            Ready::Read => match reader.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    let Ok(mut emu) = emu.lock() else { return };
+                    emu.feed(&buf[..n]);
+                    emu.take_replies()
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            },
+        };
+        for reply in replies {
+            let _ = input.send(reply);
+        }
+        dirty.store(true, Ordering::Release);
     }
 }
 
@@ -378,15 +400,92 @@ mod tests {
         (pane, dirty)
     }
 
+    /// The live screen as text, one line per row.
+    fn screen_text(pane: &mut Pane) -> String {
+        let Some(frame) = pane.frame() else {
+            return String::new();
+        };
+        let rows: Vec<String> = frame
+            .lines
+            .iter()
+            .map(|row| {
+                row.runs
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        rows.join("\n")
+    }
+
     fn wait_for(pane: &mut Pane, needle: &str) -> String {
-        let end = Instant::now() + Duration::from_secs(5);
+        wait_within(pane, needle, Duration::from_secs(5))
+    }
+
+    fn wait_within(pane: &mut Pane, needle: &str, limit: Duration) -> String {
+        let end = Instant::now() + limit;
         loop {
-            let text = pane.with_screen(|s| s.contents()).unwrap_or_default();
+            let text = screen_text(pane);
             if text.contains(needle) || Instant::now() > end {
                 return text;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The screen after the reader loop ended, and the bytes it queued for the program.
+    type Piped = (Arc<Mutex<Emulator>>, Vec<Vec<u8>>);
+
+    /// Runs the reader loop on a pipe that `feed` writes (seeing the screen as it goes) and
+    /// then closes. Returns the screen and what was queued for the program, or `None` if the
+    /// loop did not end.
+    fn read_pipe(feed: impl FnOnce(&mut std::io::PipeWriter, &Mutex<Emulator>)) -> Option<Piped> {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let watch = OwnedFd::from(reader.try_clone().unwrap());
+        let emu = Arc::new(Mutex::new(Emulator::new(5, 20, 10)));
+        let (input, queued) = mpsc::channel();
+        let (done, ended) = mpsc::channel();
+        let e = emu.clone();
+        std::thread::spawn(move || {
+            read_output(watch, Box::new(reader), &e, &input, &AtomicBool::new(false));
+            let _ = done.send(());
+        });
+        feed(&mut writer, &emu);
+        drop(writer);
+        ended.recv_timeout(Duration::from_secs(5)).ok()?;
+        Some((emu, queued.try_iter().collect()))
+    }
+
+    fn line(emu: &Mutex<Emulator>, row: usize) -> String {
+        emu.lock().unwrap().line_text(row)
+    }
+
+    #[test]
+    fn the_reader_stops_when_the_other_side_hangs_up() {
+        let (emu, queued) = read_pipe(|w, _| w.write_all(b"bye").unwrap()).expect("the reader ended");
+        assert_eq!(line(&emu, 0), "bye");
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn replies_go_to_the_writer_queue_in_order() {
+        let (_, queued) = read_pipe(|w, _| w.write_all(b"ab\x1b[6n\x1b[5n").unwrap()).expect("the reader ended");
+        assert_eq!(queued, [b"\x1b[1;3R".to_vec(), b"\x1b[0n".to_vec()]);
+    }
+
+    #[test]
+    fn an_open_sync_update_is_flushed_without_more_bytes() {
+        read_pipe(|w, emu| {
+            w.write_all(b"\x1b[?2026hlate").unwrap();
+            // Nothing more comes, and the pipe stays open past the 150 ms deadline.
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(line(emu, 0), "", "held until the deadline");
+            std::thread::sleep(Duration::from_millis(350));
+            assert_eq!(line(emu, 0), "late");
+        })
+        .expect("the reader ended");
     }
 
     #[test]
@@ -409,11 +508,25 @@ mod tests {
     fn exit_is_detected() {
         let (mut pane, _) = run("exit 3");
         let end = Instant::now() + Duration::from_secs(5);
-        while !pane.exited() && Instant::now() < end {
+        // The pty hangs up a moment before the program can be reaped, which is why
+        // `exit_code` asks again on each call.
+        while (!pane.exited() || pane.exit_code().is_none()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(pane.exited());
         assert_eq!(pane.exit_code(), Some(3));
+    }
+
+    #[test]
+    fn a_program_that_ends_inside_a_sync_update_leaves_its_screen() {
+        let (mut pane, _) = run(r"printf '\033[?2026hlast words'");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.exited() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pane.exited());
+        let text = screen_text(&mut pane);
+        assert!(text.contains("last words"), "screen: {text:?}");
     }
 
     #[test]
@@ -422,6 +535,25 @@ mod tests {
         pane.resize(7, 33);
         let text = wait_for(&mut pane, "7 33");
         assert!(text.contains("7 33"), "screen: {text:?}");
+    }
+
+    #[test]
+    fn long_line_reflows_on_resize() {
+        let line = "A".repeat(70);
+        let (mut pane, _) = run(&format!("printf {line}; sleep 30"));
+        wait_for(&mut pane, &"A".repeat(30));
+        pane.resize(10, 80);
+        let text = screen_text(&mut pane);
+        let first = text.lines().next().unwrap_or_default();
+        assert_eq!(first.trim_end(), line, "screen: {text:?}");
+    }
+
+    #[test]
+    fn sync_update_shows_after_the_deadline() {
+        // The update is opened and never closed, and no more bytes follow.
+        let (mut pane, _) = run(r"printf '\033[?2026hlate'; sleep 30");
+        let text = wait_within(&mut pane, "late", Duration::from_secs(1));
+        assert!(text.contains("late"), "screen: {text:?}");
     }
 
     #[test]

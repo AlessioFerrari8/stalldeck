@@ -1,6 +1,7 @@
 //! A pane: the agent's own screen inside a titled border.
 
 use super::{Info, rounded, theme};
+use crate::frame::{self as screen, Rgbish, Run, Underline};
 use crate::pty::{Kind, Pane};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -84,9 +85,8 @@ pub fn render(
     let inner = super::inner(rect);
     f.render_widget(block, rect);
 
-    let cursor = pane
-        .with_screen(|screen| draw_screen(f.buffer_mut(), inner, screen))
-        .flatten();
+    // The frame is built under the emulator lock, then drawn without it.
+    let cursor = pane.frame().and_then(|frame| draw_frame(f.buffer_mut(), inner, &frame));
     if show_cursor && pane.scroll == 0 && !pane.exited() {
         cursor
     } else {
@@ -123,33 +123,40 @@ fn exit_note(code: Option<u32>, shell: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Copies the emulated screen into the buffer. Returns the cursor cell, if visible.
-fn draw_screen(buf: &mut Buffer, area: Rect, screen: &vt100::Screen) -> Option<(u16, u16)> {
-    let (rows, cols) = screen.size();
-    for r in 0..area.height.min(rows.get()) {
-        for c in 0..area.width.min(cols.get()) {
-            let Some(cell) = screen.cell(r, c) else { continue };
-            if cell.is_wide_continuation() {
-                continue;
+/// Copies a screen into the buffer, cut to `area`. Returns the cursor cell, if visible.
+fn draw_frame(buf: &mut Buffer, area: Rect, frame: &screen::Frame) -> Option<(u16, u16)> {
+    for (y, row) in frame.lines.iter().take(area.height as usize).enumerate() {
+        let y = area.y + y as u16;
+        for (x, symbol, run) in row.cells() {
+            if x >= area.width {
+                break;
             }
-            let dst = &mut buf[(area.x + c, area.y + r)];
-            let text = cell.contents();
-            dst.set_symbol(if text.is_empty() { " " } else { text });
-            dst.set_style(cell_style(cell));
+            let fits = !run.wide || x + 1 < area.width;
+            let dst = &mut buf[(area.x + x, y)];
+            dst.set_symbol(if symbol.is_empty() || !fits { " " } else { symbol });
+            dst.set_style(run_style(run));
+            if run.wide && fits {
+                // Covered by the wide character: ratatui skips it when it writes the line.
+                buf[(area.x + x + 1, y)].reset();
+            }
         }
     }
-    let (row, col) = screen.cursor_position();
-    (!screen.hide_cursor() && row < area.height && col < area.width).then_some((area.x + col, area.y + row))
+    let (row, col) = frame.cursor?;
+    (row < area.height && col < area.width).then_some((area.x + col, area.y + row))
 }
 
-fn cell_style(cell: &vt100::Cell) -> Style {
-    let mut style = Style::new().fg(color(cell.fgcolor())).bg(color(cell.bgcolor()));
+fn run_style(run: &Run) -> Style {
+    let a = run.attrs;
+    let mut style = Style::new().fg(color(run.fg)).bg(color(run.bg));
     for (on, m) in [
-        (cell.bold(), Modifier::BOLD),
-        (cell.dim(), Modifier::DIM),
-        (cell.italic(), Modifier::ITALIC),
-        (cell.underline(), Modifier::UNDERLINED),
-        (cell.inverse(), Modifier::REVERSED),
+        (a.bold, Modifier::BOLD),
+        (a.dim, Modifier::DIM),
+        (a.italic, Modifier::ITALIC),
+        // ratatui has a single underline: curly, dotted and the rest draw as a plain one.
+        (a.underline != Underline::None, Modifier::UNDERLINED),
+        (a.strikeout, Modifier::CROSSED_OUT),
+        (a.inverse, Modifier::REVERSED),
+        (a.hidden, Modifier::HIDDEN),
     ] {
         if on {
             style = style.add_modifier(m);
@@ -158,35 +165,126 @@ fn cell_style(cell: &vt100::Cell) -> Style {
     style
 }
 
-fn color(c: vt100::Color) -> Color {
+fn color(c: Rgbish) -> Color {
     match c {
-        vt100::Color::Default => Color::Reset,
-        vt100::Color::Idx(i) => Color::Indexed(i),
-        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        Rgbish::Default => Color::Reset,
+        Rgbish::Indexed(i) => Color::Indexed(i),
+        Rgbish::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{Attrs, Row, Run, Underline};
+
+    fn run(text: &str, fg: Rgbish, attrs: Attrs, width: u16, wide: bool) -> Run {
+        Run {
+            text: text.into(),
+            fg,
+            bg: Rgbish::Default,
+            attrs,
+            width,
+            wide,
+        }
+    }
 
     #[test]
     fn screen_cells_keep_text_and_style() {
-        let mut parser = vt100::Parser::new(
-            std::num::NonZeroU16::new(3).unwrap(),
-            std::num::NonZeroU16::new(10).unwrap(),
-            0,
-        );
-        parser.process(b"\x1b[1;31mhi\x1b[0m \xe4\xb8\xad!");
+        // `\e[1;31mhi\e[0m 中!` on a 3×10 screen, cursor after the `!`.
+        let bold = Attrs {
+            bold: true,
+            ..Attrs::default()
+        };
+        let plain = Attrs::default();
+        let blank = || Row {
+            runs: vec![run(&" ".repeat(10), Rgbish::Default, plain, 10, false)],
+        };
+        let frame = screen::Frame {
+            rows: 3,
+            cols: 10,
+            lines: vec![
+                Row {
+                    runs: vec![
+                        run("hi", Rgbish::Indexed(1), bold, 2, false),
+                        run(" ", Rgbish::Default, plain, 1, false),
+                        run("中", Rgbish::Default, plain, 2, true),
+                        run("!    ", Rgbish::Default, plain, 5, false),
+                    ],
+                },
+                blank(),
+                blank(),
+            ],
+            cursor: Some((0, 6)),
+        };
         let area = Rect::new(2, 1, 10, 3);
         let mut buf = Buffer::empty(Rect::new(0, 0, 14, 5));
-        let cursor = draw_screen(&mut buf, area, parser.screen());
+        let cursor = draw_frame(&mut buf, area, &frame);
         assert_eq!(buf[(2, 1)].symbol(), "h");
         assert_eq!(buf[(2, 1)].fg, Color::Indexed(1));
         assert!(buf[(2, 1)].modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(5, 1)].symbol(), "中");
         assert_eq!(buf[(7, 1)].symbol(), "!");
         assert_eq!(cursor, Some((2 + 6, 1)));
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_area_is_cut() {
+        // A wide character on the area's last column would spill onto the border.
+        let plain = Attrs::default();
+        let frame = screen::Frame {
+            rows: 2,
+            cols: 4,
+            lines: vec![
+                Row {
+                    runs: vec![
+                        run("ab", Rgbish::Default, plain, 2, false),
+                        run("中", Rgbish::Default, plain, 2, true),
+                    ],
+                },
+                Row {
+                    runs: vec![run("cdef", Rgbish::Default, plain, 4, false)],
+                },
+            ],
+            cursor: Some((1, 3)),
+        };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 2));
+        buf[(3, 0)].set_symbol("|");
+        let cursor = draw_frame(&mut buf, Rect::new(0, 0, 3, 1), &frame);
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        assert_eq!(buf[(3, 0)].symbol(), "|", "nothing drawn past the area");
+        assert_eq!(buf[(0, 1)].symbol(), " ", "the second row is below the area");
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn every_attr_becomes_a_modifier() {
+        let attrs = Attrs {
+            bold: true,
+            dim: true,
+            italic: true,
+            underline: Underline::Curly,
+            strikeout: true,
+            inverse: true,
+            hidden: true,
+        };
+        let style = run_style(&run("x", Rgbish::Rgb(1, 2, 3), attrs, 1, false));
+        assert_eq!(style.fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(style.bg, Some(Color::Reset));
+        assert_eq!(
+            style.add_modifier,
+            Modifier::BOLD
+                | Modifier::DIM
+                | Modifier::ITALIC
+                | Modifier::UNDERLINED
+                | Modifier::CROSSED_OUT
+                | Modifier::REVERSED
+                | Modifier::HIDDEN
+        );
+        assert_eq!(
+            run_style(&run("x", Rgbish::Default, Attrs::default(), 1, false)).add_modifier,
+            Modifier::empty()
+        );
     }
 
     #[test]
@@ -209,7 +307,8 @@ mod tests {
 
     #[test]
     fn rgb_and_default_colors() {
-        assert_eq!(color(vt100::Color::Default), Color::Reset);
-        assert_eq!(color(vt100::Color::Rgb(1, 2, 3)), Color::Rgb(1, 2, 3));
+        assert_eq!(color(Rgbish::Default), Color::Reset);
+        assert_eq!(color(Rgbish::Indexed(7)), Color::Indexed(7));
+        assert_eq!(color(Rgbish::Rgb(1, 2, 3)), Color::Rgb(1, 2, 3));
     }
 }
