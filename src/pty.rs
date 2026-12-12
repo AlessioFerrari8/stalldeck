@@ -595,6 +595,24 @@ mod tests {
     }
 
     #[test]
+    fn the_offset_is_clamped_when_the_history_goes_away() {
+        let (mut pane, _) = run(r"seq 200; read x; printf '\033[?1049hfull screen'; sleep 30");
+        wait_for(&mut pane, "200");
+        pane.scroll = 150;
+        pane.frame();
+        assert_eq!(pane.scroll, 150);
+        pane.write(b"\r");
+        // The alternate screen has no history: the view is the live screen, and says so.
+        let end = Instant::now() + Duration::from_secs(5);
+        while pane.history() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = wait_for(&mut pane, "full screen");
+        assert!(text.contains("full screen"), "screen: {text:?}");
+        assert_eq!(pane.scroll, 0);
+    }
+
+    #[test]
     fn sync_update_shows_after_the_deadline() {
         // The update is opened and never closed, and no more bytes follow.
         let (mut pane, _) = run(r"printf '\033[?2026hlate'; sleep 30");
