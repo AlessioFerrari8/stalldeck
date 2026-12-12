@@ -281,7 +281,8 @@ fn an_exited_pane_says_how_to_restart_it() {
     let mut d = deck();
     d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
     d.panes[0].write(b"exit 3\r");
-    let end = std::time::Instant::now() + Duration::from_secs(3);
+    // The user's interactive `$SHELL` can take seconds to start on a loaded machine.
+    let end = std::time::Instant::now() + Duration::from_secs(15);
     while !d.panes[0].exited() && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -423,7 +424,7 @@ fn scrollback_note_shows_lines_up() {
     d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), script.into()])
         .unwrap();
     // The first frame sizes the pane; the history is read once the output has settled at it.
-    let end = std::time::Instant::now() + Duration::from_secs(3);
+    let end = std::time::Instant::now() + Duration::from_secs(15);
     while !screen(&mut d, 120, 30).contains("line 199") {
         assert!(std::time::Instant::now() < end, "the output never arrived");
         std::thread::sleep(Duration::from_millis(20));

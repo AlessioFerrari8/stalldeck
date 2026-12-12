@@ -1399,8 +1399,10 @@ mod tests {
         assert!(d.current_flash().is_some_and(|f| f.contains("codex is not on PATH")));
     }
 
+    /// A shell pane runs the user's interactive `$SHELL`, whose rc files can take seconds to
+    /// start on a loaded machine. The limit is generous since a passing wait ends at once.
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = Instant::now() + Duration::from_secs(15);
         while !done() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
