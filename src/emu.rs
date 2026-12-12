@@ -671,8 +671,10 @@ mod tests {
         let mut emu = Emulator::new(5, 20, 100);
         emu.feed(b"\x1b]2;a\x07b\x07");
         assert_eq!(emu.title(), "a");
-        emu.feed(b"\x1b]2;x\x01y\x07");
-        assert_eq!(emu.title(), "xy");
+        // C0 controls never reach the title (the parser drops them inside an OSC string), but
+        // a C1 control such as U+009B, an 8-bit CSI, does.
+        emu.feed("\x1b]2;x\u{9b}31my\x07".as_bytes());
+        assert_eq!(emu.title(), "x31my");
     }
 
     #[test]
