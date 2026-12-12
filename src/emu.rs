@@ -786,6 +786,11 @@ mod tests {
             replies(&mut emu, b"\x1b]11;?\x07\x1b[6n\x1b[14t\x1b[5n"),
             ["\x1b]11;rgb:0000/0000/0000\x07", "\x1b[1;1R", "\x1b[4;0;0t", "\x1b[0n"]
         );
+        // A colour reply after another reply stays behind it.
+        assert_eq!(
+            replies(&mut emu, b"\x1b[6n\x1b]11;?\x07"),
+            ["\x1b[1;1R", "\x1b]11;rgb:0000/0000/0000\x07"]
+        );
     }
 
     #[test]
