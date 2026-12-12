@@ -4,7 +4,7 @@ use super::{Info, rounded, theme};
 use crate::frame::{self as screen, Rgbish, Run, Underline};
 use crate::pty::{Kind, Pane};
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -138,8 +138,11 @@ fn draw_frame(buf: &mut Buffer, area: Rect, frame: &screen::Frame) -> Option<(u1
             dst.set_symbol(if symbol.is_empty() || !fits { " " } else { symbol });
             dst.set_style(run_style(run));
             if run.wide && fits {
-                // Covered by the wide character: ratatui skips it when it writes the line.
-                buf[(area.x + x + 1, y)].reset();
+                // Covered by the wide character. Marked as skipped, not just blank: ratatui
+                // sizes some emoji as one cell, and would write the blank one column too far.
+                let covered = &mut buf[(area.x + x + 1, y)];
+                covered.reset();
+                covered.set_diff_option(CellDiffOption::Skip);
             }
         }
     }
@@ -257,6 +260,29 @@ mod tests {
         assert_eq!(buf[(3, 0)].symbol(), "|", "nothing drawn past the area");
         assert_eq!(buf[(0, 1)].symbol(), " ", "the second row is below the area");
         assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn the_cell_under_a_wide_character_is_never_written() {
+        // ratatui sizes `⚠\u{fe0f}` as one cell, the emulator and the outer terminal as two.
+        // If the covered cell were written, it would land one column too far and eat `c`.
+        let plain = Attrs::default();
+        let frame = |runs: Vec<Run>| screen::Frame {
+            rows: 1,
+            cols: 8,
+            lines: vec![Row { runs }],
+            cursor: None,
+        };
+        let area = Rect::new(0, 0, 8, 1);
+        let mut before = Buffer::empty(area);
+        let text = run("abcdefgh", Rgbish::Default, plain, 8, false);
+        draw_frame(&mut before, area, &frame(vec![text]));
+        let mut after = Buffer::empty(area);
+        let emoji = run("\u{26a0}\u{fe0f}", Rgbish::Default, plain, 2, true);
+        let rest = run("cdefgh", Rgbish::Default, plain, 6, false);
+        draw_frame(&mut after, area, &frame(vec![emoji, rest]));
+        let written: Vec<u16> = before.diff(&after).iter().map(|(x, _, _)| *x).collect();
+        assert_eq!(written, vec![0], "only the emoji changes on screen: {written:?}");
     }
 
     #[test]
