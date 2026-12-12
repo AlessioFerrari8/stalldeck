@@ -1921,6 +1921,7 @@ dependencies = [
  "serde_json",
  "signal-hook 0.3.18",
  "stalltop",
+ "unicode-width",
 ]
 
 [[package]]

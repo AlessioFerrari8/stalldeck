@@ -241,6 +241,29 @@ mod tests {
     }
 
     #[test]
+    fn emoji_presentation_widens_a_narrow_cell() {
+        let f = frame(3, 10, "⚠\u{fe0f}x❤\u{fe0f}|a\u{fe0f}b".as_bytes());
+        let (symbol, run) = cell(&f, 0, 0);
+        assert_eq!((symbol, run.wide, run.width), ("⚠\u{fe0f}", true, 2));
+        assert_eq!(cell(&f, 0, 2).0, "x");
+        assert!(cell(&f, 0, 3).1.wide);
+        assert_eq!(cell(&f, 0, 5).0, "|");
+        // A base without an emoji form stays one cell.
+        assert_eq!(cell(&f, 0, 6).0, "a\u{fe0f}");
+        assert_eq!(cell(&f, 0, 7).0, "b");
+        // A program that counts the emoji as two cells moves back over what follows it.
+        let f = frame(3, 10, "⚠\u{fe0f} ab\x1b[1;4HX".as_bytes());
+        assert_eq!(text(&f.lines[0]).trim_end(), "⚠\u{fe0f} Xb");
+        // Widening pushes out the right half of a wide character it lands on.
+        let f = frame(3, 10, "❤漢\x1b[1;2H\u{fe0f}z".as_bytes());
+        assert_eq!(cell(&f, 0, 0).0, "❤\u{fe0f}");
+        assert_eq!(cell(&f, 0, 2).0, "z");
+        // On the last column there is no room: the cell stays narrow, as it was written.
+        let f = frame(3, 4, "abc⚠\u{fe0f}".as_bytes());
+        assert_eq!(cell(&f, 0, 3).0, "⚠\u{fe0f}");
+    }
+
+    #[test]
     fn tabs_are_drawn_as_blanks() {
         let f = frame(3, 12, b"a\tb");
         assert_eq!(text(&f.lines[0]), "a       b   ");

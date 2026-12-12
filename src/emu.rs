@@ -10,9 +10,15 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT as COLOUR_COUNT, Colors};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
+use alacritty_terminal::vte::ansi::{
+    Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedColor, PrivateMode, Processor, Rgb,
+    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 /// Smallest screen the emulator accepts. `alacritty_terminal` needs two columns, so that a
 /// wide character always fits, and one line; a pane squeezed to nothing keeps this size
@@ -74,6 +80,146 @@ struct Listener(Sender<Event>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(event);
+    }
+}
+
+/// The `Term` as the parser drives it, with the few changes stalldeck makes to what alacritty
+/// does. Every other call goes to the `Term` unchanged.
+struct Host<'a>(&'a mut Term<Listener>);
+
+impl Host<'_> {
+    /// `U+FE0F` asks for the emoji form of the character before it, which is two cells wide
+    /// for a base such as `⚠` or `❤`. Alacritty leaves that cell narrow; the agents' own width
+    /// tables (Ink's `string-width`, ratatui's `unicode-width`) and the outer terminal count
+    /// it as two, so everything the program writes after it on the row would land one column
+    /// off. As vt100 did, the cell becomes wide and the cursor moves past its right half.
+    fn widen_for_emoji(&mut self) {
+        let columns = self.0.columns();
+        let grid = self.0.grid_mut();
+        let cursor = &grid.cursor;
+        // With the cursor parked after the last column the emoji has no room: it stays narrow,
+        // as it was written. Programs that count widths wrap before that column anyway.
+        if cursor.input_needs_wrap || cursor.point.column.0 == 0 {
+            return;
+        }
+        let (line, x) = (cursor.point.line, cursor.point.column.0);
+        let base = &grid[line][Column(x - 1)];
+        let narrow = !base
+            .flags
+            .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+        let mut text = String::from(base.c);
+        text.extend(base.zerowidth().unwrap_or(&[]));
+        if !narrow || text.width() < 2 {
+            return;
+        }
+        let (fg, bg) = (base.fg, base.bg);
+        // The right half lands on a wide character: its other half is left blank.
+        if grid[line][Column(x)].flags.contains(Flags::WIDE_CHAR) && x + 1 < columns {
+            grid[line][Column(x + 1)] = Cell::default();
+        }
+        grid[line][Column(x - 1)].flags.insert(Flags::WIDE_CHAR);
+        let spacer = &mut grid[line][Column(x)];
+        *spacer = Cell::default();
+        spacer.fg = fg;
+        spacer.bg = bg;
+        spacer.flags = Flags::WIDE_CHAR_SPACER;
+        if x + 1 < columns {
+            grid.cursor.point.column = Column(x + 1);
+        } else {
+            grid.cursor.input_needs_wrap = true;
+        }
+    }
+}
+
+/// Hands a call on to the `Term` unchanged. `alacritty_terminal` is pinned to one version, so
+/// the list matches its `Handler` exactly; a method missing here would silently do nothing.
+macro_rules! pass {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $name(&mut self, $($arg: $ty),*) {
+            Handler::$name(&mut *self.0, $($arg),*)
+        })*
+    };
+}
+
+impl Handler for Host<'_> {
+    fn input(&mut self, c: char) {
+        Handler::input(&mut *self.0, c);
+        if c == '\u{fe0f}' {
+            self.widen_for_emoji();
+        }
+    }
+
+    pass! {
+        set_title(a0: Option<String>);
+        set_cursor_style(a0: Option<CursorStyle>);
+        set_cursor_shape(a0: CursorShape);
+        goto(a0: i32, a1: usize);
+        goto_line(a0: i32);
+        goto_col(a0: usize);
+        insert_blank(a0: usize);
+        move_up(a0: usize);
+        move_down(a0: usize);
+        identify_terminal(a0: Option<char>);
+        device_status(a0: usize);
+        move_forward(a0: usize);
+        move_backward(a0: usize);
+        move_down_and_cr(a0: usize);
+        move_up_and_cr(a0: usize);
+        put_tab(a0: u16);
+        backspace();
+        carriage_return();
+        linefeed();
+        bell();
+        substitute();
+        newline();
+        set_horizontal_tabstop();
+        scroll_up(a0: usize);
+        scroll_down(a0: usize);
+        insert_blank_lines(a0: usize);
+        delete_lines(a0: usize);
+        erase_chars(a0: usize);
+        delete_chars(a0: usize);
+        move_backward_tabs(a0: u16);
+        move_forward_tabs(a0: u16);
+        save_cursor_position();
+        restore_cursor_position();
+        clear_line(a0: LineClearMode);
+        clear_screen(a0: ClearMode);
+        clear_tabs(a0: TabulationClearMode);
+        set_tabs(a0: u16);
+        reset_state();
+        reverse_index();
+        terminal_attribute(a0: Attr);
+        set_mode(a0: Mode);
+        unset_mode(a0: Mode);
+        report_mode(a0: Mode);
+        set_private_mode(a0: PrivateMode);
+        unset_private_mode(a0: PrivateMode);
+        report_private_mode(a0: PrivateMode);
+        set_scrolling_region(a0: usize, a1: Option<usize>);
+        set_keypad_application_mode();
+        unset_keypad_application_mode();
+        set_active_charset(a0: CharsetIndex);
+        configure_charset(a0: CharsetIndex, a1: StandardCharset);
+        set_color(a0: usize, a1: Rgb);
+        dynamic_color_sequence(a0: String, a1: usize, a2: &str);
+        reset_color(a0: usize);
+        clipboard_store(a0: u8, a1: &[u8]);
+        clipboard_load(a0: u8, a1: &str);
+        decaln();
+        push_title();
+        pop_title();
+        text_area_size_pixels();
+        text_area_size_chars();
+        set_hyperlink(a0: Option<Hyperlink>);
+        set_mouse_cursor_icon(a0: CursorIcon);
+        report_keyboard_mode();
+        push_keyboard_mode(a0: KeyboardModes);
+        pop_keyboard_modes(a0: u16);
+        set_keyboard_mode(a0: KeyboardModes, a1: KeyboardModesApplyBehavior);
+        set_modify_other_keys(a0: ModifyOtherKeys);
+        report_modify_other_keys();
+        set_scp(a0: ScpCharPath, a1: ScpUpdateMode);
     }
 }
 
@@ -155,7 +301,7 @@ impl Emulator {
 
     /// Parses output of the program; replies, title and bell are queued for the host.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.proc.advance(&mut self.term, bytes);
+        self.proc.advance(&mut Host(&mut self.term), bytes);
         self.drain_events();
     }
 
@@ -169,7 +315,7 @@ impl Emulator {
 
     /// Applies the bytes held by an unfinished synchronized update.
     pub fn flush_sync(&mut self) {
-        self.proc.stop_sync(&mut self.term);
+        self.proc.stop_sync(&mut Host(&mut self.term));
         self.drain_events();
     }
 
