@@ -3,13 +3,14 @@
 //! This is the only module that names `alacritty_terminal` types: the rest of stalldeck sees
 //! plain bytes, strings and numbers, so the emulator can change again without touching it.
 
+use crate::frame::{Attrs, Frame, Rgbish, RowBuilder, Underline};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::COUNT as COLOUR_COUNT;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::{COUNT as COLOUR_COUNT, Colors};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
@@ -26,7 +27,8 @@ const DEFAULT_FG: Rgb = Rgb {
 };
 const DEFAULT_BG: Rgb = Rgb { r: 0, g: 0, b: 0 };
 
-/// `NamedColor::Background` as a colour index.
+/// `NamedColor::Foreground` and `NamedColor::Background` as colour indices.
+const FOREGROUND: usize = 256;
 const BACKGROUND: usize = 257;
 
 /// xterm's default for palette entry `i`: 16 named colours, a 6×6×6 cube, 24 greys.
@@ -269,6 +271,61 @@ impl Emulator {
         }
     }
 
+    /// The screen as it shows `offset` lines up into the history, which is clamped to the
+    /// history there is. The grid read is the one on display, so a program on the alternate
+    /// screen gets that screen, which has no history. The cursor is reported only on the live
+    /// screen and when the program shows it.
+    pub fn frame(&self, offset: usize) -> Frame {
+        let grid = self.term.grid();
+        let offset = offset.min(grid.history_size());
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let colours = self.term.colors();
+        let lines = (0..rows)
+            .map(|y| {
+                let line = &grid[Line(y as i32 - offset as i32)];
+                let mut row = RowBuilder::new();
+                let mut x = 0;
+                while x < cols {
+                    let cell = &line[Column(x)];
+                    let (fg, bg, attrs) = (
+                        colour(colours, cell.fg),
+                        colour(colours, cell.bg),
+                        cell_attrs(cell.flags),
+                    );
+                    let marks = cell.zerowidth().unwrap_or(&[]);
+                    let wide = cell.flags.contains(Flags::WIDE_CHAR)
+                        && x + 1 < cols
+                        && line[Column(x + 1)].flags.contains(Flags::WIDE_CHAR_SPACER);
+                    if wide {
+                        row.push(printable(cell), marks, true, fg, bg, attrs);
+                        x += 2;
+                    } else if cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        // The blank left where a wide character did not fit, or half of one
+                        // that lost its other half: one empty cell, so the columns still add up.
+                        row.push(' ', &[], false, fg, bg, attrs);
+                        x += 1;
+                    } else {
+                        row.push(printable(cell), marks, false, fg, bg, attrs);
+                        x += 1;
+                    }
+                }
+                row.finish(cols as u16)
+            })
+            .collect();
+        let point = grid.cursor.point;
+        let cursor = (offset == 0 && self.term.mode().contains(TermMode::SHOW_CURSOR))
+            .then(|| (point.line.0.max(0) as u16, point.column.0.min(cols - 1) as u16));
+        Frame {
+            rows: rows as u16,
+            cols: cols as u16,
+            lines,
+            cursor,
+        }
+    }
+
     /// The text of screen line `row`, without trailing blanks. For tests and diagnostics; the
     /// UI draws frames.
     pub fn line_text(&self, row: usize) -> String {
@@ -288,6 +345,71 @@ impl Emulator {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+}
+
+/// The character a cell shows. Tabs leave `\t` in the cells they cross and a cell may hold
+/// NUL; neither may reach the drawing side, where a control character breaks the screen.
+fn printable(cell: &Cell) -> char {
+    if cell.c.is_control() { ' ' } else { cell.c }
+}
+
+fn cell_attrs(flags: Flags) -> Attrs {
+    // SGR 4:x replaces the underline style, so at most one of these is set.
+    let underline = if flags.contains(Flags::UNDERCURL) {
+        Underline::Curly
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        Underline::Dotted
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        Underline::Dashed
+    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        Underline::Double
+    } else if flags.contains(Flags::UNDERLINE) {
+        Underline::Single
+    } else {
+        Underline::None
+    };
+    Attrs {
+        bold: flags.contains(Flags::BOLD),
+        dim: flags.contains(Flags::DIM),
+        italic: flags.contains(Flags::ITALIC),
+        underline,
+        strikeout: flags.contains(Flags::STRIKEOUT),
+        inverse: flags.contains(Flags::INVERSE),
+        hidden: flags.contains(Flags::HIDDEN),
+    }
+}
+
+/// A cell colour as the frame carries it. A colour the program redefined (`OSC 4`, `10`, `11`)
+/// becomes that RGB; otherwise palette colours stay indices, so the outer terminal draws them
+/// with its own palette, and the default colours stay `Default`.
+fn colour(colours: &Colors, colour: Color) -> Rgbish {
+    let redefined = |i: usize| {
+        colours[i]
+            .filter(|_| i < COLOUR_COUNT)
+            .map(|c| Rgbish::Rgb(c.r, c.g, c.b))
+    };
+    match colour {
+        Color::Spec(c) => Rgbish::Rgb(c.r, c.g, c.b),
+        Color::Indexed(i) => redefined(i as usize).unwrap_or(Rgbish::Indexed(i)),
+        Color::Named(name) => redefined(name as usize).unwrap_or_else(|| {
+            // Alacritty's renderer derives the dim and bright variants itself; as cell colours
+            // they fall back to the palette entry or default they are a variant of. The cursor
+            // colour on a cell is the foreground.
+            use NamedColor::*;
+            let base = match name {
+                DimBlack | DimRed | DimGreen | DimYellow | DimBlue | DimMagenta | DimCyan | DimWhite => {
+                    Some(name as usize - DimBlack as usize)
+                }
+                Background => return Rgbish::Default,
+                Foreground | BrightForeground | DimForeground | Cursor => None,
+                _ => Some(name as usize),
+            };
+            match base {
+                Some(i) => redefined(i).unwrap_or(Rgbish::Indexed(i as u8)),
+                None => redefined(FOREGROUND).unwrap_or(Rgbish::Default),
+            }
+        }),
     }
 }
 
@@ -422,6 +544,86 @@ mod tests {
         emu.resize(5, 40);
         emu.feed(b"back");
         assert_eq!(size(&emu), (5, 40));
+    }
+
+    /// Cell contents the parser does not write today but the grid can hold; written straight
+    /// into the grid, since the frame must draw them all the same.
+    #[test]
+    fn odd_cells_draw_as_blanks() {
+        let mut emu = Emulator::new(2, 8, 100);
+        {
+            let row = &mut emu.term.grid_mut()[Line(0)];
+            row[Column(0)].c = '\0';
+            row[Column(1)].c = 'b';
+            row[Column(2)].flags = Flags::WIDE_CHAR_SPACER;
+            row[Column(4)].c = '漢';
+            row[Column(4)].flags = Flags::WIDE_CHAR;
+            row[Column(7)].c = '字';
+            row[Column(7)].flags = Flags::WIDE_CHAR;
+        }
+        let frame = emu.frame(0);
+        let cells: Vec<(u16, &str)> = frame.lines[0].cells().map(|(x, s, _)| (x, s)).collect();
+        assert_eq!(
+            cells,
+            [
+                (0, " "),
+                (1, "b"),
+                (2, " "),
+                (3, " "),
+                (4, " "),
+                (5, " "),
+                (6, " "),
+                (7, " ")
+            ]
+        );
+    }
+
+    #[test]
+    fn every_named_colour_maps() {
+        use NamedColor::*;
+        let mut emu = Emulator::new(1, 2, 100);
+        let fg = |emu: &mut Emulator, c: Color| {
+            emu.term.grid_mut()[Line(0)][Column(0)].fg = c;
+            emu.frame(0).lines[0].runs[0].fg
+        };
+        for (named, want) in [
+            (Black, Rgbish::Indexed(0)),
+            (Red, Rgbish::Indexed(1)),
+            (White, Rgbish::Indexed(7)),
+            (BrightBlack, Rgbish::Indexed(8)),
+            (BrightRed, Rgbish::Indexed(9)),
+            (BrightWhite, Rgbish::Indexed(15)),
+            (DimBlack, Rgbish::Indexed(0)),
+            (DimRed, Rgbish::Indexed(1)),
+            (DimWhite, Rgbish::Indexed(7)),
+            (Foreground, Rgbish::Default),
+            (Background, Rgbish::Default),
+            (Cursor, Rgbish::Default),
+            (BrightForeground, Rgbish::Default),
+            (DimForeground, Rgbish::Default),
+        ] {
+            assert_eq!(fg(&mut emu, Color::Named(named)), want, "{named:?}");
+        }
+        assert_eq!(fg(&mut emu, Color::Indexed(255)), Rgbish::Indexed(255));
+        assert_eq!(
+            fg(&mut emu, Color::Spec(Rgb { r: 1, g: 2, b: 3 })),
+            Rgbish::Rgb(1, 2, 3)
+        );
+
+        emu.feed(b"\x1b]4;1;rgb:10/20/30\x07\x1b]10;rgb:40/50/60\x07");
+        assert_eq!(fg(&mut emu, Color::Named(DimRed)), Rgbish::Rgb(0x10, 0x20, 0x30));
+        assert_eq!(fg(&mut emu, Color::Named(DimGreen)), Rgbish::Indexed(2));
+        for named in [Foreground, BrightForeground, DimForeground, Cursor] {
+            assert_eq!(
+                fg(&mut emu, Color::Named(named)),
+                Rgbish::Rgb(0x40, 0x50, 0x60),
+                "{named:?}"
+            );
+        }
+        assert_eq!(fg(&mut emu, Color::Named(Background)), Rgbish::Default);
+        emu.feed(b"\x1b]11;rgb:70/80/90\x07\x1b]12;rgb:a0/b0/c0\x07");
+        assert_eq!(fg(&mut emu, Color::Named(Background)), Rgbish::Rgb(0x70, 0x80, 0x90));
+        assert_eq!(fg(&mut emu, Color::Named(Cursor)), Rgbish::Rgb(0xa0, 0xb0, 0xc0));
     }
 
     #[test]
