@@ -18,13 +18,17 @@ use alacritty_terminal::vte::ansi::{
 };
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Smallest screen the emulator accepts. `alacritty_terminal` needs two columns, so that a
 /// wide character always fits, and one line; a pane squeezed to nothing keeps this size
 /// rather than reaching a grid that cannot hold the cursor.
 const MIN_ROWS: u16 = 1;
 const MIN_COLS: u16 = 2;
+
+/// Zero-width characters kept on one cell. Enough for stacked accents and an emoji's
+/// selectors and joiners; vt100 kept about as many.
+const MAX_MARKS: usize = 8;
 
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xe6,
@@ -88,6 +92,25 @@ impl EventListener for Listener {
 struct Host<'a>(&'a mut Term<Listener>);
 
 impl Host<'_> {
+    /// Whether the cell a zero-width character would join already holds [`MAX_MARKS`] of
+    /// them. Alacritty keeps every one, so a stream of combining marks (a zalgo file in a
+    /// shell) would grow one cell, and every frame built from it, without end.
+    fn marks_full(&self) -> bool {
+        let grid = self.0.grid();
+        let cursor = &grid.cursor;
+        // The cell `Term::input` picks: the one before the cursor, or the first half of a wide
+        // character.
+        let mut x = cursor.point.column.0;
+        if !cursor.input_needs_wrap {
+            x = x.saturating_sub(1);
+        }
+        let row = &grid[cursor.point.line];
+        if row[Column(x)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            x = x.saturating_sub(1);
+        }
+        row[Column(x)].zerowidth().map_or(0, <[char]>::len) >= MAX_MARKS
+    }
+
     /// `U+FE0F` asks for the emoji form of the character before it, which is two cells wide
     /// for a base such as `⚠` or `❤`. Alacritty leaves that cell narrow; the agents' own width
     /// tables (Ink's `string-width`, ratatui's `unicode-width`) and the outer terminal count
@@ -143,6 +166,9 @@ macro_rules! pass {
 
 impl Handler for Host<'_> {
     fn input(&mut self, c: char) {
+        if !c.is_ascii() && c.width() == Some(0) && self.marks_full() {
+            return;
+        }
         Handler::input(&mut *self.0, c);
         if c == '\u{fe0f}' {
             self.widen_for_emoji();
@@ -577,6 +603,18 @@ mod tests {
         assert_eq!(emu.title(), "a");
         emu.feed(b"\x1b]2;x\x01y\x07");
         assert_eq!(emu.title(), "xy");
+    }
+
+    #[test]
+    fn marks_on_a_cell_are_bounded() {
+        let mut emu = Emulator::new(2, 10, 100);
+        let accents = "\u{301}".repeat(10_000);
+        emu.feed(format!("a{accents}b漢{accents}c").as_bytes());
+        let marks = |x: usize| emu.term.grid()[Line(0)][Column(x)].zerowidth().map_or(0, <[char]>::len);
+        assert_eq!((marks(0), marks(1), marks(2)), (MAX_MARKS, 0, MAX_MARKS));
+        assert_eq!(emu.line_text(0), "ab漢c");
+        let frame = emu.frame(0);
+        assert_eq!(frame.lines[0].runs[0].text.chars().count(), 1 + MAX_MARKS);
     }
 
     #[test]
