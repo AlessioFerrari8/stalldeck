@@ -397,9 +397,21 @@ fn run(
         let ready = match tty {
             Some(fd) => match wait_tty(fd, Duration::from_millis(25))? {
                 Tty::Gone => return Ok(()),
-                Tty::Quiet => false,
-                // Bytes may be half an escape sequence: crossterm decides whether they are an event.
-                Tty::Input => crossterm::event::poll(Duration::ZERO)?,
+                // crossterm is asked even when the wait saw no input. A resize reaches it as a
+                // wake-up of its own (a signal, which may also have cut the wait short), and its
+                // reader returns the resize as soon as it sees it: left until keys arrive too,
+                // their wake-up is dropped, and they stay unread until another key comes.
+                Tty::Quiet => crossterm::event::poll(Duration::ZERO)?,
+                // Bytes may be half an escape sequence: crossterm decides whether they are an
+                // event. If it lost their wake-up anyway, the terminal keeps saying there is
+                // input: a pause keeps the loop from spinning until more keys bring them in.
+                Tty::Input => {
+                    let ready = crossterm::event::poll(Duration::ZERO)?;
+                    if !ready {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    ready
+                }
             },
             None => crossterm::event::poll(Duration::from_millis(25))?,
         };

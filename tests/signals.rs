@@ -1,7 +1,7 @@
 //! A signal that ends the deck must still hand the terminal back, not only a normal quit.
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,4 +182,68 @@ fn a_closed_terminal_ends_the_deck() {
     let _ = std::fs::remove_dir_all(&config);
     assert!(exited, "the deck is still running with its terminal gone");
     assert!(saved, "the last layout was not written");
+}
+
+/// A resize wakes the deck with a signal while crossterm also learns of it. If crossterm is
+/// left to find the resize together with the next keys, it reports the resize and loses the
+/// keys' wake-up: they stay unread until another key comes, and the loop spins meanwhile.
+#[test]
+fn keys_typed_after_a_resize_reach_the_pane() {
+    let config = std::env::temp_dir().join(format!("stalldeck-resize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config);
+    let size = |cols| PtySize {
+        rows: 30,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let pty = native_pty_system().openpty(size(100)).unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
+    cmd.args(["--no-notify", "--no-bell", "--home", "/nonexistent", "shell:/tmp"]);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("SHELL", "/bin/sh");
+    cmd.env("XDG_CONFIG_HOME", &config);
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    drop(pty.slave);
+    let printed = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let sink = printed.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let mut keys = pty.master.take_writer().unwrap();
+    wait_for("the deck to start drawing", || {
+        has(&printed.lock().unwrap(), BRACKETED_PASTE_ON)
+    });
+    // Let the shell start and the deck settle into waiting for keys.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut missed = Vec::new();
+    for round in 1..=3u16 {
+        pty.master.resize(size(100 + round)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        keys.write_all(format!("echo RR$((6*7)){round}\r").as_bytes()).unwrap();
+        // The command line shows `RR$((6*7))`; only the shell's answer has `RR42`.
+        let answer = format!("RR42{round}");
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !has(&printed.lock().unwrap(), answer.as_bytes()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !has(&printed.lock().unwrap(), answer.as_bytes()) {
+            missed.push(round);
+            // Another key brings the stuck ones in; the next round starts clean.
+            keys.write_all(b"\r").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&config);
+    assert!(missed.is_empty(), "keys stuck after the resize of rounds {missed:?}");
 }
