@@ -11,6 +11,7 @@ use alacritty_terminal::term::color::COUNT as COLOUR_COUNT;
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 /// Smallest screen the emulator accepts. `alacritty_terminal` needs two columns, so that a
 /// wide character always fits, and one line; a pane squeezed to nothing keeps this size
@@ -114,6 +115,8 @@ pub struct Modes {
     pub kitty_flags: u8,
 }
 
+/// A screen and its parser. What the program asks of the host while it is fed (replies,
+/// title, bell) is kept here until the host takes it.
 pub struct Emulator {
     term: Term<Listener>,
     proc: Processor,
@@ -151,6 +154,20 @@ impl Emulator {
     /// Parses output of the program; replies, title and bell are queued for the host.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.proc.advance(&mut self.term, bytes);
+        self.drain_events();
+    }
+
+    /// When the synchronized update in progress must be shown even if the program never ends
+    /// it. `Processor` checks its timeout only when more bytes arrive, so a program that opens
+    /// an update and goes quiet would leave the text hidden: the host waits until this instant
+    /// and then calls [`Emulator::flush_sync`].
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.proc.sync_timeout().sync_timeout()
+    }
+
+    /// Applies the bytes held by an unfinished synchronized update.
+    pub fn flush_sync(&mut self) {
+        self.proc.stop_sync(&mut self.term);
         self.drain_events();
     }
 
@@ -353,6 +370,34 @@ mod tests {
             replies(&mut emu, b"\x1b]11;?\x07\x1b[6n\x1b[14t\x1b[5n"),
             ["\x1b]11;rgb:0000/0000/0000\x07", "\x1b[1;1R", "\x1b[4;0;0t", "\x1b[0n"]
         );
+    }
+
+    #[test]
+    fn an_unfinished_sync_update_is_flushed() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x1b[?2026hhidden");
+        assert_eq!(emu.line_text(0), "");
+        assert!(emu.sync_deadline().is_some());
+        emu.flush_sync();
+        assert_eq!(emu.line_text(0), "hidden");
+        assert!(emu.sync_deadline().is_none());
+    }
+
+    #[test]
+    fn a_finished_sync_update_needs_no_flush() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x1b[?2026hx\x1b[?2026l");
+        assert_eq!(emu.line_text(0), "x");
+        assert!(emu.sync_deadline().is_none());
+    }
+
+    #[test]
+    fn a_flushed_sync_update_keeps_its_replies() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x1b[?2026hab\x1b[6n");
+        assert!(emu.take_replies().is_empty());
+        emu.flush_sync();
+        assert_eq!(emu.take_replies(), [b"\x1b[1;3R".to_vec()]);
     }
 
     #[test]
