@@ -8,6 +8,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use stalltop::model::Agent;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -187,15 +188,7 @@ impl Pane {
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || {
-                read_output(watch, reader, &emu, &input, &dirty);
-                // A program that ended inside a synchronized update leaves its last screen.
-                if let Ok(mut emu) = emu.lock() {
-                    emu.flush_sync();
-                }
-                exited.store(true, Ordering::Release);
-                dirty.store(true, Ordering::Release);
-            })
+            .spawn(move || reader_thread(watch, reader, &emu, &input, &dirty, &exited))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -362,6 +355,29 @@ fn wait(fd: &OwnedFd, deadline: Option<Instant>) -> Ready {
     }
 }
 
+/// The reader thread: reads until the program's side of the pty closes, then marks the pane
+/// exited. A panic while reading or parsing ends only this pane, which then shows as exited
+/// like any other, instead of staying "running" with a screen that no longer changes.
+fn reader_thread(
+    watch: OwnedFd,
+    reader: Box<dyn Read + Send>,
+    emu: &Mutex<Emulator>,
+    input: &Sender<Vec<u8>>,
+    dirty: &AtomicBool,
+    exited: &AtomicBool,
+) {
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(watch, reader, emu, input, dirty)));
+    // A program that ended inside a synchronized update leaves its last screen. After a panic
+    // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
+    if read.is_ok()
+        && let Ok(mut emu) = emu.lock()
+    {
+        emu.flush_sync();
+    }
+    exited.store(true, Ordering::Release);
+    dirty.store(true, Ordering::Release);
+}
+
 /// The reader thread's loop, until the program's side of the pty closes. It never writes to
 /// the pty: replies to the program's queries go through the writer's queue, because a write
 /// waits once the program stops reading, and the program's output must keep being drained.
@@ -485,6 +501,26 @@ mod tests {
 
     fn line(emu: &Mutex<Emulator>, row: usize) -> String {
         emu.lock().unwrap().line_text(row)
+    }
+
+    #[test]
+    fn a_panic_in_the_reader_marks_the_pane_exited() {
+        struct Boom;
+        impl Read for Boom {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the reader broke");
+            }
+        }
+        let (watched, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"x").unwrap();
+        let emu = Mutex::new(Emulator::new(5, 20, 10));
+        let (input, _queued) = mpsc::channel();
+        let (dirty, exited) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| reader_thread(OwnedFd::from(watched), Box::new(Boom), &emu, &input, &dirty, &exited));
+        });
+        assert!(exited.load(Ordering::Acquire));
+        assert!(dirty.load(Ordering::Acquire));
     }
 
     #[test]

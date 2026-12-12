@@ -17,8 +17,8 @@ use stalldeck::ui::theme::{self, Depth, Palette};
 use std::io::{IsTerminal, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Several AI coding agents in one terminal, with live context, cost and status for each.
@@ -199,6 +199,9 @@ fn stop_on_signals() -> Result<Arc<AtomicBool>> {
     Ok(stop)
 }
 
+/// Panics of threads other than the main one, printed once the terminal is restored.
+static LATE_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let prefix =
@@ -250,8 +253,19 @@ fn main() -> Result<()> {
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     // That hook restores raw mode and the screen, but not the two modes switched on above:
     // without this a panic would leave the shell printing mouse reports.
+    // The hook runs on the thread that panics. Only the main thread's panic ends the deck: a
+    // pane's reader that panics ends that pane alone, and restoring the terminal under a deck
+    // that keeps drawing would leave it in cooked mode, echoing keys, with Ctrl-C reaching the
+    // deck as a signal. Such a message would also land on top of the frame, so it waits until
+    // the screen is back.
     let restore_screen = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some("main") {
+            if let Ok(mut late) = LATE_PANICS.lock() {
+                late.push(info.to_string());
+            }
+            return;
+        }
         let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         restore_screen(info);
     }));
@@ -284,6 +298,9 @@ fn main() -> Result<()> {
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
         let _ = writeln!(std::io::stderr(), "stalldeck: cannot restore the terminal: {e}");
+    }
+    for late in LATE_PANICS.lock().map(|l| l.clone()).unwrap_or_default() {
+        let _ = writeln!(std::io::stderr(), "stalldeck: a thread panicked: {late}");
     }
     // What the run cost, once the screen is back: also after a signal, which ends `run` too.
     // `writeln!`, not `println!`: with the terminal gone the write fails, and that is fine.
