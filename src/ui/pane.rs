@@ -63,6 +63,9 @@ pub fn render(
         }
         None => {}
     }
+    // Built first: it clamps the scroll offset to the history there is now, which the note
+    // shows. The frame is built under the emulator lock, then drawn without it.
+    let frame = pane.frame();
     let note = if pane.scroll > 0 {
         let note = format!(" scrollback · {} lines up ", pane.scroll);
         Some(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))))
@@ -85,8 +88,7 @@ pub fn render(
     let inner = super::inner(rect);
     f.render_widget(block, rect);
 
-    // The frame is built under the emulator lock, then drawn without it.
-    let cursor = pane.frame().and_then(|frame| draw_frame(f.buffer_mut(), inner, &frame));
+    let cursor = frame.and_then(|frame| draw_frame(f.buffer_mut(), inner, &frame));
     if show_cursor && pane.scroll == 0 && !pane.exited() {
         cursor
     } else {

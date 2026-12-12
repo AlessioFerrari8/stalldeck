@@ -134,9 +134,14 @@ to the new width: a 70-column line printed at 40 columns is one line again at 80
 alternate screen, where full-screen programs draw, is not re-wrapped; those programs redraw
 on `SIGWINCH`.
 
-**Scroll.** `Pane::scroll` is a number of lines above the live screen. `Pane::frame` clamps
-it to the history there is, stores the clamped value back and builds the frame that many
-lines up. Typing resets it to zero.
+**Scroll.** `Pane::scroll` counts history rows above the live screen: the emulator reads
+those rows by index, so the offset is the pane's own and the emulator's view never moves.
+The scroll keys and the wheel stop at `Pane::history()` (`g` goes straight to it, `G` back to
+zero). The history can still shrink under an offset (a resize pulls rows back onto a taller
+screen, the alternate screen has none), so `Pane::frame` clamps it again, stores the clamped
+value back and builds the frame that many rows up; the pane is drawn from that frame before
+its `scrollback · N lines up` note is written, so the note shows the clamped number. Typing
+resets it to zero.
 
 ## Layouts
 
@@ -476,7 +481,8 @@ ignores.
 ## Testing
 
 - Unit tests next to the code: key encoding, matching, the deck's state machine (including the
-  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, the ledger, the
+  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, scrolling through a
+  real shell's history, the ledger, the
   alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s,
   the snapshot, saving a layout, folder completion and the recent directories),
   the context levels, `pane_for`, the layout files (roundtrip, names, where they live, save
@@ -493,7 +499,8 @@ ignores.
   exits inside it), a missing program, and a 240 KB write into a program that is not reading,
   which has to return at once and arrive intact once the program reads.
 - `tests/ui.rs` renders whole frames into ratatui's `TestBackend` with real shell panes and a
-  hand-made `Update`, and checks the text on screen. A pane's kind is only a label there: no
+  hand-made `Update`, and checks the text on screen (among it the scrollback note at the
+  oldest history row). A pane's kind is only a label there: no
   test may start a real `claude`, `gemini` or `codex` (it would use the user's account).
 - `tests/signals.rs` runs the real binary on a pty, sends it `SIGTERM`, `SIGHUP` and `SIGINT`,
   and checks that it exits and switches off the alternate screen, the mouse and bracketed

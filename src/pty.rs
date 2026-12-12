@@ -92,7 +92,8 @@ pub struct Pane {
     pub name: Option<String>,
     /// Id of the agent session last linked to this pane, kept for a resume after it exits.
     pub last_session: Option<String>,
-    /// Lines scrolled back from the live screen (0 = live).
+    /// History rows scrolled back from the live screen (0 = live); the scroll keys and `frame`
+    /// keep it within `history()`.
     pub scroll: usize,
     /// The screen, fed by the reader thread. Its lock is also held while the pty is resized, so
     /// the program's size and the screen's never disagree for a reader or a draw.

@@ -967,12 +967,15 @@ impl Deck {
             self.mode = Mode::Normal;
             return;
         };
+        // The offset counts history rows, so it stops at the oldest one: the note then says
+        // how far up the view really is.
+        let top = pane.history();
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => pane.scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => pane.scroll = (pane.scroll + 1).min(top),
             KeyCode::Down | KeyCode::Char('j') => pane.scroll = pane.scroll.saturating_sub(1),
-            KeyCode::PageUp => pane.scroll += page,
+            KeyCode::PageUp => pane.scroll = (pane.scroll + page).min(top),
             KeyCode::PageDown => pane.scroll = pane.scroll.saturating_sub(page),
-            KeyCode::Home | KeyCode::Char('g') => pane.scroll = usize::MAX / 2,
+            KeyCode::Home | KeyCode::Char('g') => pane.scroll = top,
             KeyCode::End | KeyCode::Char('G') => pane.scroll = 0,
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 pane.scroll = 0;
@@ -986,7 +989,11 @@ impl Deck {
     pub fn scroll_pane(&mut self, index: usize, up: bool) {
         self.focus_index(index);
         if let Some(p) = self.panes.get_mut(index) {
-            p.scroll = if up { p.scroll + 3 } else { p.scroll.saturating_sub(3) };
+            p.scroll = if up {
+                (p.scroll + 3).min(p.history())
+            } else {
+                p.scroll.saturating_sub(3)
+            };
         }
     }
 
@@ -2010,6 +2017,59 @@ mod tests {
             "{:?}",
             d.current_flash()
         );
+    }
+
+    /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
+    fn deck_with_history() -> Deck {
+        let mut d = deck();
+        let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
+        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), script.into()])
+            .unwrap();
+        wait_until("the last line", || {
+            d.panes[0].frame().is_some_and(|f| {
+                f.lines.iter().any(|r| {
+                    r.runs
+                        .iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<String>()
+                        .contains("line 199")
+                })
+            })
+        });
+        d
+    }
+
+    #[test]
+    fn scroll_mode_moves_through_history() {
+        let mut d = deck_with_history();
+        let h = d.panes[0].history();
+        assert!(h > 100, "{h}");
+        let code = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        d.on_key(ctrl('b'));
+        d.on_key(key('['));
+        assert_eq!(d.mode, Mode::Scroll);
+        d.on_key(key('g'));
+        assert_eq!(d.panes[0].scroll, h, "g goes to the oldest row");
+        d.on_key(key('k'));
+        d.on_key(code(KeyCode::PageUp));
+        assert_eq!(d.panes[0].scroll, h, "no further than the history");
+        d.on_key(key('j'));
+        assert_eq!(d.panes[0].scroll, h - 1);
+        d.on_key(key('G'));
+        assert_eq!(d.panes[0].scroll, 0);
+        d.on_key(key('k'));
+        assert_eq!(d.panes[0].scroll, 1);
+        d.on_key(code(KeyCode::Esc));
+        assert_eq!((d.mode.clone(), d.panes[0].scroll), (Mode::Normal, 0));
+
+        d.scroll_pane(0, true);
+        assert_eq!(d.panes[0].scroll, 3);
+        for _ in 0..200 {
+            d.scroll_pane(0, true);
+        }
+        assert_eq!(d.panes[0].scroll, h, "the wheel stops at the oldest row too");
+        d.on_key(key('x'));
+        assert_eq!(d.panes[0].scroll, 0, "typing goes back to the live screen");
     }
 
     #[test]

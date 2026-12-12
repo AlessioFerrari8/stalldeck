@@ -414,3 +414,26 @@ fn quitting_says_the_layout_is_kept() {
         "{text}"
     );
 }
+
+#[test]
+fn scrollback_note_shows_lines_up() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut d = deck();
+    let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
+    d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), script.into()])
+        .unwrap();
+    // The first frame sizes the pane; the history is read once the output has settled at it.
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while !screen(&mut d, 120, 30).contains("line 199") {
+        assert!(std::time::Instant::now() < end, "the output never arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let h = d.panes[0].history();
+    assert!(h > 100, "{h}");
+    d.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+    d.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+    d.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains(&format!("scrollback · {h} lines up")), "{text}");
+    assert!(text.contains("line 0 "), "the oldest row is on top: {text}");
+}
