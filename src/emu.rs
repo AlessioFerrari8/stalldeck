@@ -5,7 +5,7 @@
 
 use crate::frame::{Attrs, Frame, Rgbish, RowBuilder, Underline};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT as COLOUR_COUNT, Colors};
@@ -323,6 +323,10 @@ pub struct Emulator {
     bell: bool,
     /// Foreground and background reported to `OSC 10/11` queries.
     query_colours: (Rgb, Rgb),
+    /// Rows that went from the screen into the history so far; see [`Emulator::pushed`].
+    pushed: u64,
+    /// Lines of history kept at most.
+    history_limit: usize,
 }
 
 impl Emulator {
@@ -345,13 +349,56 @@ impl Emulator {
             title: String::new(),
             bell: false,
             query_colours: (DEFAULT_FG, DEFAULT_BG),
+            pushed: 0,
+            history_limit: history,
         }
     }
 
     /// Parses output of the program; replies, title and bell are queued for the host.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.proc.advance(&mut Host(&mut self.term), bytes);
+        self.count_pushed(|e| e.proc.advance(&mut Host(&mut e.term), bytes));
         self.drain_events();
+    }
+
+    /// Rows that have scrolled from the screen into the history since the emulator started.
+    /// A view scrolled back by a fixed number of rows would slide as the program prints; a host
+    /// adds the rows pushed since its last look to keep the same text in view, as vt100 did.
+    /// Rows pushed through a full history count too, though the history size stays the same.
+    /// Each parse counts at most the history size, which is as far as an offset can go.
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Runs `parse` and adds the rows it pushed into the history to [`Emulator::pushed`].
+    ///
+    /// While the history is not full, its growth is the count. Once it is, the grid's display
+    /// offset, which stalldeck does not otherwise use (frames read history rows by index), does
+    /// the counting: like any terminal's scrolled-back view, alacritty moves it up by every row
+    /// pushed while it is not zero. It is parked at 1 for the parse and back at 0 after it.
+    /// Alacritty also moves it for a scroll region that does not start at the top, which pushes
+    /// nothing; with a full history such a scroll is counted as well, as alacritty's own view
+    /// would move.
+    fn count_pushed(&mut self, parse: impl FnOnce(&mut Emulator)) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let grid = self.term.grid_mut();
+        let before = grid.history_size();
+        grid.scroll_display(Scroll::Bottom);
+        grid.scroll_display(Scroll::Delta(1));
+        let parked = grid.display_offset();
+        parse(self);
+        let switched = self.term.mode().contains(TermMode::ALT_SCREEN) != alt;
+        let grid = self.term.grid_mut();
+        let rows = if switched {
+            // The grid read now is not the one parked; the other one is reset after the parse
+            // that switches back.
+            0
+        } else if parked == 0 || grid.history_size() < self.history_limit {
+            grid.history_size().saturating_sub(before)
+        } else {
+            grid.display_offset().saturating_sub(parked)
+        };
+        grid.scroll_display(Scroll::Bottom);
+        self.pushed += rows as u64;
     }
 
     /// When the synchronized update in progress must be shown even if the program never ends
@@ -364,7 +411,7 @@ impl Emulator {
 
     /// Applies the bytes held by an unfinished synchronized update.
     pub fn flush_sync(&mut self) {
-        self.proc.stop_sync(&mut Host(&mut self.term));
+        self.count_pushed(|e| e.proc.stop_sync(&mut Host(&mut e.term)));
         self.drain_events();
     }
 
@@ -649,6 +696,33 @@ mod tests {
             emu.feed(format!("\x1b[?{mode}l").as_bytes());
             assert_eq!(emu.line_text(0), "abc", "mode {mode}");
         }
+    }
+
+    #[test]
+    fn rows_pushed_into_history_are_counted() {
+        let mut emu = Emulator::new(5, 20, 10);
+        emu.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        assert_eq!((emu.history(), emu.pushed()), (1, 1));
+        emu.feed(&b"x\r\n".repeat(9));
+        assert_eq!((emu.history(), emu.pushed()), (10, 10));
+        // A full history still counts what scrolls through it.
+        emu.feed(b"a\r\nb\r\nc\r\n");
+        assert_eq!((emu.history(), emu.pushed()), (10, 13));
+        // The alternate screen has no history, and switching to it pushes nothing.
+        emu.feed(b"\x1b[?1049h");
+        emu.feed(&b"y\r\n".repeat(8));
+        emu.feed(b"\x1b[?1049l");
+        assert_eq!((emu.history(), emu.pushed()), (10, 13));
+        emu.feed(b"\r\n");
+        assert_eq!(emu.pushed(), 14);
+        // Nor does a scroll region below the top line, while the history has room.
+        let mut emu2 = Emulator::new(5, 20, 100);
+        emu2.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
+        emu2.feed(b"\x1b[2;5r\x1b[5;1H\n\n\n");
+        assert_eq!((emu2.history(), emu2.pushed()), (2, 2));
+        // Clearing the history pushes nothing either.
+        emu.feed(b"\x1b[3J");
+        assert_eq!((emu.history(), emu.pushed()), (0, 14));
     }
 
     #[test]

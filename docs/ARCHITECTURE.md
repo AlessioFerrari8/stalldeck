@@ -139,10 +139,14 @@ on `SIGWINCH`.
 **Scroll.** `Pane::scroll` counts history rows above the live screen: the emulator reads
 those rows by index, so the offset is the pane's own and the emulator's view never moves.
 The scroll keys and the wheel stop at `Pane::history()` (`g` goes straight to it, `G` back to
-zero). The history can still shrink under an offset (a resize pulls rows back onto a taller
-screen, the alternate screen has none), so `Pane::frame` clamps it again, stores the clamped
-value back and builds the frame that many rows up; the pane is drawn from that frame before
-its `scrollback · N lines up` note is written, so the note shows the clamped number. Typing
+zero). While the program keeps printing, a fixed offset would slide the text away under the
+reader, so the emulator counts the rows pushed into the history (`Emulator::pushed`, also
+through a full history) and `Pane::frame`, when the pane is scrolled back, first adds the rows
+pushed since the last frame: the view stays on the text the user was reading, and the
+`scrollback · N lines up` note grows. The history can still shrink under an offset (a resize
+pulls rows back onto a taller screen, the alternate screen has none), so `Pane::frame` then
+clamps it, stores the result back and builds the frame that many rows up; the pane is drawn
+from that frame before its note is written, so the note shows the clamped number. Typing
 resets it to zero.
 
 ## Layouts
