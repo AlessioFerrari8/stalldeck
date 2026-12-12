@@ -521,15 +521,16 @@ a real terminal, and a live Gemini CLI or Codex CLI pane.
 
 ## Checked by hand
 
-Run on the release build of `56740f8`, inside tmux 3.5a on a server of its own
-(`TERM=xterm-256color`, a fresh `HOME` and `XDG_CONFIG_HOME`, `SHELL=/bin/bash`), with keys
-and resizes sent by `tmux send-keys` and `resize-window` and the screen read back with
-`capture-pane`. tmux is the outer terminal here, so what it shows is what the deck drew.
+Run on the release build of `56740f8` (the emoji row again on `9b6de4e`), inside tmux 3.5a on
+a server of its own (`TERM=xterm-256color`, a fresh `HOME` and `XDG_CONFIG_HOME`,
+`SHELL=/bin/bash`), with keys and resizes sent by `tmux send-keys` and `resize-window` and the
+screen read back with `capture-pane`. tmux is the outer terminal here, so what it shows is
+what the deck drew.
 
 | Scenario | How | Result | Date |
 |---|---|---|---|
 | Colours, box drawing, wide text | `ls --color=always`, 256-colour backgrounds 0–31, truecolor, bold, underline, reverse, a box around `中`, `中文字`, `😀😀x`, `é` with two combining marks; `capture-pane -e` | pass: indexed and RGB colours and the attributes reach the outer terminal, the box and the pane's right border line up on every row, wide characters take two cells | 2026-12-12 |
-| Emoji with `U+FE0F` | `printf 'abcdefgh'`, then `⚠️` written over `ab`; also `⚠️\|after` after `clear` | **fail**: the emulator's grid is right (the cursor reply after `⚠️` is column 3), but the outer screen shows `⚠️ defgh` instead of `⚠️cdefgh`, and a row drawn after an emoji is shifted one cell to the right with stale cells left behind until a full redraw. ratatui 0.30 writes the blank cell that the emoji covers without moving the cursor first, so on a terminal that gives the emoji two cells the blank lands one column too far | 2026-12-12 |
+| Emoji with `U+FE0F` | `printf 'abcdefgh'`, then `⚠️` written over `ab`; also `⚠️\|after` after `clear` | pass on `9b6de4e`, **fail** on `56740f8`: the grid was right (the cursor reply after `⚠️` is column 3) but the outer screen showed `⚠️ cdefgh` and `⚠️\|afterh`, a row shifted one cell with a stale cell left behind. ratatui sizes the emoji as one cell, so it wrote the blank cell the emoji covers one column too far. The covered cell is now marked to be skipped; the same two lines show `⚠️cdefgh` and `⚠️\|after` | 2026-12-12 |
 | `vim` with arrow keys | `vim -u NONE -N f.txt`; Down Down Right Right `i XX` Esc, Up `i YY` Esc, `:wq`, keys 150 ms apart | pass: the file reads `line one` / `linYYe two` / `liXXne three`, the screen matched it, and the shell screen came back after `:wq`. With Esc and Up sent in the same write, `vim` takes them as one key, as it would in any terminal | 2026-12-12 |
 | `htop` | `htop`, 2.5 s, `q` | pass: CPU meters, memory, swap, process table and F-key bar at full width; `q` gave the prompt back | 2026-12-12 |
 | Reflow of a 300-character line | `cat` of the line, `echo END`, `sleep 1000`; window 100 → 200 → 160 columns | pass: re-wrapped at 66 and 170 columns, then 126 + 48 at 160, with `END` under it. Rows pushed into the history by a narrower screen are not pulled back by a wider one (alacritty's resize) | 2026-12-12 |
@@ -553,5 +554,3 @@ agent and no test may start the real programs:
   200 lines — not checked.
 - Gemini CLI to a first answer — not checked.
 - Codex CLI to a first answer — not checked.
-
-The emoji row above is an open finding: the deck's grid is right, its drawing is not.
