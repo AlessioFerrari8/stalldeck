@@ -570,6 +570,10 @@ mod tests {
         writer.write_all(b"x").unwrap();
         assert_eq!(wait(Duration::ZERO), Tty::Input);
         drop(writer);
+        // Another test's pane may fork between `pipe` and the drop: the child holds a copy of
+        // the write end until it execs, and the hang-up shows only once that copy closes.
+        let end = Instant::now() + Duration::from_secs(5);
+        while wait(Duration::from_millis(20)) != Tty::Gone && Instant::now() < end {}
         assert_eq!(wait(Duration::ZERO), Tty::Gone, "the other end is closed");
     }
 
