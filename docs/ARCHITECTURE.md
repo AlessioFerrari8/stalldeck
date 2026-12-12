@@ -35,7 +35,9 @@ and each pane's `exited` flag.
 | File | Job | Pure? |
 |---|---|---|
 | `keys.rs` | a crossterm `KeyEvent` → the bytes a terminal sends; paste wrapping | yes |
-| `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `vt100` screen, a reader and a writer thread, resize, kill | processes, threads |
+| `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, flushes synchronized updates, builds `Frame`s | yes |
+| `frame.rs` | `Frame`: a screen as rows of styled runs, free of any emulator type | yes |
+| `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `Emulator`, a reader and a writer thread, resize, kill | processes, threads |
 | `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis | yes |
 | `stats.rs` | the polling thread around stalltop; produces `Update`s, finds the pane of each alert | thread (`pane_for` is pure) |
@@ -44,7 +46,7 @@ and each pane's `exited` flag.
 | `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, bars, status marks, tool glyphs | yes (one `OnceLock`) |
 | `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
-| `ui/pane.rs` | a `vt100` screen → a ratatui buffer, inside a titled border | draws |
+| `ui/pane.rs` | a `Frame` → a ratatui buffer, inside a titled border | draws |
 | `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, opening a layout, event loop, mouse, panic hook, `last.json` at exit | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
@@ -57,12 +59,12 @@ next to them. `link` knows nothing about drawing; the UI knows nothing about pro
 | Thread | How many | Owns | Shares with the main thread |
 |---|---|---|---|
 | main | 1 | `Deck`, the terminal | — |
-| reader (`pane-<id>`) | 1 per pane | the read end of the PTY | the `vt100::Parser` behind a mutex, the `exited` flag, `dirty` |
+| reader (`pane-<id>`) | 1 per pane | the read end of the PTY | the `Emulator` behind a mutex, the writer's queue (replies), the `exited` flag, `dirty` |
 | writer (`pane-<id>-input`) | 1 per pane | the write end of the PTY | an `mpsc` queue of byte chunks |
 | stats | 1 | stalltop's providers | the pane list (mutex), an `mpsc` channel of `Update`s, `dirty` |
 
-The parser mutex is held only while the reader parses one chunk and while the main thread
-reads cells to draw a frame. The stats thread builds its providers itself, because they are
+The emulator mutex is held only while the reader parses one chunk, while a pane is resized
+and while the main thread builds a `Frame`; the frame is drawn after the lock is released. The stats thread builds its providers itself, because they are
 not `Send`.
 
 ## A pane
@@ -74,9 +76,17 @@ directory, and closes the parent's copy of the slave. Without that last step the
 program exit. The `Pane` is built before its threads, so a thread that fails to start drops
 it, and `Drop` kills the program.
 
-**Output.** The reader thread feeds 16 KiB chunks to a `vt100::Parser` (5000 lines of
-scrollback) and raises `dirty`. When a read returns 0 bytes or an error (Linux reports `EIO`
-on the master once the program is gone) it marks the pane exited; the exit code is read
+**Output.** The reader thread waits on the PTY master with `poll(2)` (on a descriptor of its
+own, duplicated from the master, so a dropped pane never leaves it polling a reused number),
+reads 16 KiB chunks through the cloned reader, feeds them to the pane's `Emulator` (5000
+lines of scrollback) and raises `dirty`. A synchronized update (`CSI ?2026h` … `l`) is held
+by the parser until it ends or 150 ms pass, but that timeout is only checked when more bytes
+arrive; the poll therefore uses the update's deadline as its timeout and calls `flush_sync`
+when it passes, so a program that opens an update and goes quiet still reaches the screen.
+Without an update in progress the poll has no timeout. A signal that interrupts the poll or
+the read is retried; a hang-up or an error is read, and that read reports the end. When a
+read returns 0 bytes or an error (Linux reports `EIO` on the master once the program is gone)
+the thread flushes any update left open and marks the pane exited; the exit code is read
 later with `try_wait` (`ui::infos` asks while the pane is exited, and `Pane` keeps the code
 once the program has been reaped). A pane that has exited stays on screen, with its exit code in the
 border, until it is closed or restarted.
@@ -98,9 +108,11 @@ project, used by the tab, the card (with the project in faint next to a name) an
 border, where a name wins over the window title.
 
 **Terminal queries.** Programs ask the terminal questions and wait for the answer. The
-parser's `Callbacks::unhandled_csi` replies to the four that matter: `CSI 6n` (cursor
-position), `CSI 5n` (status), `CSI c` and `CSI > c` (device attributes). The OSC window
-title is kept, control characters removed, and shown in the pane's border.
+emulator answers the cursor position (`CSI 6n`), status (`CSI 5n`), device attributes
+(`CSI c`, `CSI > c`), the size in cells and in pixels (`CSI 18t`, `CSI 14t`, 0×0 pixels per
+cell) and the colour queries (`OSC 10/11/4 ?`). After each chunk the reader takes the replies
+and puts them on the writer's queue. The OSC window title is kept, control characters
+removed, and shown in the pane's border.
 
 **Input.** `keys::encode` turns a key into bytes; `Pane::write` puts them on the queue and
 returns. The writer thread delivers them. The queue exists because a PTY holds only a few
@@ -115,14 +127,16 @@ waiting, Linux does not wake it, so that writer thread stays parked until the de
 holds no lock and uses no CPU.
 
 **Resize.** Every frame, `ui::render` resizes each visible pane to the inside of its
-rectangle. `Pane::resize` does nothing when the size is unchanged; otherwise it resizes the
-PTY (the program gets `SIGWINCH`) and the emulated screen. `vt100` does not reflow, so
-output already on screen is cut or padded, not re-wrapped; programs that redraw on
-`SIGWINCH` (all the agents) are unaffected.
+rectangle. `Pane::resize` does nothing when the size is unchanged; otherwise, under the
+emulator lock, it resizes the PTY (the program gets `SIGWINCH`) and the emulated screen, so
+no chunk is parsed and no frame built while the two disagree. The normal screen is re-wrapped
+to the new width: a 70-column line printed at 40 columns is one line again at 80. The
+alternate screen, where full-screen programs draw, is not re-wrapped; those programs redraw
+on `SIGWINCH`.
 
-**Scroll.** `Pane::scroll` is a number of lines above the live screen. `with_screen` applies
-it with `set_scrollback` before reading cells and stores the clamped value back. Typing
-resets it to zero.
+**Scroll.** `Pane::scroll` is a number of lines above the live screen. `Pane::frame` clamps
+it to the history there is, stores the clamped value back and builds the frame that many
+lines up. Typing resets it to zero.
 
 ## Layouts
 
@@ -282,9 +296,11 @@ the mouse handler calls the same code to find what was clicked.
   until they are shown again.
 - **The welcome screen** (no pane yet) lists the four kinds with a tick for the ones found on
   `PATH`, and the directory the deck started in.
-- **A pane's cells** come from `vt100::Screen`. `ui/pane.rs` copies each cell's text and
-  style into the ratatui buffer, skips the continuation cell of a wide character so that
-  later cells stay aligned, and returns the cursor position for the focused pane.
+- **A pane's cells** come from a `Frame`. `ui/pane.rs` copies each cell's text and style
+  into the ratatui buffer; a wide character covers two columns, so later cells stay aligned,
+  and one that would cross the pane's edge is drawn as a blank. Inverse and hidden become
+  ratatui's `REVERSED` and `HIDDEN`, every kind of underline a plain one. It returns the
+  cursor position for the focused pane.
 - **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
   and 1M when the model name carries `[1m]` or `-1m`, or when the context is already larger
   than the window the name implies (`context::effective_window`: Claude Code writes the bare
@@ -439,7 +455,7 @@ loop and a failed frame check for the hang-up too. Leaving then restores with
 Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal) are
 reported before the terminal is touched.
 
-## Why not tmux, and why `vt100`
+## Why not tmux, and why `alacritty_terminal`
 
 **Own PTYs instead of driving tmux.** tmux in control mode would keep the panes outside the
 render loop, make tmux a dependency, and turn "draw a card next to a pane" into parsing a
@@ -447,10 +463,15 @@ protocol. With the PTYs in-process, the deck sees every pane's pid, size and tit
 The price is that the deck is the multiplexer: no detach, no session that outlives the
 window.
 
-**`vt100`.** Small, pure Rust, scrollback, and a `Callbacks` hook for the queries above:
-all the deck needs. `alacritty_terminal` (built around Alacritty's own front end) and
-`termwiz` were not tried. What the deck does not handle is ignored: the kitty keyboard
-protocol, inline images, the clipboard escape (OSC 52).
+**`alacritty_terminal`** (pinned to 0.26.0, Apache-2.0) is Alacritty's emulator as a
+library. The deck keeps its own PTY and reader thread and only feeds bytes to it; Alacritty's
+event loop is not used. It re-wraps the normal screen on resize, keeps the history as rows
+that can be read by index, answers the terminal queries through events, and handles
+synchronized updates, with the flush the deck adds. `src/emu.rs` is the only module that
+names its types, so swapping it touches one file. Not handled yet: the kitty keyboard
+protocol (turned off, so the query gets no reply and programs fall back to legacy keys),
+inline images, and the clipboard escape (OSC 52), which arrives as an event the deck
+ignores.
 
 ## Testing
 
@@ -463,9 +484,13 @@ protocol, inline images, the clipboard escape (OSC 52).
   `restore` and the `--resume` rules in `main.rs`, layout and card heights, the
   header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge,
   sparkline, bars, tool glyphs), the cards and their doing-now line, the context badge, the
-  help's alignment and the dimmed backdrop.
+  help's alignment and the dimmed backdrop; the emulator (query, colour and size replies,
+  synchronized updates, modes, tiny sizes) and its frames (runs, wide characters, colours,
+  attributes, history offsets, the cursor); the reader loop on a pipe (a hang-up ends it,
+  replies go to the writer's queue in order, an open update is flushed at its deadline).
 - `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
-  terminal queries, a missing program, and a 240 KB write into a program that is not reading,
+  reflow, terminal queries, a synchronized update that never ends (also when the program
+  exits inside it), a missing program, and a 240 KB write into a program that is not reading,
   which has to return at once and arrive intact once the program reads.
 - `tests/ui.rs` renders whole frames into ratatui's `TestBackend` with real shell panes and a
   hand-made `Update`, and checks the text on screen. A pane's kind is only a label there: no

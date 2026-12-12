@@ -224,8 +224,9 @@ Only agents running in this deck raise alerts. The design is in
 - **A subset of the terminal protocol.** No kitty keyboard protocol (Shift+Enter arrives as
   Enter; in Claude Code type `\` then Enter for a new line), no inline images, no clipboard
   escape (OSC 52), and the mouse is not passed on to the programs.
-- **No reflow on resize.** A pane that shrinks cuts its lines until the program redraws. The
-  agents redraw at once; a plain `cat` of a long line stays cut.
+- **Reflow on the normal screen only.** A resized pane re-wraps what was printed, so a long
+  line from `cat` is whole again once the pane is wide enough. Full-screen programs on the
+  alternate screen are not re-wrapped; they redraw on resize, as the agents do.
 - **A layout keeps panes, not screens.** It saves which programs ran where; the scrollback
   and what a shell was doing are not saved, and a shell always starts fresh.
 - **It is not tmux.** There is no detach. Run stalldeck inside tmux if you need that.
