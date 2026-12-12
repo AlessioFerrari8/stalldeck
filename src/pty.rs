@@ -14,8 +14,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Lines of history kept per pane for scrolling back.
-pub const SCROLLBACK: usize = 5000;
+/// Lines of history a pane keeps when `--history` is not given. At 200 columns a full history
+/// of this size takes about 24 MB, since every cell is 24 bytes.
+pub const DEFAULT_HISTORY: usize = 5000;
 
 /// What runs inside a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +111,20 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// Starts `kind` in `cwd`. `dirty` is raised whenever the screen changes.
-    pub fn spawn(id: u64, kind: Kind, cwd: &Path, size: (u16, u16), dirty: Arc<AtomicBool>) -> Result<Pane> {
-        Self::spawn_command(id, kind, kind.program(), &[], cwd, size, dirty)
+    /// Starts `kind` in `cwd`, keeping `history` lines of scrollback. `dirty` is raised whenever
+    /// the screen changes.
+    pub fn spawn(
+        id: u64,
+        kind: Kind,
+        cwd: &Path,
+        size: (u16, u16),
+        history: usize,
+        dirty: Arc<AtomicBool>,
+    ) -> Result<Pane> {
+        Self::spawn_command(id, kind, kind.program(), &[], cwd, size, history, dirty)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_command(
         id: u64,
         kind: Kind,
@@ -122,6 +132,7 @@ impl Pane {
         args: &[&str],
         cwd: &Path,
         size: (u16, u16),
+        history: usize,
         dirty: Arc<AtomicBool>,
     ) -> Result<Pane> {
         let (rows, cols) = (size.0.max(2), size.1.max(2));
@@ -148,7 +159,7 @@ impl Pane {
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let (input, queued) = mpsc::channel::<Vec<u8>>();
-        let emu = Arc::new(Mutex::new(Emulator::new(rows, cols, SCROLLBACK)));
+        let emu = Arc::new(Mutex::new(Emulator::new(rows, cols, history)));
         let exited = Arc::new(AtomicBool::new(false));
 
         // From here on an error drops the pane, which kills the program.
@@ -395,6 +406,7 @@ mod tests {
             &["-c", script],
             Path::new("/tmp"),
             (10, 40),
+            DEFAULT_HISTORY,
             dirty.clone(),
         )
         .expect("spawn");
@@ -571,6 +583,7 @@ mod tests {
             ],
             Path::new("/tmp"),
             (10, 40),
+            DEFAULT_HISTORY,
             dirty,
         )
         .expect("spawn");
@@ -590,6 +603,7 @@ mod tests {
             &["-c", "exec sleep 30"],
             Path::new("/tmp"),
             (10, 40),
+            DEFAULT_HISTORY,
             dirty,
         )
         .expect("spawn");
@@ -636,6 +650,7 @@ mod tests {
             &[],
             Path::new("/tmp"),
             (5, 5),
+            DEFAULT_HISTORY,
             dirty,
         );
         assert!(r.is_err());

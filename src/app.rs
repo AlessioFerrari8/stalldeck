@@ -4,7 +4,7 @@ use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::link::PaneKey;
-use crate::pty::{Kind, Pane};
+use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
 use crate::stats::{Stats, Update};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
@@ -188,6 +188,10 @@ pub struct Deck {
     pub log: VecDeque<LogEntry>,
     /// Alerts that arrived since the log was last opened.
     pub unread: usize,
+    /// Lines of scrollback every pane started from now on keeps (`--history`): new panes,
+    /// panes of a restored layout, restarts and resumes all go through `Pane::spawn_command`
+    /// here.
+    pub history: usize,
     /// Whether a context warning rings the terminal bell (`--no-bell` turns it off).
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
@@ -222,6 +226,7 @@ impl Deck {
             ledger: BTreeMap::new(),
             log: VecDeque::new(),
             unread: 0,
+            history: DEFAULT_HISTORY,
             bell: false,
             pending_bell: false,
             ctx_levels: HashMap::new(),
@@ -301,6 +306,7 @@ impl Deck {
             &args,
             cwd,
             self.pane_size,
+            self.history,
             self.dirty.clone(),
         )?;
         self.next_id += 1;
@@ -337,6 +343,7 @@ impl Deck {
             &args,
             &old.cwd,
             self.pane_size,
+            self.history,
             self.dirty.clone(),
         )?;
         pane.name = old.name.clone();
@@ -2070,6 +2077,24 @@ mod tests {
         assert_eq!(d.panes[0].scroll, h, "the wheel stops at the oldest row too");
         d.on_key(key('x'));
         assert_eq!(d.panes[0].scroll, 0, "typing goes back to the live screen");
+    }
+
+    #[test]
+    fn new_and_restarted_panes_keep_the_history_size() {
+        let lines = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done";
+        let mut d = deck();
+        d.history = 100;
+        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), lines.into()])
+            .unwrap();
+        wait_until("the shell to exit", || d.panes[0].exited());
+        assert_eq!(d.panes[0].history(), 100);
+
+        d.on_key(ctrl('b'));
+        d.on_key(key('r'));
+        assert!(!d.panes[0].exited());
+        d.panes[0].write(format!("{lines}; exit\r").as_bytes());
+        wait_until("the restarted shell to exit", || d.panes[0].exited());
+        assert_eq!(d.panes[0].history(), 100, "a restart keeps the size");
     }
 
     #[test]

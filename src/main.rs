@@ -10,7 +10,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
 use stalldeck::layout::{self, Layout};
-use stalldeck::pty::Kind;
+use stalldeck::pty::{DEFAULT_HISTORY, Kind};
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
@@ -46,6 +46,15 @@ struct Args {
     /// Refresh interval of the stats in milliseconds.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(200..))]
     interval: u64,
+    /// Lines of scrollback each pane keeps, from 100 to 100000. A full history of 5000 lines at
+    /// 200 columns takes about 24 MB per pane.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_HISTORY,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(100..=100_000)
+    )]
+    history: usize,
     /// Do not send desktop notifications.
     #[arg(long)]
     no_notify: bool,
@@ -227,6 +236,7 @@ fn main() -> Result<()> {
     );
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
     deck.bell = !args.no_bell;
+    deck.history = args.history;
     deck.layouts_dir = layouts_dir;
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
@@ -532,6 +542,18 @@ mod tests {
         assert_eq!(wait(Duration::ZERO), Tty::Input);
         drop(writer);
         assert_eq!(wait(Duration::ZERO), Tty::Gone, "the other end is closed");
+    }
+
+    #[test]
+    fn history_flag_bounds() {
+        let history = |extra: &[&str]| Args::try_parse_from([&["stalldeck"], extra].concat()).map(|a| a.history);
+        assert_eq!(history(&[]).unwrap(), 5000);
+        assert_eq!(history(&["--history", "100"]).unwrap(), 100);
+        assert_eq!(history(&["--history", "100000"]).unwrap(), 100_000);
+        assert!(history(&["--history", "99"]).is_err());
+        assert!(history(&["--history", "100001"]).is_err());
+        assert!(history(&["--history", "-1"]).is_err());
+        assert!(history(&["--history", "lots"]).is_err());
     }
 
     #[test]

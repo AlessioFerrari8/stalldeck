@@ -78,8 +78,10 @@ it, and `Drop` kills the program.
 
 **Output.** The reader thread waits on the PTY master with `poll(2)` (on a descriptor of its
 own, duplicated from the master, so a dropped pane never leaves it polling a reused number),
-reads 16 KiB chunks through the cloned reader, feeds them to the pane's `Emulator` (5000
-lines of scrollback) and raises `dirty`. A synchronized update (`CSI ?2026h` … `l`) is held
+reads 16 KiB chunks through the cloned reader, feeds them to the pane's `Emulator` and
+raises `dirty`. The emulator keeps `Deck::history` lines of scrollback, set from `--history`
+(5000 by default, 100 to 100000); every pane gets it from `Deck`, whether it is new, from a
+saved layout, restarted or resumed. A synchronized update (`CSI ?2026h` … `l`) is held
 by the parser until it ends or 150 ms pass, but that timeout is only checked when more bytes
 arrive; the poll therefore uses the update's deadline as its timeout and calls `flush_sync`
 when it passes, so a program that opens an update and goes quiet still reaches the screen.
@@ -482,12 +484,12 @@ ignores.
 
 - Unit tests next to the code: key encoding, matching, the deck's state machine (including the
   jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, scrolling through a
-  real shell's history, the ledger, the
+  real shell's history, the history size of new and restarted panes, the ledger, the
   alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s,
   the snapshot, saving a layout, folder completion and the recent directories),
   the context levels, `pane_for`, the layout files (roundtrip, names, where they live, save
   and load in a directory of their own under `temp_dir()`), the spec parser, `restore_plan`,
-  `restore` and the `--resume` rules in `main.rs`, layout and card heights, the
+  `restore`, the `--resume` rules and the `--history` bounds in `main.rs`, layout and card heights, the
   header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge,
   sparkline, bars, tool glyphs), the cards and their doing-now line, the context badge, the
   help's alignment and the dimmed backdrop; the emulator (query, colour and size replies,

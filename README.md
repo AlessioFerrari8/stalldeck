@@ -130,6 +130,7 @@ stalldeck · cost by session (API-equivalent)
 | `[SPEC]...` | panes to open at start: `claude`, `gemini`, `codex`, `shell`, each optionally `:directory`, then optionally `=name` (a name holds no `/`, so `shell:/a=b/c` is a directory) |
 | `--prefix <key>` | the prefix key, default `ctrl-]`; also `ctrl-b`, `C-a`, `^a` |
 | `--interval <ms>` | refresh interval of the stats, default 1000, at least 200 |
+| `--history <N>` | lines of scrollback per pane, default 5000, from 100 to 100000; a full 5000 lines at 200 columns take about 24 MB per pane |
 | `--no-notify` | no desktop notifications |
 | `--no-bell` | no terminal bell on alerts, context warnings included |
 | `--home <dir>` | read agent data from another home directory |
