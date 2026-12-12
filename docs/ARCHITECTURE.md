@@ -518,3 +518,40 @@ ignores.
 
 Not covered by tests: the stats thread itself (it needs real transcripts), mouse handling in
 a real terminal, and a live Gemini CLI or Codex CLI pane.
+
+## Checked by hand
+
+Run on the release build of `56740f8`, inside tmux 3.5a on a server of its own
+(`TERM=xterm-256color`, a fresh `HOME` and `XDG_CONFIG_HOME`, `SHELL=/bin/bash`), with keys
+and resizes sent by `tmux send-keys` and `resize-window` and the screen read back with
+`capture-pane`. tmux is the outer terminal here, so what it shows is what the deck drew.
+
+| Scenario | How | Result | Date |
+|---|---|---|---|
+| Colours, box drawing, wide text | `ls --color=always`, 256-colour backgrounds 0–31, truecolor, bold, underline, reverse, a box around `中`, `中文字`, `😀😀x`, `é` with two combining marks; `capture-pane -e` | pass: indexed and RGB colours and the attributes reach the outer terminal, the box and the pane's right border line up on every row, wide characters take two cells | 2026-12-12 |
+| Emoji with `U+FE0F` | `printf 'abcdefgh'`, then `⚠️` written over `ab`; also `⚠️\|after` after `clear` | **fail**: the emulator's grid is right (the cursor reply after `⚠️` is column 3), but the outer screen shows `⚠️ defgh` instead of `⚠️cdefgh`, and a row drawn after an emoji is shifted one cell to the right with stale cells left behind until a full redraw. ratatui 0.30 writes the blank cell that the emoji covers without moving the cursor first, so on a terminal that gives the emoji two cells the blank lands one column too far | 2026-12-12 |
+| `vim` with arrow keys | `vim -u NONE -N f.txt`; Down Down Right Right `i XX` Esc, Up `i YY` Esc, `:wq`, keys 150 ms apart | pass: the file reads `line one` / `linYYe two` / `liXXne three`, the screen matched it, and the shell screen came back after `:wq`. With Esc and Up sent in the same write, `vim` takes them as one key, as it would in any terminal | 2026-12-12 |
+| `htop` | `htop`, 2.5 s, `q` | pass: CPU meters, memory, swap, process table and F-key bar at full width; `q` gave the prompt back | 2026-12-12 |
+| Reflow of a 300-character line | `cat` of the line, `echo END`, `sleep 1000`; window 100 → 200 → 160 columns | pass: re-wrapped at 66 and 170 columns, then 126 + 48 at 160, with `END` under it. Rows pushed into the history by a narrower screen are not pulled back by a wider one (alacritty's resize) | 2026-12-12 |
+| Scrollback, wheel, typing | `seq 300`; prefix `[`, `g`, `G`, `k` ×3, Esc; SGR wheel reports up ×3 and down ×1; type `z` | pass: `g` showed row `1` with `scrollback · 260 lines up`, `G` the live screen, `k` ×3 three lines up; the wheel went 9 then 6 lines up; `z` returned to the live screen and reached the shell | 2026-12-12 |
+| Scrolled back while output comes | `seq 200`, then 40 lines 0.1 s apart; prefix `[`, `k` ×5, two screens 2 s apart | pass: the top row stayed on `165` while the note grew from 7 to 26 lines up | 2026-12-12 |
+| Bracketed paste | `tmux load-buffer` of two `echo` lines, `paste-buffer -p` | pass: both lines sat in the shell's input, shown in reverse as a paste, and nothing ran | 2026-12-12 |
+| Unfinished synchronized update | `clear; printf '\033[?2026hlate'; sleep 5` | pass: `late` on screen 0.16 s after Enter; the prompt and later commands came back normally | 2026-12-12 |
+| Terminal replies | `CSI 6n` after `printf abc`, `OSC 11 ?`, `OSC 10 ?`, `CSI c`, `CSI 18t` read from bash | pass: position `1;4`, background `rgb:0000/0000/0000`, foreground `rgb:e6e6/e6e6/e6e6`, `?6c`, `8;41;126t` (the pane's inner size). The colours are fixed defaults, not the outer terminal's | 2026-12-12 |
+| Panes, mosaic, zoom, resize while streaming | three shells, pane 3 printing the time every 0.2 s; prefix `z`, prefix Enter twice; window 120, 180, 100, 160 × 45, then 160 × 35 | pass: 2 + 1 mosaic, zoom and back, every pane re-laid out at each size, and the newest time on screen was always the current second | 2026-12-12 |
+| Keys typed right after a resize | five rounds: resize, 0.4 s, type `echo R$((6*7))` Enter | pass: the answer was on screen in every round, and the deck used 4–7 ticks per 1.5 s | 2026-12-12 |
+| CPU idle and under a flood | `/proc/<pid>/task/*/stat` over 5 s: three idle shells, then `yes` of a 150-character line ending in `中` | pass: idle 16 ticks per 5 s (about 3 %); under the flood the pane's reader used a full core, the main thread 23 ticks (about 5 %), the stats thread 7; Ctrl-C reached the shell and the prompt was back within 0.1 s | 2026-12-12 |
+| `--history 200` | `seq 500` with an `h` before each number; prefix `[`, `g` | pass: `scrollback · 200 lines up` with `h261` on top | 2026-12-12 |
+| Tiny sizes during output | 3 MB of CJK from `yes`, then `vim`; window 40×10, 10×4, 2×2, 1×1, 5×1, 1×8, 70×20, 160×45 | pass: no panic, empty stderr, the shell answered afterwards, exit code 0 | 2026-12-12 |
+| Stand-in agents | `demo/agents` first on `PATH`, `DECK_DEMO_HOME` and `--home` in the scratch home, `LANG=C.UTF-8`; `claude:api claude:web shell:work`; also `demo/run.sh` | pass: cards show `opus-5-5` and `sonnet-5-5`, context gauges (31 % then 44 %), cost and tokens; the pane says `NEEDS YOU` and the permission box lines up; the summary printed at exit. Without a UTF-8 locale the stand-in pads its box by bytes and the `❯` row comes out two cells short; that is the script, not the deck | 2026-12-12 |
+| Quit leaves no children | shells with `sleep 777 &` and a foreground `sleep 778`; prefix `q` `y`; again with the stand-in agents | pass: the deck, the shells, both sleeps and the stand-ins were gone, the stand-ins' session files removed, `last.json` written, exit code 0 | 2026-12-12 |
+
+**Not checked yet.** These need the author, in a real terminal, with his own accounts; no
+agent and no test may start the real programs:
+
+- Claude Code: start, a permission prompt, `/compact`, a resize while it streams, a paste of
+  200 lines — not checked.
+- Gemini CLI to a first answer — not checked.
+- Codex CLI to a first answer — not checked.
+
+The emoji row above is an open finding: the deck's grid is right, its drawing is not.
