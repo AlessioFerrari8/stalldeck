@@ -175,6 +175,31 @@ impl Handler for Host<'_> {
         }
     }
 
+    /// Modes 47 and 1047 are the alternate screen without the cursor save of 1049, which is
+    /// all alacritty knows. Terminfo programs use 1049, but a program that writes 47 itself
+    /// would otherwise draw over the shell's screen and leave its text there.
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        match mode {
+            PrivateMode::Unknown(47 | 1047) => {
+                if !self.0.mode().contains(TermMode::ALT_SCREEN) {
+                    self.0.swap_alt();
+                }
+            }
+            mode => Handler::set_private_mode(&mut *self.0, mode),
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        match mode {
+            PrivateMode::Unknown(47 | 1047) => {
+                if self.0.mode().contains(TermMode::ALT_SCREEN) {
+                    self.0.swap_alt();
+                }
+            }
+            mode => Handler::unset_private_mode(&mut *self.0, mode),
+        }
+    }
+
     pass! {
         set_title(a0: Option<String>);
         set_cursor_style(a0: Option<CursorStyle>);
@@ -219,8 +244,6 @@ impl Handler for Host<'_> {
         set_mode(a0: Mode);
         unset_mode(a0: Mode);
         report_mode(a0: Mode);
-        set_private_mode(a0: PrivateMode);
-        unset_private_mode(a0: PrivateMode);
         report_private_mode(a0: PrivateMode);
         set_scrolling_region(a0: usize, a1: Option<usize>);
         set_keypad_application_mode();
@@ -615,6 +638,17 @@ mod tests {
         assert_eq!(emu.line_text(0), "ab漢c");
         let frame = emu.frame(0);
         assert_eq!(frame.lines[0].runs[0].text.chars().count(), 1 + MAX_MARKS);
+    }
+
+    #[test]
+    fn the_older_alternate_screen_modes_switch_screens() {
+        for mode in ["47", "1047"] {
+            let mut emu = Emulator::new(3, 10, 100);
+            emu.feed(format!("abc\x1b[?{mode}h\x1b[2J\x1b[HALT").as_bytes());
+            assert_eq!(emu.line_text(0), "ALT", "mode {mode}");
+            emu.feed(format!("\x1b[?{mode}l").as_bytes());
+            assert_eq!(emu.line_text(0), "abc", "mode {mode}");
+        }
     }
 
     #[test]
