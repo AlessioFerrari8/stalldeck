@@ -1,6 +1,9 @@
 //! Renders whole frames on a test backend with panes that really run.
 
+mod common;
+
 use chrono::{DateTime, Utc};
+use common::TempDir;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use stalldeck::app::{Deck, Prefix};
@@ -25,7 +28,16 @@ fn deck() -> Deck {
         },
         dirty.clone(),
     );
-    Deck::new(Prefix(']'), stats, dirty, PathBuf::from("/tmp"))
+    Deck::new(Prefix(']'), stats, dirty, std::env::temp_dir())
+}
+
+/// The project name of a pane in the temporary directory: `tmp`, `T` or `Temp` by system.
+fn project() -> String {
+    let dir = std::env::temp_dir();
+    dir.file_name()
+        .expect("a named directory")
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn screen(deck: &mut Deck, w: u16, h: u16) -> String {
@@ -74,6 +86,8 @@ fn session_update(pane_id: u64, status: Status, now: DateTime<Utc>) -> Update {
 #[test]
 fn empty_deck_shows_the_welcome() {
     let mut d = deck();
+    // Only shown here, and short: a system's temporary directory can be too long to fit.
+    d.launch_cwd = PathBuf::from("/work");
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("Several agents, one terminal"), "{text}");
     assert!(text.contains("0 panes"), "{text}");
@@ -81,17 +95,17 @@ fn empty_deck_shows_the_welcome() {
         text.contains("shell") && text.contains("✓"),
         "a shell is always found: {text}"
     );
-    assert!(text.contains("started in /tmp"), "{text}");
+    assert!(text.contains("started in /work"), "{text}");
 }
 
 #[test]
 fn a_running_shell_is_drawn_in_its_pane() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("1 shell"), "{text}");
-    assert!(text.contains("tmp"), "{text}");
+    assert!(text.contains(&project()), "{text}");
     assert!(text.contains("$"), "the prompt should be visible: {text}");
 }
 
@@ -99,7 +113,7 @@ fn a_running_shell_is_drawn_in_its_pane() {
 fn stats_show_context_cost_and_status_for_a_linked_pane() {
     let mut d = deck();
     // A shell stands in for the agent: a test must never start a real `claude`.
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let id = d.panes[0].id;
     d.panes[0].kind = Kind::Claude;
     d.absorb(session_update(
@@ -137,11 +151,11 @@ fn an_empty_header_says_0_panes() {
 fn header_has_a_tab_per_pane() {
     let mut d = deck();
     for _ in 0..3 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     let text = screen(&mut d, 120, 30);
     let header = text.lines().next().unwrap_or_default();
-    for tab in [" 1 ", " 2 ", " 3 ", "tmp"] {
+    for tab in [" 1 ", " 2 ", " 3 ", &project()] {
         assert!(header.contains(tab), "`{tab}` missing: {header}");
     }
 }
@@ -150,7 +164,7 @@ fn header_has_a_tab_per_pane() {
 fn at_80x24_tabs_show_who_waits() {
     let mut d = deck();
     for _ in 0..3 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     let id = d.panes[1].id;
     d.update = Some(session_update(
@@ -173,7 +187,7 @@ fn at_80x24_tabs_show_who_waits() {
 fn a_click_on_a_tab_lands_on_its_number() {
     let mut d = deck();
     for _ in 0..3 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     let (index, r) = frames.tabs[1];
@@ -188,7 +202,7 @@ fn a_click_on_a_tab_lands_on_its_number() {
 #[test]
 fn narrow_terminals_drop_the_sidebar() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let text = screen(&mut d, 70, 20);
     assert!(!text.contains("no session data"), "{text}");
     assert!(text.contains("1 shell"), "{text}");
@@ -199,7 +213,7 @@ fn many_panes_switch_the_sidebar_to_compact_cards() {
     let mut d = deck();
     // Shells stand in for agents: seven shell cards of four rows would still fit.
     for i in 0..7 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.panes[i].kind = Kind::Claude;
     }
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
@@ -211,7 +225,7 @@ fn many_panes_switch_the_sidebar_to_compact_cards() {
 fn the_more_line_does_not_cover_a_card() {
     let mut d = deck();
     for _ in 0..5 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     // 12 rows of sidebar: four compact cards would fill it, leaving no row for "+N more".
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 14), &d);
@@ -233,7 +247,7 @@ fn the_more_line_does_not_cover_a_card() {
 fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
     let mut d = deck();
     for _ in 0..4 {
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     d.grid = true;
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
@@ -244,13 +258,13 @@ fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
 #[test]
 fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.panes[0].name = Some("logs".into());
     let text = screen(&mut d, 120, 30);
     let title = text.lines().nth(1).unwrap_or_default();
     assert!(title.contains("logs"), "the pane's border: {text}");
     assert!(
-        text.contains("logs tmp"),
+        text.contains(&format!("logs {}", project())),
         "the card has the name, then the project: {text}"
     );
     let header = text.lines().next().unwrap_or_default();
@@ -260,7 +274,7 @@ fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
 #[test]
 fn the_costs_overlay_totals_every_session() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let id = d.panes[0].id;
     d.panes[0].kind = Kind::Claude;
     d.absorb(session_update(id, Status::Idle, Utc::now()));
@@ -279,7 +293,7 @@ fn the_costs_overlay_totals_every_session() {
 #[test]
 fn an_exited_pane_says_how_to_restart_it() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.panes[0].write(b"exit 3\r");
     // The user's interactive `$SHELL` can take seconds to start on a loaded machine.
     let end = std::time::Instant::now() + Duration::from_secs(15);
@@ -296,7 +310,7 @@ fn an_exited_pane_says_how_to_restart_it() {
 /// /work/api that `edit` can change.
 fn linked_pane(edit: impl FnOnce(&mut stalltop::model::Session)) -> Deck {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.panes[0].kind = Kind::Claude;
     let mut u = session_update(d.panes[0].id, Status::Idle, Utc::now());
     edit(&mut u.snapshot.sessions[0]);
@@ -322,7 +336,8 @@ fn inspector_shows_tools_and_files() {
     });
     d.mode = stalldeck::app::Mode::Inspect;
     let text = screen(&mut d, 160, 45);
-    for needle in ["1 claude · tmp", "Edit", "███", "src/a.rs", "cache read", "peak"] {
+    let title = format!("1 claude · {}", project());
+    for needle in [title.as_str(), "Edit", "███", "src/a.rs", "cache read", "peak"] {
         assert!(text.contains(needle), "`{needle}` missing:\n{text}");
     }
     assert!(!text.contains("/work/api/src"), "files are relative: {text}");
@@ -333,7 +348,7 @@ fn inspector_shows_tools_and_files() {
 #[test]
 fn doing_now_shows_the_request() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.panes[0].kind = Kind::Claude;
     let what = Status::NeedsYou {
         what: "Bash: rm -rf build".into(),
@@ -402,10 +417,11 @@ fn the_new_pane_dialog_offers_recent_directories() {
 #[test]
 fn quitting_says_the_layout_is_kept() {
     let mut d = deck();
-    d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.mode = stalldeck::app::Mode::ConfirmQuit;
     assert!(!screen(&mut d, 80, 24).contains("layout is kept"));
-    d.layouts_dir = Some(PathBuf::from("/tmp/layouts"));
+    let config = TempDir::new("layouts");
+    d.layouts_dir = Some(config.path().join("layouts"));
     let text = screen(&mut d, 80, 24);
     assert!(text.contains("the layout is kept · reopen it with --last"), "{text}");
     d.mode = stalldeck::app::Mode::SaveLayout { input: "work".into() };
@@ -419,10 +435,12 @@ fn quitting_says_the_layout_is_kept() {
 #[test]
 fn scrollback_note_shows_lines_up() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut d = deck();
     let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
-    d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), script.into()])
-        .unwrap();
+    let Some((_, args)) = common::script(script, None) else {
+        return;
+    };
+    let mut d = deck();
+    d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
     // The first frame sizes the pane; the history is read once the output has settled at it.
     let end = std::time::Instant::now() + Duration::from_secs(15);
     while !screen(&mut d, 120, 30).contains("line 199") {

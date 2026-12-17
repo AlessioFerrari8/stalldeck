@@ -1137,6 +1137,7 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing::{self, TempDir};
     use crate::stats::{Options, start};
 
     fn deck() -> Deck {
@@ -1196,9 +1197,10 @@ mod tests {
 
     #[test]
     fn a_pane_is_created_focused_and_closed() {
+        let other = TempDir::new("other");
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, other.path()).unwrap();
         assert_eq!((d.panes.len(), d.focus), (2, 1));
         d.on_key(ctrl('b'));
         d.on_key(key('1'));
@@ -1206,22 +1208,21 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('x'));
         assert_eq!((d.panes.len(), d.focus), (1, 0));
-        assert_eq!(d.panes[0].cwd, Path::new("/"));
+        assert_eq!(d.panes[0].cwd, other.path());
     }
 
     #[test]
     fn a_relative_folder_is_kept_absolute() {
+        let base = TempDir::new("relative");
+        let folder = base.path().join("sub");
+        std::fs::create_dir(&folder).unwrap();
         let mut d = deck();
-        d.launch_cwd = PathBuf::from("/");
-        d.add_pane(Kind::Shell, Path::new("tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("./tmp")).unwrap();
-        assert_eq!(d.panes[0].cwd, Path::new("/tmp"));
-        assert_eq!(d.panes[1].cwd, Path::new("/tmp"));
-        assert_eq!(
-            d.snapshot().panes[0].cwd,
-            Path::new("/tmp"),
-            "the layout saves it absolute"
-        );
+        d.launch_cwd = base.path().to_path_buf();
+        d.add_pane(Kind::Shell, Path::new("sub")).unwrap();
+        d.add_pane(Kind::Shell, Path::new("./sub")).unwrap();
+        assert_eq!(d.panes[0].cwd, folder);
+        assert_eq!(d.panes[1].cwd, folder);
+        assert_eq!(d.snapshot().panes[0].cwd, folder, "the layout saves it absolute");
         assert!(d.add_pane(Kind::Shell, Path::new("no-such-folder")).is_err());
     }
 
@@ -1229,7 +1230,7 @@ mod tests {
     fn focus_wraps_around() {
         let mut d = deck();
         for _ in 0..3 {
-            d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         }
         d.focus_next(1);
         assert_eq!(d.focus, 0);
@@ -1249,7 +1250,7 @@ mod tests {
         let mut d = deck();
         d.on_key(ctrl('b'));
         assert_eq!(d.on_key(key('q')), Action::Quit);
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.on_key(ctrl('b'));
         assert_eq!(d.on_key(key('q')), Action::None);
         assert_eq!(d.mode, Mode::ConfirmQuit);
@@ -1307,8 +1308,8 @@ mod tests {
     #[test]
     fn jumping_with_nobody_waiting_says_so() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.focus_waiting();
         assert_eq!(d.focus, 1);
         assert!(d.current_flash().is_some_and(|f| f.contains("nobody")));
@@ -1318,7 +1319,7 @@ mod tests {
     fn prefix_space_jumps_to_the_pane_that_needs_you() {
         let mut d = deck();
         for _ in 0..3 {
-            d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         }
         d.update = Some(needs_you_update(d.panes[1].id, Utc::now()));
         assert_eq!(d.focus, 2);
@@ -1339,7 +1340,7 @@ mod tests {
         assert!(!d.zoom, "no zoom outside the grid");
         assert!(d.current_flash().is_some_and(|f| f.contains("grid")));
         for _ in 0..3 {
-            d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         }
         d.focus_index(1);
         d.grid = true;
@@ -1377,11 +1378,11 @@ mod tests {
         }
     }
 
-    /// Two shells; the first one exits with code 3 and is focused.
-    fn deck_with_an_exited_shell() -> Deck {
+    /// Two shells, the second one in `other`; the first one exits with code 3 and is focused.
+    fn deck_with_an_exited_shell(other: &TempDir) -> Deck {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, other.path()).unwrap();
         d.focus_index(0);
         d.panes[0].write(b"exit 3\r");
         wait_until("the shell to exit", || d.panes[0].exited());
@@ -1390,24 +1391,25 @@ mod tests {
 
     #[test]
     fn restart_keeps_the_slot() {
-        let mut d = deck_with_an_exited_shell();
+        let other = TempDir::new("other");
+        let mut d = deck_with_an_exited_shell(&other);
         d.panes[0].name = Some("logs".into());
         let old = d.panes[0].id;
         d.on_key(ctrl('b'));
         d.on_key(key('r'));
         assert_eq!(d.panes.len(), 2);
         assert_ne!(d.panes[0].id, old, "a new program gets a new id");
-        assert_eq!(d.panes[0].cwd, Path::new("/tmp"));
+        assert_eq!(d.panes[0].cwd, std::env::temp_dir());
         assert!(!d.panes[0].exited());
         assert_eq!(d.focus, 0);
         assert_eq!(d.panes[0].name.as_deref(), Some("logs"), "the name stays");
-        assert_eq!(d.panes[1].cwd, Path::new("/"), "the other pane is untouched");
+        assert_eq!(d.panes[1].cwd, other.path(), "the other pane is untouched");
     }
 
     #[test]
     fn restart_leaves_a_running_pane_alone() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         let id = d.panes[0].id;
         d.on_key(ctrl('b'));
         d.on_key(key('r'));
@@ -1418,7 +1420,8 @@ mod tests {
 
     #[test]
     fn resume_on_a_shell_is_a_restart() {
-        let mut d = deck_with_an_exited_shell();
+        let other = TempDir::new("other");
+        let mut d = deck_with_an_exited_shell(&other);
         d.panes[0].last_session = Some("abc".into());
         let old = d.panes[0].id;
         d.on_key(ctrl('b'));
@@ -1431,7 +1434,8 @@ mod tests {
 
     #[test]
     fn a_restarted_pane_is_published() {
-        let mut d = deck_with_an_exited_shell();
+        let other = TempDir::new("other");
+        let mut d = deck_with_an_exited_shell(&other);
         let old = d.panes[0].id;
         d.on_key(ctrl('b'));
         d.on_key(key('r'));
@@ -1444,7 +1448,7 @@ mod tests {
     #[test]
     fn rename_sets_and_clears_the_name() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         d.on_key(ctrl('b'));
         d.on_key(key(','));
@@ -1477,7 +1481,7 @@ mod tests {
         assert_eq!(clean_name("   "), None);
         assert_eq!(clean_name(&"a".repeat(40)).map(|n| n.chars().count()), Some(NAME_MAX));
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.mode = Mode::Rename { input: "a".into() };
         d.on_paste("b\nc");
         assert_eq!(
@@ -1529,7 +1533,7 @@ mod tests {
     fn the_ledger_keeps_the_latest_cost_of_each_session() {
         let mut d = deck();
         assert!(d.summary().is_empty());
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         let a = d.panes[0].id;
         d.absorb(costed_update(a, 1.25));
         assert_eq!(d.totals().0, 1.25);
@@ -1546,8 +1550,8 @@ mod tests {
     #[test]
     fn absorbing_a_poll_remembers_the_session() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.panes[0].name = Some("review".into());
         d.absorb(costed_update(d.panes[0].id, 1.0));
         assert_eq!(d.panes[0].last_session.as_deref(), Some("sess-1"));
@@ -1653,7 +1657,7 @@ mod tests {
     fn a_filling_context_warns_once_per_level_and_rearms() {
         let mut d = deck();
         d.bell = true;
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.panes[0].kind = Kind::Claude;
         let id = d.panes[0].id;
 
@@ -1684,7 +1688,7 @@ mod tests {
     #[test]
     fn without_a_bell_a_context_warning_stays_quiet() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.panes[0].kind = Kind::Claude;
         d.absorb(context_update(d.panes[0].id, 190_000));
         assert_eq!(d.log.len(), 1);
@@ -1694,8 +1698,8 @@ mod tests {
     #[test]
     fn the_log_opens_marks_read_and_goes_to_the_pane() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.focus_index(0);
         d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
         d.alert(None, LogLevel::Info, "other".into(), "y".into());
@@ -1742,8 +1746,8 @@ mod tests {
     #[test]
     fn enter_on_the_entry_of_a_closed_pane_stays_put() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
         d.close_focused();
         d.mode = Mode::Log { sel: 0 };
@@ -1762,7 +1766,7 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('i'));
         assert_eq!(d.mode, Mode::Normal);
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.on_key(ctrl('b'));
         d.on_key(key('i'));
         assert_eq!(d.mode, Mode::Inspect);
@@ -1771,21 +1775,10 @@ mod tests {
         assert_eq!(d.panes.len(), 1, "and does nothing else");
     }
 
-    /// A fresh directory under the system temp dir, unique to this process and call; the
-    /// caller removes it.
-    fn scratch(what: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!("stalldeck-{what}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn tab_completes_folders_only() {
-        let d = scratch("complete");
+        let tmp = TempDir::new("complete");
+        let d = tmp.path();
         for sub in ["alpha", "alps", "beta", ".git"] {
             std::fs::create_dir(d.join(sub)).unwrap();
         }
@@ -1796,7 +1789,6 @@ mod tests {
         let dot = complete(&format!("{t}/."));
         let zz = complete(&format!("{t}/zz"));
         let all = complete(&format!("{t}/"));
-        std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(al, (format!("{t}/alp"), vec!["alpha".into(), "alps".into()]));
         assert_eq!(b, (format!("{t}/beta/"), vec![]));
         assert_eq!(dot, (format!("{t}/.git/"), vec![]), "hidden only after a dot");
@@ -1816,7 +1808,8 @@ mod tests {
 
     #[test]
     fn repeated_tab_cycles_through_the_candidates() {
-        let d = scratch("cycle");
+        let tmp = TempDir::new("cycle");
+        let d = tmp.path();
         for sub in ["alpha", "alps"] {
             std::fs::create_dir(d.join(sub)).unwrap();
         }
@@ -1844,7 +1837,6 @@ mod tests {
         let wrapped = input(&deck);
         deck.on_key(key('/'));
         let typed = deck.mode.clone();
-        std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(first, format!("{t}/alp"));
         assert_eq!(second, format!("{t}/alpha"));
         assert_eq!(third, format!("{t}/alps"));
@@ -1881,36 +1873,39 @@ mod tests {
 
     #[test]
     fn arrows_walk_the_recent_directories() {
+        let newest = TempDir::new("newest");
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, newest.path()).unwrap();
         d.mode = new_dir("/x");
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let input = |d: &Deck| match &d.mode {
-            Mode::NewDir { input, .. } => input.clone(),
+            Mode::NewDir { input, .. } => PathBuf::from(input),
             other => panic!("{other:?}"),
         };
         d.on_key(up);
-        assert_eq!(input(&d), "/", "the newest pane first");
+        assert_eq!(input(&d), newest.path(), "the newest pane first");
         d.on_key(up);
-        assert_eq!(input(&d), "/tmp");
+        assert_eq!(input(&d), std::env::temp_dir());
         d.on_key(up);
-        assert_eq!(input(&d), "/tmp", "it stops at the oldest");
+        assert_eq!(input(&d), std::env::temp_dir(), "it stops at the oldest");
         d.on_key(down);
-        assert_eq!(input(&d), "/");
+        assert_eq!(input(&d), newest.path());
     }
 
     #[test]
     fn recent_directories_are_listed_once() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        assert_eq!(d.recent_dirs(), [PathBuf::from("/tmp")]);
-        d.update = Some(needs_you_update(999, Utc::now()));
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        assert_eq!(d.recent_dirs(), [std::env::temp_dir()]);
+        let mut update = needs_you_update(999, Utc::now());
+        update.snapshot.sessions[0].cwd = std::env::temp_dir();
+        d.update = Some(update);
         assert_eq!(
             d.recent_dirs(),
-            [PathBuf::from("/tmp")],
+            [std::env::temp_dir()],
             "a session in the same place too"
         );
     }
@@ -1918,8 +1913,9 @@ mod tests {
     #[test]
     fn a_snapshot_keeps_names_sessions_and_the_view() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("/")).unwrap();
+        let other = TempDir::new("other");
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.add_pane(Kind::Shell, other.path()).unwrap();
         d.panes[0].name = Some("logs".into());
         d.panes[1].last_session = Some("abc".into());
         d.grid = true;
@@ -1928,7 +1924,7 @@ mod tests {
         assert_eq!(l.panes.len(), 2);
         assert_eq!(l.panes[0].name.as_deref(), Some("logs"));
         assert_eq!(l.panes[0].kind, "shell");
-        assert_eq!(l.panes[1].cwd, Path::new("/"));
+        assert_eq!(l.panes[1].cwd, other.path());
         assert_eq!(l.panes[1].session.as_deref(), Some("abc"));
         assert!(l.grid && l.sidebar);
         assert_eq!(l.focus, 1);
@@ -1936,10 +1932,12 @@ mod tests {
 
     #[test]
     fn w_saves_the_layout_under_a_valid_name() {
-        let dir = scratch("save");
+        let tmp = TempDir::new("save");
+        let dir = tmp.path().join("layouts");
+        std::fs::create_dir(&dir).unwrap();
         let mut d = deck();
         d.layouts_dir = Some(dir.clone());
-        d.add_pane(Kind::Shell, Path::new("/tmp")).unwrap();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         d.on_key(ctrl('b'));
         d.on_key(key('w'));
@@ -1967,7 +1965,6 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         let outside = dir.parent().unwrap().join("x.json").exists();
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(saved);
         assert_eq!(flash.as_deref(), Some("layout saved as demo"));
@@ -1997,11 +1994,11 @@ mod tests {
     }
 
     /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
-    fn deck_with_history() -> Deck {
-        let mut d = deck();
+    fn deck_with_history() -> Option<Deck> {
         let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
-        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), script.into()])
-            .unwrap();
+        let (_, args) = testing::script(script, None)?;
+        let mut d = deck();
+        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
         wait_until("the last line", || {
             d.panes[0].frame().is_some_and(|f| {
                 f.lines.iter().any(|r| {
@@ -2013,12 +2010,14 @@ mod tests {
                 })
             })
         });
-        d
+        Some(d)
     }
 
     #[test]
     fn scroll_mode_moves_through_history() {
-        let mut d = deck_with_history();
+        let Some(mut d) = deck_with_history() else {
+            return;
+        };
         let h = d.panes[0].history();
         assert!(h > 100, "{h}");
         let code = |c| KeyEvent::new(c, KeyModifiers::NONE);
@@ -2052,10 +2051,12 @@ mod tests {
     #[test]
     fn new_and_restarted_panes_keep_the_history_size() {
         let lines = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done";
+        let Some((_, args)) = testing::script(lines, None) else {
+            return;
+        };
         let mut d = deck();
         d.history = 100;
-        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), lines.into()])
-            .unwrap();
+        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
         wait_until("the shell to exit", || d.panes[0].exited());
         assert_eq!(d.panes[0].history(), 100);
 
@@ -2069,9 +2070,11 @@ mod tests {
 
     #[test]
     fn a_pane_can_start_with_arguments() {
+        let Some((_, args)) = testing::script("exit 4", Some("exit 4")) else {
+            return;
+        };
         let mut d = deck();
-        d.add_pane_with_args(Kind::Shell, Path::new("/tmp"), &["-c".into(), "exit 4".into()])
-            .unwrap();
+        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
         wait_until("the shell to exit", || d.panes[0].exited());
         assert_eq!(d.panes[0].exit_code(), Some(4));
     }

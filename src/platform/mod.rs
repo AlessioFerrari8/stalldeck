@@ -28,11 +28,185 @@ pub enum Tty {
     Gone,
 }
 
+/// What tests need from the system, so that none of them names one. Integration tests cannot
+/// see this and have their own, in `tests/common`.
+#[cfg(test)]
+pub mod testing {
+    #[cfg(unix)]
+    pub use super::unix::testing::*;
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A directory under the system's temporary one, removed with what is in it on drop.
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        /// An empty one, unique to this process and call; `tag` says whose it is.
+        pub fn new(tag: &str) -> TempDir {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("stalldeck-{tag}-{}-{n}", std::process::id()));
+            // Left over by an earlier process of the same id that did not get to drop it.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("a temporary directory");
+            TempDir(dir)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn temp_dirs_are_unique_exist_and_go_away() {
+            let (a, b) = (TempDir::new("x"), TempDir::new("x"));
+            assert_ne!(a.path(), b.path());
+            assert!(a.path().is_dir() && b.path().is_dir());
+            let gone = a.path().to_path_buf();
+            std::fs::write(gone.join("f"), "").unwrap();
+            drop(a);
+            assert!(!gone.exists());
+        }
+
+        #[test]
+        fn script_gives_the_unix_form_here() {
+            if cfg!(unix) {
+                assert_eq!(shell(), "/bin/sh");
+                let sh = ("/bin/sh".to_string(), vec!["-c".to_string(), "echo a".to_string()]);
+                assert_eq!(script("echo a", Some("echo b")), Some(sh));
+                assert!(script("x", None).is_some());
+                let bash_form = ("/bin/bash".to_string(), vec!["-c".to_string(), "x".to_string()]);
+                assert_eq!(bash("x"), Some(bash_form));
+            }
+        }
+
+        #[test]
+        fn modes_are_set_and_read() {
+            let dir = TempDir::new("modes");
+            let (file, link) = (dir.path().join("f"), dir.path().join("l"));
+            std::fs::write(&file, "").unwrap();
+            set_mode(&file, 0o640).unwrap();
+            assert_eq!(mode_of(&file), Some(0o640));
+            symlink(&file, &link).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    /// What only `src/platform/` may name, put together from pieces so that the list does not
+    /// match itself.
+    fn tokens() -> Vec<String> {
+        let mut tokens = Vec::new();
+        for open in [concat!("cf", "g("), concat!("cf", "g_attr(")] {
+            for what in [concat!("un", "ix"), concat!("win", "dows"), concat!("target", "_os")] {
+                // `cfg(unix)` is closed; `cfg_attr(unix, ..)` and `target_os = ..` go on.
+                let close = if open.ends_with("g(") && !what.starts_with("target") {
+                    ")"
+                } else {
+                    ""
+                };
+                tokens.push(format!("{open}{what}{close}"));
+            }
+        }
+        tokens.extend(
+            [
+                concat!("li", "bc::"),
+                concat!("signal", "_hook"),
+                concat!("windows", "_sys"),
+                concat!("interprocess", "::os"),
+                concat!("std", "::os::"),
+            ]
+            .map(String::from),
+        );
+        tokens
+    }
+
+    /// The numbers (from 1) of the lines of `text` that name one system, in code or comments.
+    fn violations(text: &str) -> Vec<usize> {
+        let tokens = tokens();
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| tokens.iter().any(|t| line.contains(t.as_str())))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    /// The `.rs` files under `dir`, without the directory `skip`.
+    fn sources(dir: &Path, skip: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path != skip {
+                    sources(&path, skip, found);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn violations_finds_each_token() {
+        let flagged = [
+            concat!("#[cf", "g(un", "ix)]"),
+            concat!("#[cf", "g(win", "dows)]"),
+            concat!("#[cf", "g(target", "_os = \"linux\")]"),
+            concat!("#[cf", "g_attr(un", "ix, ignore)]"),
+            concat!("#[cf", "g_attr(win", "dows, ignore)]"),
+            concat!("#[cf", "g_attr(target", "_os = \"macos\", ignore)]"),
+            concat!("let n = li", "bc::poll(p, 1, 0);"),
+            concat!("use signal", "_hook::flag;"),
+            concat!("use windows", "_sys::Win32;"),
+            concat!("use interprocess", "::os::unix;"),
+            concat!("use std", "::os::fd::RawFd;"),
+            concat!("// as li", "bc::select does"),
+        ];
+        for line in flagged {
+            assert_eq!(violations(line), [1], "{line}");
+        }
+        let text = format!("fn a() {{}}\n{}\n\n    /// {}\n", flagged[0], flagged[6]);
+        assert_eq!(violations(&text), [2, 4]);
+        let fine = "#[cfg(test)]\nif cfg!(debug_assertions) {}\nuse std::ffi::OsString;\n// unix, windows, libc";
+        assert_eq!(violations(fine), [0usize; 0]);
+    }
+
+    #[test]
+    fn no_platform_code_outside_the_seam() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = root.join("src");
+        let mut files = Vec::new();
+        sources(&src, &src.join("platform"), &mut files);
+        files.sort();
+        assert!(files.contains(&src.join("lib.rs")), "nothing was scanned: {files:?}");
+        let mut hits = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let name = file.strip_prefix(root).unwrap().display();
+            hits.extend(violations(&text).into_iter().map(|line| format!("{name}:{line}")));
+        }
+        assert!(
+            hits.is_empty(),
+            "only src/platform may name a system:\n{}",
+            hits.join("\n")
+        );
+    }
 
     /// A fake environment holding only `vars`.
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {

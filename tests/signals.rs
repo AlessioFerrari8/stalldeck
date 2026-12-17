@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! A signal that ends the deck must still hand the terminal back, not only a normal quit.
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};

@@ -169,6 +169,48 @@ pub fn register_shutdown(stop: &Arc<AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
+/// The system's side of `platform::testing`.
+#[cfg(test)]
+pub(super) mod testing {
+    use std::fs::{Permissions, metadata, set_permissions};
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    pub fn shell() -> &'static str {
+        "/bin/sh"
+    }
+
+    fn run_by(program: &str, script: &str) -> (String, Vec<String>) {
+        (program.into(), vec!["-c".into(), script.into()])
+    }
+
+    /// The program and arguments that run a test's script: `unix` here, `windows` on Windows,
+    /// where there is `None` for a test that has no twin and so returns early.
+    pub fn script(unix: &str, _windows: Option<&str>) -> Option<(String, Vec<String>)> {
+        Some(run_by(shell(), unix))
+    }
+
+    /// As [`script`], for what only bash does. `None` on Windows.
+    pub fn bash(script: &str) -> Option<(String, Vec<String>)> {
+        Some(run_by("/bin/bash", script))
+    }
+
+    pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    /// A no-op on Windows.
+    pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+        set_permissions(path, Permissions::from_mode(mode))
+    }
+
+    /// The permission bits of `path`. `None` on Windows.
+    pub fn mode_of(path: &Path) -> Option<u32> {
+        metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

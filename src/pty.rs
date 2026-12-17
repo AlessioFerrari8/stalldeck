@@ -388,22 +388,30 @@ fn read_output(mut reader: Box<dyn Read + Send>, emu: &Mutex<Emulator>, input: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing;
     use std::time::{Duration, Instant};
 
-    fn run(script: &str) -> (Pane, Arc<AtomicBool>) {
+    /// A 10x40 pane running `program` in the temporary directory.
+    fn spawn((program, args): (String, Vec<String>)) -> (Pane, Arc<AtomicBool>) {
         let dirty = Arc::new(AtomicBool::new(false));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let pane = Pane::spawn_command(
             1,
             Kind::Shell,
-            "/bin/sh".into(),
-            &["-c", script],
-            Path::new("/tmp"),
+            program,
+            &args,
+            &std::env::temp_dir(),
             (10, 40),
             DEFAULT_HISTORY,
             dirty.clone(),
         )
         .expect("spawn");
         (pane, dirty)
+    }
+
+    /// A pane running a test's script, or `None` where the system has no form of it.
+    fn run(unix: &str, windows: Option<&str>) -> Option<(Pane, Arc<AtomicBool>)> {
+        testing::script(unix, windows).map(spawn)
     }
 
     /// The live screen as text, one line per row.
@@ -533,7 +541,9 @@ mod tests {
 
     #[test]
     fn the_pane_is_exited_only_after_its_output_is_parsed() {
-        let (mut pane, _) = run("printf 'parsed-before-exit'");
+        let Some((mut pane, _)) = run("printf 'parsed-before-exit'", None) else {
+            return;
+        };
         let end = Instant::now() + Duration::from_secs(5);
         while !pane.exited() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
@@ -545,7 +555,9 @@ mod tests {
 
     #[test]
     fn output_reaches_the_screen() {
-        let (mut pane, dirty) = run("echo hello-deck");
+        let Some((mut pane, dirty)) = run("echo hello-deck", Some("echo hello-deck")) else {
+            return;
+        };
         let text = wait_for(&mut pane, "hello-deck");
         assert!(text.contains("hello-deck"), "screen: {text:?}");
         assert!(dirty.load(Ordering::Acquire));
@@ -553,7 +565,9 @@ mod tests {
 
     #[test]
     fn input_is_echoed_by_the_program() {
-        let (mut pane, _) = run("read x; echo got-$x");
+        let Some((mut pane, _)) = run("read x; echo got-$x", None) else {
+            return;
+        };
         pane.write(b"abc\r");
         let text = wait_for(&mut pane, "got-abc");
         assert!(text.contains("got-abc"), "screen: {text:?}");
@@ -561,7 +575,9 @@ mod tests {
 
     #[test]
     fn exit_is_detected() {
-        let (mut pane, _) = run("exit 3");
+        let Some((mut pane, _)) = run("exit 3", Some("exit 3")) else {
+            return;
+        };
         let end = Instant::now() + Duration::from_secs(5);
         // The pty hangs up a moment before the program can be reaped, which is why
         // `exit_code` asks again on each call.
@@ -574,7 +590,9 @@ mod tests {
 
     #[test]
     fn a_program_that_ends_inside_a_sync_update_leaves_its_screen() {
-        let (mut pane, _) = run(r"printf '\033[?2026hlast words'");
+        let Some((mut pane, _)) = run(r"printf '\033[?2026hlast words'", None) else {
+            return;
+        };
         let end = Instant::now() + Duration::from_secs(5);
         while !pane.exited() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
@@ -586,7 +604,9 @@ mod tests {
 
     #[test]
     fn resize_is_seen_by_the_program() {
-        let (mut pane, _) = run("sleep 0.3; stty size");
+        let Some((mut pane, _)) = run("sleep 0.3; stty size", None) else {
+            return;
+        };
         pane.resize(7, 33);
         let text = wait_for(&mut pane, "7 33");
         assert!(text.contains("7 33"), "screen: {text:?}");
@@ -595,7 +615,9 @@ mod tests {
     #[test]
     fn long_line_reflows_on_resize() {
         let line = "A".repeat(70);
-        let (mut pane, _) = run(&format!("printf {line}; sleep 30"));
+        let Some((mut pane, _)) = run(&format!("printf {line}; sleep 30"), None) else {
+            return;
+        };
         wait_for(&mut pane, &"A".repeat(30));
         pane.resize(10, 80);
         let text = screen_text(&mut pane);
@@ -605,7 +627,9 @@ mod tests {
 
     #[test]
     fn a_scrolled_back_view_stays_on_its_text_while_output_comes() {
-        let (mut pane, _) = run("seq -f 'line %g' 50; read x; seq -f 'line %g' 51 55; sleep 30");
+        let Some((mut pane, _)) = run("seq -f 'line %g' 50; read x; seq -f 'line %g' 51 55; sleep 30", None) else {
+            return;
+        };
         wait_for(&mut pane, "line 50");
         let top = |pane: &mut Pane| screen_text(pane).lines().next().unwrap_or_default().to_string();
         pane.scroll = 10;
@@ -626,7 +650,9 @@ mod tests {
 
     #[test]
     fn the_offset_is_clamped_when_the_history_goes_away() {
-        let (mut pane, _) = run(r"seq 200; read x; printf '\033[?1049hfull screen'; sleep 30");
+        let Some((mut pane, _)) = run(r"seq 200; read x; printf '\033[?1049hfull screen'; sleep 30", None) else {
+            return;
+        };
         wait_for(&mut pane, "200");
         pane.scroll = 150;
         pane.frame();
@@ -645,7 +671,9 @@ mod tests {
     #[test]
     fn sync_update_shows_after_the_deadline() {
         // The update is opened and never closed, and no more bytes follow.
-        let (mut pane, _) = run(r"printf '\033[?2026hlate'; sleep 30");
+        let Some((mut pane, _)) = run(r"printf '\033[?2026hlate'; sleep 30", None) else {
+            return;
+        };
         let text = wait_within(&mut pane, "late", Duration::from_secs(1));
         assert!(text.contains("late"), "screen: {text:?}");
     }
@@ -653,21 +681,10 @@ mod tests {
     #[test]
     fn terminal_queries_are_answered() {
         // The program asks for the cursor position and prints what the terminal replies.
-        let dirty = Arc::new(AtomicBool::new(false));
-        let mut pane = Pane::spawn_command(
-            3,
-            Kind::Shell,
-            "/bin/bash".into(),
-            &[
-                "-c",
-                r#"printf '\033[6n'; read -rs -d R reply; printf 'reply=%s' "${reply#*[}""#,
-            ],
-            Path::new("/tmp"),
-            (10, 40),
-            DEFAULT_HISTORY,
-            dirty,
-        )
-        .expect("spawn");
+        let script = r#"printf '\033[6n'; read -rs -d R reply; printf 'reply=%s' "${reply#*[}""#;
+        let Some((mut pane, _)) = testing::bash(script).map(spawn) else {
+            return;
+        };
         let text = wait_for(&mut pane, "reply=1;1");
         assert!(text.contains("reply=1;1"), "screen: {text:?}");
     }
@@ -676,18 +693,9 @@ mod tests {
     fn writing_to_a_program_that_does_not_read_never_blocks() {
         // A big paste into a busy program must not freeze the deck: the call has to return
         // although the pty's input buffer fills up long before the program reads anything.
-        let dirty = Arc::new(AtomicBool::new(false));
-        let mut pane = Pane::spawn_command(
-            77,
-            Kind::Shell,
-            "/bin/sh".into(),
-            &["-c", "exec sleep 30"],
-            Path::new("/tmp"),
-            (10, 40),
-            DEFAULT_HISTORY,
-            dirty,
-        )
-        .expect("spawn");
+        let Some((mut pane, _)) = run("exec sleep 30", Some("ping -n 30 127.0.0.1 >NUL")) else {
+            return;
+        };
         let started = Instant::now();
         pane.write(&"pasted line\r".repeat(20_000).into_bytes());
         assert!(started.elapsed() < Duration::from_secs(1), "write blocked the caller");
@@ -700,7 +708,9 @@ mod tests {
 
     #[test]
     fn queued_input_is_delivered_once_the_program_reads() {
-        let (mut pane, _) = run("sleep 0.3; wc -l");
+        let Some((mut pane, _)) = run("sleep 0.3; wc -l", None) else {
+            return;
+        };
         // More than the pty can hold, followed by Ctrl-D so that wc stops.
         pane.write(&"pasted line\r".repeat(20_000).into_bytes());
         pane.write(&[0x04]);
@@ -729,7 +739,7 @@ mod tests {
             Kind::Claude,
             "/nonexistent/prog".into(),
             &[],
-            Path::new("/tmp"),
+            &std::env::temp_dir(),
             (5, 5),
             DEFAULT_HISTORY,
             dirty,
