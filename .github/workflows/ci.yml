@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: stalldeck
+          persist-credentials: false
+
+      # Cargo.toml depends on ../stalltop. STALLTOP_DEPLOY_KEY is the private
+      # half of a read-only deploy key on that repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AlessioFerrari8/stalltop
+          path: stalltop
+          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+          rustup default stable
+
+      - name: Format
+        run: cargo fmt --check
+        working-directory: stalldeck
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: stalldeck
+
+      - name: Test
+        run: cargo test
+        working-directory: stalldeck
