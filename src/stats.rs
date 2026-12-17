@@ -273,6 +273,18 @@ mod tests {
     }
 
     #[test]
+    fn stalltop_agents_convert_to_ours() {
+        assert_eq!(model::Agent::try_from(Agent::Claude), Ok(model::Agent::Claude));
+        assert_eq!(model::Agent::try_from(Agent::Codex), Ok(model::Agent::Codex));
+        assert_eq!(model::Agent::try_from(Agent::Gemini), Ok(model::Agent::Gemini));
+        assert_eq!(
+            model::Agent::try_from(Agent::Antigravity),
+            Err(Agent::Antigravity),
+            "stalldeck does not run Antigravity"
+        );
+    }
+
+    #[test]
     fn stalltop_sessions_convert_field_by_field() {
         use stalltop::model::{Event, EventKind, TokenUsage};
         let at = |s: &str| s.parse::<chrono::DateTime<Utc>>().unwrap();

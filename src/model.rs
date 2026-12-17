@@ -1,7 +1,8 @@
 //! stalldeck's own view of an agent session: the types the deck, the cards, the inspector and
-//! the costs dialog read, and the small formatting helpers they share. Nothing outside the
-//! stats source names a stalltop type; it converts stalltop's values into these
-//! (the `From` impls in `stats.rs`).
+//! the costs dialog read, and the small formatting helpers they share. Only two modules name
+//! a stalltop type: the stats source, which converts stalltop's values into these (the `From`
+//! impls in `stats.rs`), and the pane matcher (`link.rs`), which reads stalltop's sessions and
+//! process table.
 
 use chrono::{DateTime, Local, Utc};
 use std::collections::{BTreeMap, BTreeSet};
