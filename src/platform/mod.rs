@@ -110,42 +110,79 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    /// What only `src/platform/` may name, put together from pieces so that the list does not
-    /// match itself.
-    fn tokens() -> Vec<String> {
-        let mut tokens = Vec::new();
-        for open in [concat!("cf", "g("), concat!("cf", "g_attr(")] {
-            for what in [concat!("un", "ix"), concat!("win", "dows"), concat!("target", "_os")] {
-                // `cfg(unix)` is closed; `cfg_attr(unix, ..)` and `target_os = ..` go on.
-                let close = if open.ends_with("g(") && !what.starts_with("target") {
-                    ")"
-                } else {
-                    ""
-                };
-                tokens.push(format!("{open}{what}{close}"));
-            }
-        }
-        tokens.extend(
-            [
-                concat!("li", "bc::"),
-                concat!("signal", "_hook"),
-                concat!("windows", "_sys"),
-                concat!("interprocess", "::os"),
-                concat!("std", "::os::"),
-            ]
-            .map(String::from),
-        );
-        tokens
+    /// What only `src/platform/` may name anywhere, put together from pieces so that the list
+    /// does not match itself. The last two are what a grouped `use std::{..}` leaves.
+    fn tokens() -> [&'static str; 7] {
+        [
+            concat!("li", "bc::"),
+            concat!("signal", "_hook"),
+            concat!("windows", "_sys"),
+            concat!("interprocess", "::os"),
+            concat!("std", "::os::"),
+            concat!("os", "::un", "ix"),
+            concat!("os", "::win", "dows"),
+        ]
     }
 
-    /// The numbers (from 1) of the lines of `text` that name one system, in code or comments.
+    /// Whether `c` can be part of an identifier.
+    fn in_word(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// Where, from the start of `inside`, a condition names a system, up to the parenthesis
+    /// that closes it.
+    fn systems_in(inside: &str) -> Vec<usize> {
+        let words = [
+            concat!("un", "ix"),
+            concat!("win", "dows"),
+            concat!("target", "_os"),
+            concat!("target", "_family"),
+        ];
+        let mut depth = 0usize;
+        let end = inside.find(|c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' if depth == 0 => true,
+            ')' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        let inside = &inside[..end.unwrap_or(inside.len())];
+        let mut found = Vec::new();
+        let mut at = 0;
+        for word in inside.split(|c| !in_word(c)) {
+            if words.contains(&word) {
+                found.push(at);
+            }
+            // Every separator is one byte or more; take its real length.
+            at += word.len();
+            at += inside[at..].chars().next().map_or(0, char::len_utf8);
+        }
+        found
+    }
+
+    /// The numbers (from 1) of the lines of `text` that name one system, in code or comments:
+    /// one of the [`tokens`], or a system in the condition of a `cfg`, however it is wrapped.
     fn violations(text: &str) -> Vec<usize> {
-        let tokens = tokens();
-        text.lines()
-            .enumerate()
-            .filter(|(_, line)| tokens.iter().any(|t| line.contains(t.as_str())))
-            .map(|(i, _)| i + 1)
-            .collect()
+        let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+        let mut lines = std::collections::BTreeSet::new();
+        for token in tokens() {
+            lines.extend(text.match_indices(token).map(|(at, _)| line_of(at)));
+        }
+        for open in [concat!("cf", "g("), concat!("cf", "g!("), concat!("cf", "g_attr(")] {
+            for (at, _) in text.match_indices(open) {
+                if text[..at].ends_with(in_word) {
+                    continue;
+                }
+                let start = at + open.len();
+                lines.extend(systems_in(&text[start..]).into_iter().map(|i| line_of(start + i)));
+            }
+        }
+        lines.into_iter().collect()
     }
 
     /// The `.rs` files under `dir`, without the directory `skip`.
@@ -177,13 +214,31 @@ mod tests {
             concat!("use interprocess", "::os::unix;"),
             concat!("use std", "::os::fd::RawFd;"),
             concat!("// as li", "bc::select does"),
+            concat!("if cf", "g!(un", "ix) {"),
+            concat!("if cf", "g!(win", "dows) {"),
+            concat!("if cf", "g!(target", "_os = \"macos\") {"),
+            concat!("#[cf", "g(not(win", "dows))]"),
+            concat!("#[cf", "g(all(un", "ix, test))]"),
+            concat!("#[cf", "g(any(target", "_os = \"linux\", test))]"),
+            concat!("#[cf", "g(target", "_family = \"unix\")]"),
+            concat!("#[cf", "g_attr(not(un", "ix), ignore)]"),
+            concat!("use std::{os", "::un", "ix::fs, path::Path};"),
+            concat!("use std::{io, os", "::win", "dows};"),
         ];
         for line in flagged {
             assert_eq!(violations(line), [1], "{line}");
         }
         let text = format!("fn a() {{}}\n{}\n\n    /// {}\n", flagged[0], flagged[6]);
         assert_eq!(violations(&text), [2, 4]);
-        let fine = "#[cfg(test)]\nif cfg!(debug_assertions) {}\nuse std::ffi::OsString;\n// unix, windows, libc";
+        // As rustfmt wraps a long list: the line reported is the one that names the system.
+        let wrapped = concat!(
+            "#[cf",
+            "g(any(\n    test,\n    all(un",
+            "ix, debug_assertions),\n))]\nfn a() {}"
+        );
+        assert_eq!(violations(wrapped), [3]);
+        let fine = "#[cfg(test)]\nif cfg!(debug_assertions) {}\nuse std::ffi::OsString;\n// unix, windows, libc\n\
+                    #[cfg(all(test, feature = \"unix_like\"))]\nfn windows(unix: u8) {}";
         assert_eq!(violations(fine), [0usize; 0]);
     }
 

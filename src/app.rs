@@ -1912,8 +1912,8 @@ mod tests {
 
     #[test]
     fn a_snapshot_keeps_names_sessions_and_the_view() {
-        let mut d = deck();
         let other = TempDir::new("other");
+        let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.add_pane(Kind::Shell, other.path()).unwrap();
         d.panes[0].name = Some("logs".into());
