@@ -186,9 +186,12 @@ mod tests {
             assert_eq!(wait(&reader, Duration::from_millis(10)), Tty::Quiet, "{name}");
             writer.write_all(b"x").unwrap();
             assert_eq!(wait(&reader, Duration::ZERO), Tty::Input, "{name}");
-            // Taken off the pipe as crossterm would: `select` can only tell a hang-up once
-            // nothing is waiting.
-            reader.read_exact(&mut [0]).unwrap();
+            // `poll` tells a hang-up with a byte still waiting, as v2 checked. `select` can only
+            // tell one once nothing is waiting, so for it the byte is taken off the pipe first,
+            // as crossterm would.
+            if name == "select" {
+                reader.read_exact(&mut [0]).unwrap();
+            }
             drop(writer);
             // Another test's pane may fork between `pipe` and the drop: the child holds a copy
             // of the write end until it execs, and the hang-up shows only once that copy closes.
