@@ -6,6 +6,7 @@ pub mod emu;
 pub mod frame;
 pub mod keys;
 pub mod layout;
+pub mod limits;
 #[cfg(stalltop)]
 pub mod link;
 pub mod model;

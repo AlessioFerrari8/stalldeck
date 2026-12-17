@@ -1,0 +1,5 @@
+//! The limits dock's data (spec §6.5): what the agents report about their own limits.
+
+pub mod snapshot;
+
+pub use snapshot::{AgentLimits, LimitsView, Reading, Shown, Source, Window, age_label, merge, reset_label, view};
