@@ -2,6 +2,7 @@
 
 use crate::emu::Emulator;
 use crate::frame::Frame;
+use crate::platform;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -53,7 +54,7 @@ impl Kind {
     /// Program to start. A shell honours $SHELL.
     pub fn program(self) -> String {
         match self {
-            Kind::Shell => std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+            Kind::Shell => platform::default_shell(&platform::process_env),
             other => other.label().to_string(),
         }
     }

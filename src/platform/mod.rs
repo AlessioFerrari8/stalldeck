@@ -17,6 +17,17 @@ pub fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// What the terminal has for the deck.
+#[derive(Debug, PartialEq)]
+pub enum Tty {
+    /// Bytes to read.
+    Input,
+    /// Nothing within the timeout.
+    Quiet,
+    /// Hung up: the window was closed or the multiplexer killed.
+    Gone,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,8 +13,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use stalltop::model::{Session, Status};
 use stalltop::ui::format as fmt;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -210,7 +208,7 @@ pub struct Deck {
 impl Deck {
     pub fn new(prefix: Prefix, stats: Stats, dirty: Arc<AtomicBool>, launch_cwd: PathBuf) -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let available = Kind::ALL.map(|k| k == Kind::Shell || on_path(&k.program(), &path));
+        let available = Kind::ALL.map(|k| k == Kind::Shell || platform::on_path(&k.program(), &path));
         Self {
             panes: Vec::new(),
             focus: 0,
@@ -1062,19 +1060,6 @@ pub fn next_waiting(cands: &[(usize, u8, Option<DateTime<Utc>>)], focus: usize) 
     next.map(|c| c.0)
 }
 
-/// Whether `program` is an executable file in one of the directories of `path` (a `PATH`
-/// value). A program given with a `/` is checked where it is.
-pub fn on_path(program: &str, path: &OsStr) -> bool {
-    let executable = |p: &Path| {
-        p.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if program.contains('/') {
-        return executable(Path::new(program));
-    }
-    std::env::split_paths(path).any(|dir| executable(&dir.join(program)))
-}
-
 /// A pane name as typed: trimmed and cut to `NAME_MAX` characters; `None` when empty, which
 /// shows the project again.
 pub fn clean_name(s: &str) -> Option<String> {
@@ -1367,24 +1352,6 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('z'));
         assert!(!d.zoom && !d.grid);
-    }
-
-    #[test]
-    fn programs_are_found_on_the_path() {
-        let dir = std::env::temp_dir().join(format!("stalldeck-on-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let agent = dir.join("fakeagent");
-        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
-        let path = std::env::join_paths(["/nonexistent".into(), dir.clone()]).unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let found = on_path("fakeagent", &path);
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let not_executable = on_path("fakeagent", &path);
-        let missing = on_path("otheragent", &path);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(found);
-        assert!(!not_executable);
-        assert!(!missing);
     }
 
     #[test]

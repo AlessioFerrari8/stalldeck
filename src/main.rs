@@ -6,17 +6,14 @@ use crossterm::event::{
     MouseButton, MouseEventKind,
 };
 use crossterm::execute;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use signal_hook::flag;
 use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
 use stalldeck::layout::{self, Layout};
-use stalldeck::platform;
+use stalldeck::platform::{self, Tty, TtyWatch};
 use stalldeck::pty::{DEFAULT_HISTORY, Kind};
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
 use std::io::{IsTerminal, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -187,19 +184,6 @@ fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
     deck.focus_index(focus.unwrap_or(0));
 }
 
-/// Turns true when a signal asks the deck to end. Raw mode hides Ctrl-C from the kernel, so
-/// these come from `kill`, a closing terminal or a shutdown; without a handler they would end
-/// the process with the terminal still in raw mode, on the alternate screen, reporting the mouse.
-/// A second signal ends the process at once, in case the first finds the loop stuck.
-fn stop_on_signals() -> Result<Arc<AtomicBool>> {
-    let stop = Arc::new(AtomicBool::new(false));
-    for sig in [SIGTERM, SIGHUP, SIGINT] {
-        flag::register_conditional_shutdown(sig, 1, stop.clone())?;
-        flag::register(sig, stop.clone())?;
-    }
-    Ok(stop)
-}
-
 /// Panics of threads other than the main one, printed once the terminal is restored.
 static LATE_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -223,7 +207,8 @@ fn main() -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail!("stalldeck needs a terminal");
     }
-    let stop = stop_on_signals().context("cannot listen for signals")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    platform::register_shutdown(&stop).context("cannot listen for signals")?;
 
     let dirty = Arc::new(AtomicBool::new(true));
     let stats = stats::start(
@@ -289,9 +274,8 @@ fn main() -> Result<()> {
     }
     deck.focus_index(if saved.is_some() { focus } else { 0 });
 
-    // The deck's own handle on its terminal, only to notice when it goes away (see `wait_tty`).
-    let tty = std::fs::File::open("/dev/tty").ok();
-    let result = run(&mut terminal, &mut deck, &dirty, &stop, tty.as_ref().map(|t| t.as_fd()));
+    let tty = TtyWatch::open();
+    let result = run(&mut terminal, &mut deck, &dirty, &stop, tty.as_ref());
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
@@ -322,57 +306,16 @@ fn main() -> Result<()> {
     result
 }
 
-/// What the terminal has for the deck.
-#[derive(Debug, PartialEq)]
-enum Tty {
-    /// Bytes to read.
-    Input,
-    /// Nothing within the timeout.
-    Quiet,
-    /// Hung up: the window was closed or the multiplexer killed.
-    Gone,
-}
-
-/// Waits up to `timeout` for the terminal behind `fd`. crossterm cannot be asked this: on a
-/// terminal that hung up, its event reader loops forever on reads that return nothing, so the
-/// deck must find out first and never call it then.
-fn wait_tty(fd: BorrowedFd, timeout: Duration) -> std::io::Result<Tty> {
-    let mut p = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    // SAFETY: one valid `pollfd` that lives across the call, and a count of 1.
-    let n = unsafe { libc::poll(&mut p, 1, ms) };
-    if n < 0 {
-        let e = std::io::Error::last_os_error();
-        // A signal (a resize, or one that ends the deck): the loop looks at it next.
-        return if e.kind() == std::io::ErrorKind::Interrupted {
-            Ok(Tty::Quiet)
-        } else {
-            Err(e)
-        };
-    }
-    Ok(if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-        Tty::Gone
-    } else if p.revents & libc::POLLIN != 0 {
-        Tty::Input
-    } else {
-        Tty::Quiet
-    })
-}
-
-/// The event loop. `tty`, when the deck could open `/dev/tty`, is watched for a hang-up, which
+/// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
 /// ends the loop like `q` does; without it the deck relies on `SIGHUP` alone.
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     deck: &mut Deck,
     dirty: &AtomicBool,
     stop: &AtomicBool,
-    tty: Option<BorrowedFd>,
+    tty: Option<&TtyWatch>,
 ) -> Result<()> {
-    let gone = || tty.is_some_and(|fd| wait_tty(fd, Duration::ZERO).is_ok_and(|t| t == Tty::Gone));
+    let gone = || tty.is_some_and(|tty| platform::tty_state(tty, Duration::ZERO).is_ok_and(|t| t == Tty::Gone));
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -393,7 +336,7 @@ fn run(
             }
         }
         let ready = match tty {
-            Some(fd) => match wait_tty(fd, Duration::from_millis(25))? {
+            Some(tty) => match platform::tty_state(tty, Duration::from_millis(25))? {
                 Tty::Gone => return Ok(()),
                 // crossterm is asked even when the wait saw no input. A resize reaches it as a
                 // wake-up of its own (a signal, which may also have cut the wait short), and its
@@ -558,21 +501,6 @@ mod tests {
         assert_eq!(d.log.len(), 2, "one entry per skipped pane");
         assert!(d.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
         assert!(d.log.iter().any(|e| e.body.contains("/definitely/not/here")));
-    }
-
-    #[test]
-    fn a_hang_up_is_told_apart_from_quiet() {
-        let (reader, mut writer) = std::io::pipe().unwrap();
-        let wait = |t| wait_tty(reader.as_fd(), t).unwrap();
-        assert_eq!(wait(Duration::from_millis(10)), Tty::Quiet);
-        writer.write_all(b"x").unwrap();
-        assert_eq!(wait(Duration::ZERO), Tty::Input);
-        drop(writer);
-        // Another test's pane may fork between `pipe` and the drop: the child holds a copy of
-        // the write end until it execs, and the hang-up shows only once that copy closes.
-        let end = Instant::now() + Duration::from_secs(5);
-        while wait(Duration::from_millis(20)) != Tty::Gone && Instant::now() < end {}
-        assert_eq!(wait(Duration::ZERO), Tty::Gone, "the other end is closed");
     }
 
     #[test]
