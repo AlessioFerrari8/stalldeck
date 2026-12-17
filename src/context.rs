@@ -1,8 +1,8 @@
 //! How full an agent's context window is, and when that deserves a warning. Pure: no drawing
 //! and no state, so the deck and the UI share one answer.
 
+use crate::model::Session;
 use crate::pty::Kind;
-use stalltop::model::Session;
 
 /// From this fraction of the window the deck warns once (level 1)...
 pub const WARN_AT: f64 = 0.85;

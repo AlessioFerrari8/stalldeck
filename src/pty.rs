@@ -2,11 +2,11 @@
 
 use crate::emu::Emulator;
 use crate::frame::Frame;
+use crate::model::Agent;
 use crate::platform;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use stalltop::model::Agent;
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};

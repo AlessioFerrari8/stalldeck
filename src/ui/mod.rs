@@ -6,6 +6,7 @@ pub mod sidebar;
 pub mod theme;
 
 use crate::app::{Deck, Mode};
+use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
@@ -14,8 +15,6 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
-use stalltop::model::{Session, Status};
-use stalltop::ui::format as fmt;
 
 pub const SIDEBAR_W: u16 = 32;
 /// Below this width the sidebar would crowd the panes out.
@@ -262,7 +261,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         .map(|(i, p)| TabInfo {
             number: i + 1,
             mark: "●".into(),
-            name: p.name.clone().unwrap_or_else(|| stalltop::model::project_name(&p.cwd)),
+            name: p.name.clone().unwrap_or_else(|| crate::model::project_name(&p.cwd)),
             focused: i == deck.focus,
         })
         .collect();
@@ -383,7 +382,7 @@ pub fn infos(deck: &mut Deck) -> Vec<Info> {
         .map(|(i, (p, exit_code))| Info {
             number: i + 1,
             kind: p.kind,
-            project: stalltop::model::project_name(&p.cwd),
+            project: crate::model::project_name(&p.cwd),
             name: p.name.clone(),
             window_title: p.title(),
             cwd: tilde(&p.cwd, home.as_deref()),

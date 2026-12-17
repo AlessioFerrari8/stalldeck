@@ -1,0 +1,369 @@
+//! stalldeck's own view of an agent session: the types the deck, the cards, the inspector and
+//! the costs dialog read, and the small formatting helpers they share. Nothing outside the
+//! stats source names a stalltop type; it converts stalltop's values into these
+//! (the `From` impls in `stats.rs`).
+
+use chrono::{DateTime, Local, Utc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Working with nothing written to the transcript for this long reads as quiet.
+pub const QUIET_AFTER_SECS: u64 = 5 * 60;
+
+/// An agent stalldeck can run in a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+impl Agent {
+    /// The name stalltop gives the agent, and the first half of a session's key.
+    pub fn label(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
+        }
+    }
+}
+
+/// Token counters. Gemini "thoughts" are billed as output and are added there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub cache_read: u64,
+}
+
+impl TokenUsage {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_write_5m + self.cache_write_1h + self.cache_read
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    /// Waiting on a human (permission prompt, question, dialog).
+    NeedsYou {
+        what: String,
+        since: DateTime<Utc>,
+    },
+    /// Hit a usage limit. `reset_at` is None when the reset time could not be parsed.
+    RateLimited {
+        kind: String,
+        reset_at: Option<DateTime<Utc>>,
+    },
+    /// Busy. `quiet_secs` = seconds since the transcript last changed.
+    Working {
+        quiet_secs: u64,
+    },
+    Idle,
+    /// Process gone. Kept on screen for a few minutes.
+    Dead {
+        since: DateTime<Utc>,
+    },
+}
+
+impl Status {
+    /// Busy, but nothing written to the transcript for `QUIET_AFTER_SECS`.
+    pub fn is_quiet(&self) -> bool {
+        matches!(self, Status::Working { quiet_secs } if *quiet_secs >= QUIET_AFTER_SECS)
+    }
+
+    /// Sort rank: lower comes first on screen.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Status::NeedsYou { .. } => 0,
+            Status::RateLimited { .. } => 1,
+            Status::Working { .. } if self.is_quiet() => 2,
+            Status::Working { .. } => 3,
+            Status::Idle => 4,
+            Status::Dead { .. } => 5,
+        }
+    }
+
+    /// Short label for the STATUS column.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Status::NeedsYou { .. } => "needs you",
+            Status::RateLimited { .. } => "limited",
+            Status::Working { .. } if self.is_quiet() => "quiet",
+            Status::Working { .. } => "working",
+            Status::Idle => "idle",
+            Status::Dead { .. } => "ended",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Prompt,
+    Tool,
+    Reply,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub at: DateTime<Utc>,
+    pub kind: EventKind,
+    pub text: String,
+}
+
+/// One agent session, as the transcripts describe it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    /// Stable identity across polls: the agent's label and the session id (`claude:<id>`).
+    pub key: String,
+    pub id: String,
+    pub project: String,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub status: Status,
+    pub started_at: DateTime<Utc>,
+    pub last_activity: DateTime<Utc>,
+    pub tokens: TokenUsage,
+    /// None when at least one message used a model with no known price.
+    pub cost_usd: Option<f64>,
+    pub last_tool: Option<String>,
+    /// Tokens in the model's context at the latest message.
+    pub context_tokens: u64,
+    pub tool_counts: BTreeMap<String, u32>,
+    pub files_touched: BTreeSet<PathBuf>,
+    pub recent_events: Vec<Event>,
+    /// Tokens per minute for the last 60 minutes, oldest first.
+    pub tokens_per_minute: Vec<u64>,
+}
+
+impl Session {
+    /// A session of `agent` started at `started_at` in `cwd` that has recorded nothing yet:
+    /// no tokens, no cost, no events, and an hour of empty minutes.
+    pub fn new(agent: Agent, id: &str, cwd: &Path, started_at: DateTime<Utc>, status: Status) -> Session {
+        Session {
+            key: format!("{}:{id}", agent.label()),
+            id: id.to_string(),
+            project: project_name(cwd),
+            cwd: cwd.to_path_buf(),
+            model: None,
+            status,
+            started_at,
+            last_activity: started_at,
+            tokens: TokenUsage::default(),
+            cost_usd: Some(0.0),
+            last_tool: None,
+            context_tokens: 0,
+            tool_counts: BTreeMap::new(),
+            files_touched: BTreeSet::new(),
+            recent_events: Vec::new(),
+            tokens_per_minute: vec![0; 60],
+        }
+    }
+}
+
+/// One poll: when it ran and every session it found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub at: DateTime<Utc>,
+    pub sessions: Vec<Session>,
+}
+
+/// Last path component of a working directory, used as the project name.
+pub fn project_name(cwd: &Path) -> String {
+    cwd.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cwd.to_string_lossy().into_owned())
+}
+
+/// One-line, length-limited version of a text for tables and event lists.
+pub fn clip(s: &str, max: usize) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// 950 -> "950", 41_234 -> "41k", 1_930_000 -> "1.9M".
+pub fn tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+pub fn cost(c: Option<f64>) -> String {
+    c.map(|c| format!("${c:.2}")).unwrap_or_else(|| "?".into())
+}
+
+/// Compact age: "45s", "38m", "1h2m", "2d3h".
+pub fn age(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3_599 => format!("{}m", s / 60),
+        3_600..=86_399 => format!("{}h{}m", s / 3_600, s % 3_600 / 60),
+        _ => format!("{}d{}h", s / 86_400, s % 86_400 / 3_600),
+    }
+}
+
+/// Waiting time with seconds while under an hour: "2m14s".
+pub fn wait(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 3_600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        age(s)
+    }
+}
+
+/// "claude-opus-5-5" -> "opus-5-5".
+/// Model id without what every row would repeat: the `claude-` prefix, a date
+/// snapshot suffix (`-20250929`) and `-preview`.
+pub fn model(m: Option<&str>) -> String {
+    let Some(m) = m else { return "—".into() };
+    let m = m.strip_prefix("claude-").unwrap_or(m);
+    let m = match m.rsplit_once('-') {
+        Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => m,
+    };
+    m.strip_suffix("-preview").unwrap_or(m).to_string()
+}
+
+/// Text for the NEEDS YOU panel and the detail header.
+pub fn status_detail(status: &Status, now: DateTime<Utc>) -> String {
+    match status {
+        Status::NeedsYou { what, since } => format!("{what} · waiting {}", wait((now - *since).num_seconds())),
+        Status::RateLimited {
+            kind,
+            reset_at: Some(r),
+        } if *r > now => format!(
+            "{kind} limit · resets {} (in {})",
+            r.with_timezone(&Local).format("%H:%M"),
+            age((*r - now).num_seconds())
+        ),
+        Status::RateLimited {
+            kind,
+            reset_at: Some(_),
+        } => format!("{kind} limit · reset passed, can resume"),
+        Status::RateLimited { kind, reset_at: None } => format!("{kind} limit · reset time unknown"),
+        Status::Working { quiet_secs } if status.is_quiet() => {
+            format!("working · quiet for {}", age(*quiet_secs as i64))
+        }
+        Status::Working { .. } => "working".into(),
+        Status::Idle => "idle".into(),
+        Status::Dead { since } => format!("ended {} ago", age((now - *since).num_seconds())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(412_345), "412k");
+        assert_eq!(tokens(1_930_000), "1.9M");
+        assert_eq!(cost(Some(1.834)), "$1.83");
+        assert_eq!(cost(None), "?");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(age(45), "45s");
+        assert_eq!(age(38 * 60), "38m");
+        assert_eq!(age(3_720), "1h2m");
+        assert_eq!(age(2 * 86_400 + 3 * 3_600), "2d3h");
+        assert_eq!(wait(134), "2m14s");
+        assert_eq!(age(-5), "0s");
+    }
+
+    #[test]
+    fn details() {
+        let now = utc("2026-09-26T12:00:00Z");
+        let s = Status::RateLimited {
+            kind: "session".into(),
+            reset_at: Some(utc("2026-09-26T13:12:00Z")),
+        };
+        assert!(status_detail(&s, now).ends_with("(in 1h12m)"));
+        let s = Status::RateLimited {
+            kind: "session".into(),
+            reset_at: Some(utc("2026-09-26T11:00:00Z")),
+        };
+        assert_eq!(status_detail(&s, now), "session limit · reset passed, can resume");
+        let s = Status::NeedsYou {
+            what: "permission: Bash".into(),
+            since: utc("2026-09-26T11:57:46Z"),
+        };
+        assert_eq!(status_detail(&s, now), "permission: Bash · waiting 2m14s");
+    }
+
+    #[test]
+    fn model_names() {
+        assert_eq!(model(Some("claude-opus-5-5")), "opus-5-5");
+        assert_eq!(model(Some("gemini-2.5-pro")), "gemini-2.5-pro");
+        assert_eq!(model(Some("claude-sonnet-4-5-20250929")), "sonnet-4-5");
+        assert_eq!(model(Some("gemini-3.1-pro-preview")), "gemini-3.1-pro");
+        assert_eq!(model(None), "—");
+    }
+
+    #[test]
+    fn clip_flattens_and_cuts() {
+        assert_eq!(clip("a\n  b", 10), "a b");
+        assert_eq!(clip("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn project_name_is_the_last_component() {
+        // stalltop tests it through `into_session`: "/p/demo" is project "demo".
+        assert_eq!(project_name(Path::new("/p/demo")), "demo");
+        assert_eq!(project_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn a_long_quiet_spell_ranks_and_reads_as_quiet() {
+        let quiet = Status::Working {
+            quiet_secs: QUIET_AFTER_SECS,
+        };
+        let busy = Status::Working { quiet_secs: 0 };
+        assert!(quiet.is_quiet() && !busy.is_quiet());
+        assert_eq!((quiet.rank(), quiet.label()), (2, "quiet"));
+        assert_eq!((busy.rank(), busy.label()), (3, "working"));
+        assert_eq!(Status::Idle.rank(), 4);
+        assert_eq!(
+            status_detail(&quiet, utc("2026-09-26T12:00:00Z")),
+            "working · quiet for 5m"
+        );
+    }
+
+    #[test]
+    fn a_new_session_has_nothing_recorded_yet() {
+        let at = utc("2026-09-26T12:00:00Z");
+        let s = Session::new(Agent::Gemini, "g1", Path::new("/work/web"), at, Status::Idle);
+        assert_eq!((s.key.as_str(), s.project.as_str()), ("gemini:g1", "web"));
+        assert_eq!((s.last_activity, s.cost_usd, s.tokens.total()), (at, Some(0.0), 0));
+        assert_eq!(s.tokens_per_minute, vec![0; 60]);
+    }
+
+    #[test]
+    fn total_adds_every_counter() {
+        let t = TokenUsage {
+            input: 1,
+            output: 2,
+            cache_write_5m: 3,
+            cache_write_1h: 4,
+            cache_read: 5,
+        };
+        assert_eq!(t.total(), 15);
+    }
+}

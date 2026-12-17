@@ -4,14 +4,13 @@ use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::link::PaneKey;
+use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
 use crate::stats::{Stats, Update};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use stalltop::model::{Session, Status};
-use stalltop::ui::format as fmt;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -435,9 +434,9 @@ impl Deck {
         for (i, s) in linked {
             let pane = &mut self.panes[i];
             pane.last_session = Some(s.id.clone());
-            let first_seen = self.ledger.get(&s.key()).map_or(at, |e| e.first_seen);
+            let first_seen = self.ledger.get(&s.key).map_or(at, |e| e.first_seen);
             self.ledger.insert(
-                s.key(),
+                s.key.clone(),
                 LedgerEntry {
                     kind: pane.kind,
                     project: s.project.clone(),
@@ -460,7 +459,7 @@ impl Deck {
         let Some(frac) = context::fraction(pane.kind, s) else {
             return;
         };
-        let key = s.key();
+        let key = s.key.clone();
         let prev = self.ctx_levels.get(&key).copied().unwrap_or(0);
         let new = context::level(prev, frac);
         self.ctx_levels.insert(key, new);
@@ -478,7 +477,7 @@ impl Deck {
 
     /// The context warning level of `s` as of the last poll (0, 1 or 2).
     pub fn ctx_level(&self, s: &Session) -> u8 {
-        self.ctx_levels.get(&s.key()).copied().unwrap_or(0)
+        self.ctx_levels.get(&s.key).copied().unwrap_or(0)
     }
 
     /// The deck as a layout: each pane's kind, directory, name and last session, plus the
@@ -1262,27 +1261,16 @@ mod tests {
     }
 
     fn needs_you_update(pane_id: u64, since: DateTime<Utc>) -> Update {
-        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, into_session};
+        use crate::model::{Agent, Snapshot};
         let status = Status::NeedsYou {
             what: "Bash: ls".into(),
             since,
         };
-        let s = into_session(
-            Agent::Claude,
-            "abc",
-            Some(1),
-            Path::new("/tmp"),
-            since,
-            status,
-            &Activity::default(),
-            since,
-        );
+        let s = Session::new(Agent::Claude, "abc", Path::new("/tmp"), since, status);
         Update {
             snapshot: Snapshot {
                 at: since,
                 sessions: vec![s],
-                today: DayTotals::default(),
-                providers: vec![],
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],
@@ -1492,37 +1480,23 @@ mod tests {
     }
 
     fn costed_update(pane_id: u64, cost: f64) -> Update {
-        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, TokenUsage, into_session};
+        use crate::model::{Agent, Snapshot, TokenUsage};
         let now = Utc::now();
-        let mut act = Activity {
-            model: Some("claude-opus-5-5".into()),
+        // One message priced at `cost`, just now.
+        let mut s = Session::new(Agent::Claude, "sess-1", Path::new("/tmp/api"), now, Status::Idle);
+        s.model = Some("claude-opus-5-5".into());
+        s.tokens = TokenUsage {
+            input: 1_000,
+            output: 500,
             ..Default::default()
         };
-        act.add_usage(
-            now,
-            &TokenUsage {
-                input: 1_000,
-                output: 500,
-                ..Default::default()
-            },
-            Some(cost),
-        );
-        let s = into_session(
-            Agent::Claude,
-            "sess-1",
-            Some(1),
-            Path::new("/tmp/api"),
-            now,
-            Status::Idle,
-            &act,
-            now,
-        );
+        s.cost_usd = Some(cost);
+        s.context_tokens = 1_000;
+        s.tokens_per_minute[59] = 1_500;
         Update {
             snapshot: Snapshot {
                 at: now,
                 sessions: vec![s],
-                today: DayTotals::default(),
-                providers: vec![],
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],
@@ -1581,13 +1555,11 @@ mod tests {
     }
 
     fn empty_update(alerts: Vec<crate::stats::AlertMsg>) -> Update {
-        use stalltop::model::{DayTotals, Snapshot};
+        use crate::model::Snapshot;
         Update {
             snapshot: Snapshot {
                 at: Utc::now(),
                 sessions: vec![],
-                today: DayTotals::default(),
-                providers: vec![],
             },
             links: std::collections::HashMap::new(),
             alerts,
@@ -1619,34 +1591,23 @@ mod tests {
 
     /// A poll in which pane `pane_id`'s Claude session has `context` tokens in its prompt.
     fn context_update(pane_id: u64, context: u64) -> Update {
-        use stalltop::model::{Activity, Agent, DayTotals, Snapshot, TokenUsage, into_session};
+        use crate::model::{Agent, Snapshot, TokenUsage};
         let now = Utc::now();
-        let mut act = Activity::default();
-        act.add_usage(
-            now,
-            &TokenUsage {
-                input: context,
-                output: 100,
-                ..Default::default()
-            },
-            Some(0.1),
-        );
-        let s = into_session(
-            Agent::Claude,
-            "ctx",
-            Some(1),
-            Path::new("/tmp/api"),
-            now,
-            Status::Working { quiet_secs: 0 },
-            &act,
-            now,
-        );
+        // One message priced at $0.10, just now.
+        let status = Status::Working { quiet_secs: 0 };
+        let mut s = Session::new(Agent::Claude, "ctx", Path::new("/tmp/api"), now, status);
+        s.tokens = TokenUsage {
+            input: context,
+            output: 100,
+            ..Default::default()
+        };
+        s.cost_usd = Some(0.1);
+        s.context_tokens = context;
+        s.tokens_per_minute[59] = context + 100;
         Update {
             snapshot: Snapshot {
                 at: now,
                 sessions: vec![s],
-                today: DayTotals::default(),
-                providers: vec![],
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],

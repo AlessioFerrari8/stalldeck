@@ -7,10 +7,10 @@ use common::TempDir;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use stalldeck::app::{Deck, Prefix};
+use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::pty::Kind;
 use stalldeck::stats::{Options, Update, start};
 use stalldeck::ui;
-use stalltop::model::{Activity, Agent, DayTotals, Snapshot, Status, TokenUsage, into_session};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,36 +47,22 @@ fn screen(deck: &mut Deck, w: u16, h: u16) -> String {
 }
 
 fn session_update(pane_id: u64, status: Status, now: DateTime<Utc>) -> Update {
-    let mut act = Activity {
-        model: Some("claude-opus-5-5".into()),
+    // One message priced at $1.25, just now, with 100k tokens in the prompt.
+    let mut s = Session::new(Agent::Claude, "abc", Path::new("/work/api"), now, status);
+    s.model = Some("claude-opus-5-5".into());
+    s.tokens = TokenUsage {
+        input: 20_000,
+        cache_read: 80_000,
+        output: 500,
         ..Default::default()
     };
-    act.add_usage(
-        now,
-        &TokenUsage {
-            input: 20_000,
-            cache_read: 80_000,
-            output: 500,
-            ..Default::default()
-        },
-        Some(1.25),
-    );
-    let s = into_session(
-        Agent::Claude,
-        "abc",
-        Some(1),
-        Path::new("/work/api"),
-        now,
-        status,
-        &act,
-        now,
-    );
+    s.cost_usd = Some(1.25);
+    s.context_tokens = 100_000;
+    s.tokens_per_minute[59] = 100_500;
     Update {
         snapshot: Snapshot {
             at: now,
             sessions: vec![s],
-            today: DayTotals::default(),
-            providers: vec![],
         },
         links: HashMap::from([(pane_id, 0)]),
         alerts: vec![],
@@ -308,7 +294,7 @@ fn an_exited_pane_says_how_to_restart_it() {
 
 /// A shell labelled as Claude (a test must never start the real one), linked to a session in
 /// /work/api that `edit` can change.
-fn linked_pane(edit: impl FnOnce(&mut stalltop::model::Session)) -> Deck {
+fn linked_pane(edit: impl FnOnce(&mut Session)) -> Deck {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.panes[0].kind = Kind::Claude;

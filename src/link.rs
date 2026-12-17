@@ -3,8 +3,9 @@
 //! A pane runs one agent process; that agent writes a transcript that stalltop turns into a
 //! `Session`. The link is what lets the sidebar show context, tokens and cost for each pane.
 
+use crate::model::Agent;
 use chrono::{DateTime, Duration, Utc};
-use stalltop::model::{Agent, Session, Status};
+use stalltop::model::{Session, Status};
 use stalltop::procfs::ProcessTable;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,7 +35,11 @@ pub fn assign(panes: &[PaneKey], sessions: &[Session], procs: &dyn ProcessTable)
         let hit = sessions
             .iter()
             .enumerate()
-            .filter(|(i, s)| s.agent == agent && !taken.contains(i) && s.pid.is_some_and(|p| family.contains(&p)))
+            .filter(|(i, s)| {
+                Agent::try_from(s.agent) == Ok(agent)
+                    && !taken.contains(i)
+                    && s.pid.is_some_and(|p| family.contains(&p))
+            })
             .max_by_key(|(_, s)| s.started_at)
             .map(|(i, _)| i);
         if let Some(i) = hit {
@@ -55,7 +60,7 @@ pub fn assign(panes: &[PaneKey], sessions: &[Session], procs: &dyn ProcessTable)
             .iter()
             .enumerate()
             .filter(|(i, s)| {
-                s.agent == agent
+                Agent::try_from(s.agent) == Ok(agent)
                     && !taken.contains(i)
                     && s.pid.is_none_or(|p| !is_foreign(p, &all, panes))
                     && s.cwd == pane.cwd
@@ -101,6 +106,7 @@ fn is_foreign(pid: u32, all: &[stalltop::procfs::ProcInfo], panes: &[PaneKey]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stalltop::model::Agent as St;
     use stalltop::procfs::ProcInfo;
 
     struct Procs(Vec<ProcInfo>);
@@ -127,7 +133,7 @@ mod tests {
         DateTime::from_timestamp(1_800_000_000 + sec, 0).unwrap()
     }
 
-    fn session(agent: Agent, id: &str, pid: Option<u32>, cwd: &str, started: i64) -> Session {
+    fn session(agent: St, id: &str, pid: Option<u32>, cwd: &str, started: i64) -> Session {
         stalltop::model::into_session(
             agent,
             id,
@@ -155,8 +161,8 @@ mod tests {
         // pane shell 100 -> node 101 -> claude 102
         let procs = Procs(vec![proc(100, 1), proc(101, 100), proc(102, 101), proc(200, 1)]);
         let sessions = vec![
-            session(Agent::Claude, "outside", Some(200), "/p", 10),
-            session(Agent::Claude, "inside", Some(102), "/p", 10),
+            session(St::Claude, "outside", Some(200), "/p", 10),
+            session(St::Claude, "inside", Some(102), "/p", 10),
         ];
         let panes = [pane(1, Some(Agent::Claude), 100, "/p", 0)];
         assert_eq!(assign(&panes, &sessions, &procs).get(&1), Some(&1));
@@ -166,8 +172,8 @@ mod tests {
     fn two_panes_in_the_same_directory_get_their_own_session() {
         let procs = Procs(vec![proc(100, 1), proc(102, 100), proc(110, 1), proc(112, 110)]);
         let sessions = vec![
-            session(Agent::Claude, "a", Some(102), "/p", 10),
-            session(Agent::Claude, "b", Some(112), "/p", 12),
+            session(St::Claude, "a", Some(102), "/p", 10),
+            session(St::Claude, "b", Some(112), "/p", 12),
         ];
         let panes = [
             pane(1, Some(Agent::Claude), 100, "/p", 0),
@@ -181,9 +187,9 @@ mod tests {
     fn falls_back_to_directory_and_start_time() {
         let procs = Procs(vec![proc(100, 1)]);
         let sessions = vec![
-            session(Agent::Gemini, "old", None, "/p", -500),
-            session(Agent::Gemini, "new", None, "/p", 4),
-            session(Agent::Gemini, "elsewhere", None, "/q", 4),
+            session(St::Gemini, "old", None, "/p", -500),
+            session(St::Gemini, "new", None, "/p", 4),
+            session(St::Gemini, "elsewhere", None, "/q", 4),
         ];
         let panes = [pane(1, Some(Agent::Gemini), 100, "/p", 0)];
         assert_eq!(assign(&panes, &sessions, &procs).get(&1), Some(&1));
@@ -192,7 +198,7 @@ mod tests {
     #[test]
     fn fallback_does_not_steal_a_session_of_another_pane() {
         let procs = Procs(vec![proc(100, 1), proc(110, 1), proc(112, 110)]);
-        let sessions = vec![session(Agent::Claude, "b", Some(112), "/p", 5)];
+        let sessions = vec![session(St::Claude, "b", Some(112), "/p", 5)];
         // Pane 1 has no process-tree match; the only session lives under pane 2.
         let panes = [
             pane(1, Some(Agent::Claude), 100, "/p", 0),
@@ -206,7 +212,7 @@ mod tests {
     #[test]
     fn shells_and_other_agents_never_match() {
         let procs = Procs(vec![proc(100, 1), proc(101, 100)]);
-        let sessions = vec![session(Agent::Codex, "x", Some(101), "/p", 1)];
+        let sessions = vec![session(St::Codex, "x", Some(101), "/p", 1)];
         let panes = [pane(1, None, 100, "/p", 0), pane(2, Some(Agent::Claude), 100, "/p", 0)];
         assert!(assign(&panes, &sessions, &procs).is_empty());
     }

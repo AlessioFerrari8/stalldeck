@@ -1,6 +1,7 @@
 //! The left column: one card per pane with status, context, cost and activity.
 
 use super::{Frames, Info, card_block, theme};
+use crate::model::{self as fmt, EventKind, Status, clip};
 use crate::pty::Kind;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -8,9 +9,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use stalltop::model::{EventKind, Status};
-use stalltop::providers::clip;
-use stalltop::ui::format as fmt;
 
 /// Narrowest and widest context gauge, in cells.
 const GAUGE_MIN: usize = 4;
@@ -344,9 +342,9 @@ fn spark_spans(values: &[u64], width: usize, accent: Color) -> Vec<Span<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Agent, Event, Session, TokenUsage};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use stalltop::model::{Activity, Agent, into_session};
     use std::path::Path;
 
     fn info(kind: Kind, focused: bool) -> Info {
@@ -408,24 +406,14 @@ mod tests {
     #[test]
     fn needs_you_detail_is_not_clipped() {
         let now = Utc::now();
-        let act = Activity {
-            model: Some("claude-opus-5-5".into()),
-            ..Default::default()
-        };
         let mut i = info(Kind::Claude, false);
-        i.session = Some(into_session(
-            Agent::Claude,
-            "abc",
-            Some(1),
-            Path::new("/work/demo"),
-            now,
-            Status::NeedsYou {
-                what: "Bash(npm run build)".into(),
-                since: now,
-            },
-            &act,
-            now,
-        ));
+        let status = Status::NeedsYou {
+            what: "Bash(npm run build)".into(),
+            since: now,
+        };
+        let mut s = Session::new(Agent::Claude, "abc", Path::new("/work/demo"), now, status);
+        s.model = Some("claude-opus-5-5".into());
+        i.session = Some(s);
         let text = draw(&i, 32, 7, false);
         assert!(text.contains("npm run build"), "{text}");
         assert!(text.contains("needs you · waiting"), "{text}");
@@ -445,60 +433,55 @@ mod tests {
         assert!(draw(&shell, 32, 4, false).contains("logs demo"));
     }
 
-    fn claude_info(act: &Activity, status: Status) -> Info {
-        let now = Utc::now();
+    /// A Claude card whose session started five minutes ago, then went through `edit`.
+    fn claude_info(status: Status, edit: impl FnOnce(&mut Session)) -> Info {
+        let started = Utc::now() - chrono::Duration::minutes(5);
+        let mut s = Session::new(Agent::Claude, "abc", Path::new("/work/demo"), started, status);
+        edit(&mut s);
         let mut i = info(Kind::Claude, false);
-        i.session = Some(into_session(
-            Agent::Claude,
-            "abc",
-            Some(1),
-            Path::new("/work/demo"),
-            now - chrono::Duration::minutes(5),
-            status,
-            act,
-            now,
-        ));
+        i.session = Some(s);
         i
     }
 
     #[test]
     fn doing_now_shows_the_latest_tool_or_how_long_it_is_quiet() {
-        use stalltop::model::Event;
         let now = Utc::now();
-        let mut act = Activity::default();
-        act.push_event(Event {
-            at: now,
-            kind: EventKind::Tool,
-            text: "Bash cargo test".into(),
+        let busy = claude_info(Status::Working { quiet_secs: 0 }, |s| {
+            s.last_activity = now;
+            s.recent_events = vec![
+                Event {
+                    at: now,
+                    kind: EventKind::Tool,
+                    text: "Bash cargo test".into(),
+                },
+                Event {
+                    at: now,
+                    kind: EventKind::Reply,
+                    text: "All green.".into(),
+                },
+            ];
         });
-        act.push_event(Event {
-            at: now,
-            kind: EventKind::Reply,
-            text: "All green.".into(),
-        });
-        let text = draw(&claude_info(&act, Status::Working { quiet_secs: 0 }), 32, 7, false);
+        let text = draw(&busy, 32, 7, false);
         assert!(text.contains("$ Bash cargo test"), "{text}");
 
-        let quiet = Activity {
-            last_activity: Some(now - chrono::Duration::minutes(3)),
-            ..Default::default()
-        };
-        let text = draw(&claude_info(&quiet, Status::Idle), 32, 7, false);
+        let quiet = claude_info(Status::Idle, |s| s.last_activity = now - chrono::Duration::minutes(3));
+        let text = draw(&quiet, 32, 7, false);
         assert!(text.contains("idle since 3m"), "{text}");
     }
 
     #[test]
     fn a_context_the_deck_warned_about_is_flagged() {
-        let mut act = Activity::default();
-        act.add_usage(
-            Utc::now(),
-            &stalltop::model::TokenUsage {
+        // One unpriced message of 180k tokens, just now.
+        let mut i = claude_info(Status::Idle, |s| {
+            s.last_activity = Utc::now();
+            s.tokens = TokenUsage {
                 input: 180_000,
                 ..Default::default()
-            },
-            None,
-        );
-        let mut i = claude_info(&act, Status::Idle);
+            };
+            s.cost_usd = None;
+            s.context_tokens = 180_000;
+            s.tokens_per_minute[59] = 180_000;
+        });
         let text = draw(&i, 32, 7, false);
         assert!(text.contains("⚠ 90%"), "the fraction alone is enough: {text}");
         i.ctx_level = 1;

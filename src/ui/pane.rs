@@ -2,14 +2,13 @@
 
 use super::{Info, rounded, theme};
 use crate::frame::{self as screen, Rgbish, Run, Underline};
+use crate::model::{Status, clip};
 use crate::pty::{Kind, Pane};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use stalltop::model::Status;
-use stalltop::providers::clip;
 
 /// Draws the pane and returns where the cursor goes, when it is shown.
 pub fn render(

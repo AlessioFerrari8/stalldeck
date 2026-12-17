@@ -2,9 +2,10 @@
 
 use crate::app::LogLevel;
 use crate::link::{PaneKey, assign};
+use crate::model;
 use chrono::Utc;
 use stalltop::alerts::{Alert, Alerter};
-use stalltop::model::{Session, Snapshot, Status};
+use stalltop::model::{Session, Status};
 use stalltop::notify::Notifier;
 use stalltop::procfs::LinuxProcs;
 use stalltop::providers::{Roots, collect, default_providers};
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 /// One poll of the transcripts.
 pub struct Update {
-    pub snapshot: Snapshot,
+    pub snapshot: model::Snapshot,
     /// pane id -> index into `snapshot.sessions`.
     pub links: HashMap<u64, usize>,
     /// Alerts raised by this poll, in the order stalltop raised them.
@@ -115,7 +116,10 @@ pub fn start(opts: Options, dirty: Arc<AtomicBool>) -> Stats {
                 }
                 if tx
                     .send(Update {
-                        snapshot,
+                        snapshot: model::Snapshot {
+                            at: snapshot.at,
+                            sessions: snapshot.sessions.iter().map(model::Session::from).collect(),
+                        },
                         links,
                         alerts,
                     })
@@ -129,6 +133,91 @@ pub fn start(opts: Options, dirty: Arc<AtomicBool>) -> Stats {
         })
         .ok();
     Stats { rx, panes }
+}
+
+impl TryFrom<stalltop::model::Agent> for model::Agent {
+    /// An agent stalldeck does not run (Antigravity).
+    type Error = stalltop::model::Agent;
+
+    fn try_from(a: stalltop::model::Agent) -> Result<model::Agent, Self::Error> {
+        use stalltop::model::Agent as A;
+        match a {
+            A::Claude => Ok(model::Agent::Claude),
+            A::Codex => Ok(model::Agent::Codex),
+            A::Gemini => Ok(model::Agent::Gemini),
+            other @ A::Antigravity => Err(other),
+        }
+    }
+}
+
+impl From<&Status> for model::Status {
+    fn from(s: &Status) -> model::Status {
+        match s {
+            Status::NeedsYou { what, since } => model::Status::NeedsYou {
+                what: what.clone(),
+                since: *since,
+            },
+            Status::RateLimited { kind, reset_at } => model::Status::RateLimited {
+                kind: kind.clone(),
+                reset_at: *reset_at,
+            },
+            Status::Working { quiet_secs } => model::Status::Working {
+                quiet_secs: *quiet_secs,
+            },
+            Status::Idle => model::Status::Idle,
+            Status::Dead { since } => model::Status::Dead { since: *since },
+        }
+    }
+}
+
+impl From<&stalltop::model::EventKind> for model::EventKind {
+    fn from(k: &stalltop::model::EventKind) -> model::EventKind {
+        use stalltop::model::EventKind as K;
+        match k {
+            K::Prompt => model::EventKind::Prompt,
+            K::Tool => model::EventKind::Tool,
+            K::Reply => model::EventKind::Reply,
+            K::Error => model::EventKind::Error,
+        }
+    }
+}
+
+impl From<&Session> for model::Session {
+    fn from(s: &Session) -> model::Session {
+        let t = &s.tokens;
+        model::Session {
+            key: s.key(),
+            id: s.id.clone(),
+            project: s.project.clone(),
+            cwd: s.cwd.clone(),
+            model: s.model.clone(),
+            status: model::Status::from(&s.status),
+            started_at: s.started_at,
+            last_activity: s.last_activity,
+            tokens: model::TokenUsage {
+                input: t.input,
+                output: t.output,
+                cache_write_5m: t.cache_write_5m,
+                cache_write_1h: t.cache_write_1h,
+                cache_read: t.cache_read,
+            },
+            cost_usd: s.cost_usd,
+            last_tool: s.last_tool.clone(),
+            context_tokens: s.context_tokens,
+            tool_counts: s.tool_counts.clone(),
+            files_touched: s.files_touched.clone(),
+            recent_events: s
+                .recent_events
+                .iter()
+                .map(|e| model::Event {
+                    at: e.at,
+                    kind: model::EventKind::from(&e.kind),
+                    text: e.text.clone(),
+                })
+                .collect(),
+            tokens_per_minute: s.tokens_per_minute.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +270,131 @@ mod tests {
         };
         assert_eq!(pane_for(&unknown, &mine), None);
         assert_eq!(AlertMsg::new(&needs, &mine).level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn stalltop_sessions_convert_field_by_field() {
+        use stalltop::model::{Event, EventKind, TokenUsage};
+        let at = |s: &str| s.parse::<chrono::DateTime<Utc>>().unwrap();
+        let theirs = Session {
+            agent: Agent::Codex,
+            id: "s1".into(),
+            pid: Some(42),
+            project: "api".into(),
+            cwd: "/work/api".into(),
+            title: Some("fix the login".into()),
+            model: Some("gpt-5-codex".into()),
+            status: Status::RateLimited {
+                kind: "5-hour".into(),
+                reset_at: Some(at("2026-09-26T13:00:00Z")),
+            },
+            started_at: at("2026-09-26T11:00:00Z"),
+            last_activity: at("2026-09-26T12:00:00Z"),
+            tokens: TokenUsage {
+                input: 1,
+                output: 2,
+                cache_write_5m: 3,
+                cache_write_1h: 4,
+                cache_read: 5,
+            },
+            cost_usd: Some(1.25),
+            last_tool: Some("Bash: ls".into()),
+            context_tokens: 9_000,
+            tool_counts: [("Bash".to_string(), 3)].into(),
+            files_touched: [PathBuf::from("/work/api/src/main.rs")].into(),
+            recent_events: vec![
+                Event {
+                    at: at("2026-09-26T11:59:00Z"),
+                    kind: EventKind::Tool,
+                    text: "ls".into(),
+                },
+                Event {
+                    at: at("2026-09-26T11:59:30Z"),
+                    kind: EventKind::Error,
+                    text: "boom".into(),
+                },
+            ],
+            tokens_per_minute: vec![0, 7, 3],
+        };
+        let ours = model::Session::from(&theirs);
+        assert_eq!(
+            ours,
+            model::Session {
+                key: "codex:s1".into(),
+                id: "s1".into(),
+                project: "api".into(),
+                cwd: "/work/api".into(),
+                model: Some("gpt-5-codex".into()),
+                status: model::Status::RateLimited {
+                    kind: "5-hour".into(),
+                    reset_at: Some(at("2026-09-26T13:00:00Z")),
+                },
+                started_at: at("2026-09-26T11:00:00Z"),
+                last_activity: at("2026-09-26T12:00:00Z"),
+                tokens: model::TokenUsage {
+                    input: 1,
+                    output: 2,
+                    cache_write_5m: 3,
+                    cache_write_1h: 4,
+                    cache_read: 5,
+                },
+                cost_usd: Some(1.25),
+                last_tool: Some("Bash: ls".into()),
+                context_tokens: 9_000,
+                tool_counts: [("Bash".to_string(), 3)].into(),
+                files_touched: [PathBuf::from("/work/api/src/main.rs")].into(),
+                recent_events: vec![
+                    model::Event {
+                        at: at("2026-09-26T11:59:00Z"),
+                        kind: model::EventKind::Tool,
+                        text: "ls".into(),
+                    },
+                    model::Event {
+                        at: at("2026-09-26T11:59:30Z"),
+                        kind: model::EventKind::Error,
+                        text: "boom".into(),
+                    },
+                ],
+                tokens_per_minute: vec![0, 7, 3],
+            }
+        );
+        // An agent stalldeck does not run keeps its key.
+        let other = Session {
+            agent: Agent::Antigravity,
+            ..theirs.clone()
+        };
+        let ours = model::Session::from(&other);
+        assert_eq!(ours.key, "agy:s1");
+        // Every status and event kind maps to the one of the same name.
+        let since = at("2026-09-26T11:00:00Z");
+        let pairs = [
+            (
+                Status::NeedsYou {
+                    what: "q".into(),
+                    since,
+                },
+                model::Status::NeedsYou {
+                    what: "q".into(),
+                    since,
+                },
+            ),
+            (
+                Status::Working { quiet_secs: 9 },
+                model::Status::Working { quiet_secs: 9 },
+            ),
+            (Status::Idle, model::Status::Idle),
+            (Status::Dead { since }, model::Status::Dead { since }),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(model::Status::from(&a), b);
+        }
+        for (a, b) in [
+            (EventKind::Prompt, model::EventKind::Prompt),
+            (EventKind::Tool, model::EventKind::Tool),
+            (EventKind::Reply, model::EventKind::Reply),
+            (EventKind::Error, model::EventKind::Error),
+        ] {
+            assert_eq!(model::EventKind::from(&a), b);
+        }
     }
 }

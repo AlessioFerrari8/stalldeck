@@ -4,6 +4,7 @@
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
 use crate::app::{Deck, LogLevel, Mode};
+use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
@@ -13,8 +14,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Padding, Paragraph};
-use stalltop::model::{EventKind, Session};
-use stalltop::ui::format as fmt;
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
@@ -196,7 +195,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         Mode::Rename { input } => {
             let Some(pane) = deck.panes.get(deck.focus) else { return };
             let accent = theme::accent(pane.kind);
-            let project = stalltop::model::project_name(&pane.cwd);
+            let project = crate::model::project_name(&pane.cwd);
             let w = 44.min(area.width.saturating_sub(8)).max(26);
             let lines = vec![
                 input_line("name  ", input, w, accent),

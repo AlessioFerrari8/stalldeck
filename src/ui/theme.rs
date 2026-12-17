@@ -4,9 +4,9 @@
 //! converted to what the terminal can show (24-bit, the 256-colour cube, or the 16 named
 //! colours) when the theme is built, so drawing never has to think about it.
 
+use crate::model::Status;
 use crate::pty::Kind;
 use ratatui::style::{Color, Modifier, Style};
-use stalltop::model::Status;
 use std::sync::OnceLock;
 
 /// Kept here so drawing code finds it with the other helpers; it lives in `crate::context`.
