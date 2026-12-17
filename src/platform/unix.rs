@@ -35,6 +35,132 @@ pub fn state_dir(env: Env) -> Option<PathBuf> {
     Some(base.join("stalldeck"))
 }
 
+/// The longest path a Unix socket can be bound at: `sun_path` less its NUL.
+pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// The rule [`runtime_dir_for`] follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum System {
+    Linux,
+    MacOs,
+}
+
+/// The directory of the daemon's socket (spec §4.2, §4.6.1). Never `None` here.
+pub fn runtime_dir(env: Env) -> Option<PathBuf> {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut passes = |dir: &Path| check_private_dir(dir, uid).is_ok();
+    if cfg!(target_os = "macos") {
+        Some(runtime_dir_for(env, System::MacOs, uid, &mut passes, user_cache_dir()))
+    } else {
+        Some(runtime_dir_for(env, System::Linux, uid, &mut passes, None))
+    }
+}
+
+/// The rule itself, with what it asks of the system passed in, so that every case runs here.
+/// `run_user_ok` says whether `/run/user/<uid>` exists and passes [`check_private_dir`]; it is
+/// asked only when the answer matters. `cache_dir` is macOS's user cache directory.
+fn runtime_dir_for(
+    env: Env,
+    system: System,
+    uid: u32,
+    run_user_ok: &mut dyn FnMut(&Path) -> bool,
+    cache_dir: Option<PathBuf>,
+) -> PathBuf {
+    let tmp = PathBuf::from(format!("/tmp/stalldeck-{uid}"));
+    match system {
+        // Not `$TMPDIR`, which the system cleans and a shell may change (spec §4.6.1).
+        System::MacOs => cache_dir
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("stalldeck"))
+            .filter(|dir| dir.join(crate::runtime::SOCKET).as_os_str().len() <= SOCKET_PATH_MAX)
+            .unwrap_or(tmp),
+        System::Linux => {
+            if let Some(dir) = absolute(env, "XDG_RUNTIME_DIR") {
+                return dir.join("stalldeck");
+            }
+            let run_user = PathBuf::from(format!("/run/user/{uid}"));
+            if run_user_ok(&run_user) {
+                run_user.join("stalldeck")
+            } else {
+                tmp
+            }
+        }
+    }
+}
+
+/// macOS's per-user cache directory, from `confstr`.
+#[cfg(target_os = "macos")]
+fn user_cache_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    // SAFETY: a null buffer of length 0 only asks for the size, NUL included.
+    let size = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` writable bytes and lives across the call.
+    let written = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr().cast(), size) };
+    if written == 0 || written > size {
+        return None;
+    }
+    buf.truncate(written - 1);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn user_cache_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Creates `path` with mode `0700` when it is absent, then checks it as spec §4.2 asks: a
+/// directory, not a symlink, owned by this user, mode exactly `0700`. Every refusal names the
+/// path. The parent must exist.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        // The umask may have taken bits away; it cannot have added any.
+        Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot create {}: {e}", path.display()),
+            ));
+        }
+    }
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    check_private_dir(path, unsafe { libc::geteuid() })
+}
+
+/// The checks of [`ensure_private_dir`], without creating anything.
+fn check_private_dir(path: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: String| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {}: {why}", path.display()),
+        ))
+    };
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return refuse("it is a symlink".into());
+    }
+    if !meta.is_dir() {
+        return refuse("it is not a directory".into());
+    }
+    if meta.uid() != uid {
+        return refuse(format!("it is owned by uid {}, not {uid}", meta.uid()));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o700 {
+        return refuse(format!("its mode is {mode:04o}, not 0700"));
+    }
+    Ok(())
+}
+
 /// Why [`config_dir`] found nothing, to finish an error sentence.
 pub fn config_dir_missing() -> &'static str {
     "neither XDG_CONFIG_HOME nor HOME is set"
@@ -245,6 +371,130 @@ mod tests {
                 "{name}: the other end is closed"
             );
         }
+    }
+
+    /// A fake environment holding only `vars`.
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + use<> {
+        let vars: Vec<(String, String)> = vars.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.into())
+    }
+
+    fn linux(e: &dyn Fn(&str) -> Option<std::ffi::OsString>, run_user_ok: bool) -> PathBuf {
+        let mut asked = Vec::new();
+        let dir = runtime_dir_for(
+            e,
+            System::Linux,
+            1000,
+            &mut |p: &Path| {
+                asked.push(p.to_path_buf());
+                run_user_ok
+            },
+            None,
+        );
+        assert!(asked.iter().all(|p| p == Path::new("/run/user/1000")), "{asked:?}");
+        dir
+    }
+
+    fn macos(e: &dyn Fn(&str) -> Option<std::ffi::OsString>, cache: Option<&str>) -> PathBuf {
+        let mut never = |p: &Path| panic!("macOS looked at {}", p.display());
+        runtime_dir_for(e, System::MacOs, 501, &mut never, cache.map(PathBuf::from))
+    }
+
+    #[test]
+    fn dir_prefers_xdg_runtime_dir() {
+        let e = env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(linux(&e, false), PathBuf::from("/run/user/1000/stalldeck"));
+        let e = env(&[("XDG_RUNTIME_DIR", "/elsewhere")]);
+        assert_eq!(linux(&e, true), PathBuf::from("/elsewhere/stalldeck"));
+        for bad in ["", "run/user/1000"] {
+            let e = env(&[("XDG_RUNTIME_DIR", bad)]);
+            assert_eq!(linux(&e, false), PathBuf::from("/tmp/stalldeck-1000"), "{bad:?}");
+            assert_eq!(linux(&e, true), PathBuf::from("/run/user/1000/stalldeck"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn without_xdg_runtime_dir_run_user_comes_before_tmp() {
+        let e = env(&[("TMPDIR", "/var/tmp")]);
+        assert_eq!(linux(&e, true), PathBuf::from("/run/user/1000/stalldeck"));
+        assert_eq!(linux(&e, false), PathBuf::from("/tmp/stalldeck-1000"));
+    }
+
+    #[test]
+    fn macos_dir_is_under_the_user_cache_dir_when_the_socket_path_fits() {
+        let tmp = PathBuf::from("/tmp/stalldeck-501");
+        for e in [
+            env(&[]),
+            env(&[("TMPDIR", "/var/folders/ab/xyz/T/"), ("XDG_RUNTIME_DIR", "/x")]),
+        ] {
+            let cache = Some("/var/folders/ab/xyz/C/");
+            assert_eq!(macos(&e, cache), PathBuf::from("/var/folders/ab/xyz/C/stalldeck"));
+            assert_eq!(macos(&e, None), tmp);
+            assert_eq!(macos(&e, Some("var/folders/ab/xyz/C/")), tmp);
+            assert_eq!(macos(&e, Some("")), tmp);
+        }
+        // `<cache>/stalldeck/sock` exactly at the limit fits; one byte more does not.
+        let e = env(&[]);
+        let tail = "/stalldeck/sock".len();
+        let at_limit = format!("/{}", "c".repeat(SOCKET_PATH_MAX - tail - 1));
+        let over = format!("{at_limit}c");
+        assert_eq!(macos(&e, Some(&at_limit)), PathBuf::from(&at_limit).join("stalldeck"));
+        assert_eq!(macos(&e, Some(&over)), tmp);
+    }
+
+    #[test]
+    fn socket_path_max_is_sun_path_less_its_nul() {
+        // SAFETY: a `sockaddr_un` is plain bytes, for which all zeroes is a value.
+        let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        assert_eq!(SOCKET_PATH_MAX, addr.sun_path.len() - 1);
+    }
+
+    /// A directory of this test's own under the system's temporary one.
+    fn scratch(tag: &str) -> crate::platform::testing::TempDir {
+        crate::platform::testing::TempDir::new(tag)
+    }
+
+    #[test]
+    fn ensure_dir_creates_0700() {
+        let base = scratch("ensure-new");
+        let dir = base.path().join("run");
+        ensure_private_dir(&dir).unwrap();
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+        // A second call finds it and passes.
+        ensure_private_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_refuses_wider_modes() {
+        let base = scratch("ensure-wide");
+        let dir = base.path().join("run");
+        std::fs::create_dir(&dir).unwrap();
+        for mode in [0o755, 0o711, 0o770, 0o500, 0o1700] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = ensure_private_dir(&dir).unwrap_err().to_string();
+            assert!(err.contains(&dir.display().to_string()), "{mode:o}: {err}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_refuses_a_symlink() {
+        let base = scratch("ensure-link");
+        let real = base.path().join("real");
+        ensure_private_dir(&real).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err().to_string();
+        assert!(err.contains(&link.display().to_string()), "{err}");
+        // Nor a file where the directory should be.
+        let file = base.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = ensure_private_dir(&file).unwrap_err().to_string();
+        assert!(err.contains(&file.display().to_string()), "{err}");
     }
 
     #[test]
