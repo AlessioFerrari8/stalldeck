@@ -8,11 +8,10 @@ use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use stalltop::model::Agent;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -160,7 +159,6 @@ impl Pane {
             .map_err(|e| anyhow!("cannot start `{program}`: {e}"))?;
         drop(pair.slave);
         let pid = child.process_id();
-        let watch = watch_fd(pair.master.as_ref())?;
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let (input, queued) = mpsc::channel::<Vec<u8>>();
@@ -189,7 +187,7 @@ impl Pane {
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(watch, reader, &emu, &input, &dirty, &exited))
+            .spawn(move || reader_thread(reader, &emu, &input, &dirty, &exited))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -297,77 +295,17 @@ impl Drop for Pane {
     }
 }
 
-/// A descriptor of the pty master of its own, for the reader thread to `poll(2)`. The master's
-/// descriptor itself cannot be used: the pane closes it when dropped, and its number could
-/// then name another file while the thread still waits on it.
-fn watch_fd(master: &(dyn MasterPty + Send)) -> Result<OwnedFd> {
-    let fd = master.as_raw_fd().context("the pty has no file descriptor")?;
-    // SAFETY: `fd` is open for as long as `master` lives, which spans the call.
-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        return Err(std::io::Error::last_os_error()).context("cannot watch the pty");
-    }
-    // SAFETY: `dup` is a fresh descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
-}
-
-/// What `poll(2)` saw on the pty.
-enum Ready {
-    /// Output to read, or a hang-up or error that the next read reports.
-    Read,
-    /// The synchronized-update deadline passed with nothing to read.
-    Timeout,
-    /// A signal interrupted the wait.
-    Again,
-    /// The descriptor is unusable.
-    Gone,
-}
-
-/// Waits for the pty until `deadline`, or for ever without one.
-fn wait(fd: &OwnedFd, deadline: Option<Instant>) -> Ready {
-    let ms = deadline.map_or(-1, |d| {
-        // Rounded up, so the wait never ends just before the deadline and comes back at once.
-        let left = d.saturating_duration_since(Instant::now());
-        left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
-    });
-    let mut p = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid `pollfd` that lives across the call, and a count of 1.
-    let n = unsafe { libc::poll(&mut p, 1, ms) };
-    if n < 0 {
-        return if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-            Ready::Again
-        } else {
-            Ready::Gone
-        };
-    }
-    if n == 0 {
-        Ready::Timeout
-    } else if p.revents & libc::POLLNVAL != 0 {
-        Ready::Gone
-    } else {
-        // `POLLHUP` and `POLLERR` are read too: the read drains what is left, then returns the
-        // end (EIO once the program's side is closed), so the loop stops instead of polling a
-        // hung-up descriptor again and again.
-        Ready::Read
-    }
-}
-
 /// The reader thread: reads until the program's side of the pty closes, then marks the pane
 /// exited. A panic while reading or parsing ends only this pane, which then shows as exited
 /// like any other, instead of staying "running" with a screen that no longer changes.
 fn reader_thread(
-    watch: OwnedFd,
     reader: Box<dyn Read + Send>,
     emu: &Mutex<Emulator>,
     input: &Sender<Vec<u8>>,
     dirty: &AtomicBool,
     exited: &AtomicBool,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(watch, reader, emu, input, dirty)));
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, emu, input, dirty)));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
     if read.is_ok()
@@ -379,40 +317,66 @@ fn reader_thread(
     dirty.store(true, Ordering::Release);
 }
 
-/// The reader thread's loop, until the program's side of the pty closes. It never writes to
-/// the pty: replies to the program's queries go through the writer's queue, because a write
-/// waits once the program stops reading, and the program's output must keep being drained.
-fn read_output(
-    watch: OwnedFd,
-    mut reader: Box<dyn Read + Send>,
-    emu: &Mutex<Emulator>,
-    input: &Sender<Vec<u8>>,
-    dirty: &AtomicBool,
-) {
-    let mut buf = [0u8; 16 * 1024];
+/// Chunks of output read but not yet parsed. With 16 KiB reads this bounds what a slow parser
+/// holds back from the program to 128 KiB; past it the program waits on its writes, as it would
+/// on a terminal that draws slowly.
+const CHUNKS_IN_FLIGHT: usize = 8;
+
+/// The reader loop, until the program's side of the pty closes. One thread only reads, since a
+/// read may block for ever and not every system can wait on a pty with a timeout (a ConPTY pipe
+/// cannot be polled); this thread waits on what it sends, with the synchronized-update deadline
+/// as the timeout, then parses. It never writes to the pty: replies to the program's queries go
+/// through the writer's queue, because a write waits once the program stops reading, and the
+/// program's output must keep being drained.
+fn read_output(mut reader: Box<dyn Read + Send>, emu: &Mutex<Emulator>, input: &Sender<Vec<u8>>, dirty: &AtomicBool) {
+    let (chunks, output) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
+    // The read thread ends at the end of the output, on a read error, or once this loop is
+    // gone and a send fails. If it panics its sender drops, and the loop ends as at the end.
+    let spawned = std::thread::Builder::new()
+        .name(
+            std::thread::current()
+                .name()
+                .map_or("pty-read".into(), |n| format!("{n}-read")),
+        )
+        .spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        if chunks.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+    if spawned.is_err() {
+        return;
+    }
     loop {
         let Some(deadline) = emu.lock().ok().map(|e| e.sync_deadline()) else {
             return;
         };
-        let replies = match wait(&watch, deadline) {
-            Ready::Gone => return,
-            Ready::Again => continue,
-            Ready::Timeout => {
+        let next = match deadline {
+            Some(d) => output.recv_timeout(d.saturating_duration_since(Instant::now())),
+            None => output.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let replies = match next {
+            Ok(chunk) => {
+                let Ok(mut emu) = emu.lock() else { return };
+                emu.feed(&chunk);
+                emu.take_replies()
+            }
+            Err(RecvTimeoutError::Timeout) => {
                 // A synchronized update the program never ended: show what it holds.
                 let Ok(mut emu) = emu.lock() else { return };
                 emu.flush_sync();
                 emu.take_replies()
             }
-            Ready::Read => match reader.read(&mut buf) {
-                Ok(0) => return,
-                Ok(n) => {
-                    let Ok(mut emu) = emu.lock() else { return };
-                    emu.feed(&buf[..n]);
-                    emu.take_replies()
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return,
-            },
+            Err(RecvTimeoutError::Disconnected) => return,
         };
         for reply in replies {
             let _ = input.send(reply);
@@ -485,13 +449,12 @@ mod tests {
     /// loop did not end.
     fn read_pipe(feed: impl FnOnce(&mut std::io::PipeWriter, &Mutex<Emulator>)) -> Option<Piped> {
         let (reader, mut writer) = std::io::pipe().unwrap();
-        let watch = OwnedFd::from(reader.try_clone().unwrap());
         let emu = Arc::new(Mutex::new(Emulator::new(5, 20, 10)));
         let (input, queued) = mpsc::channel();
         let (done, ended) = mpsc::channel();
         let e = emu.clone();
         std::thread::spawn(move || {
-            read_output(watch, Box::new(reader), &e, &input, &AtomicBool::new(false));
+            read_output(Box::new(reader), &e, &input, &AtomicBool::new(false));
             let _ = done.send(());
         });
         feed(&mut writer, &emu);
@@ -512,13 +475,11 @@ mod tests {
                 panic!("the reader broke");
             }
         }
-        let (watched, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(b"x").unwrap();
         let emu = Mutex::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
         let (dirty, exited) = (AtomicBool::new(false), AtomicBool::new(false));
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(OwnedFd::from(watched), Box::new(Boom), &emu, &input, &dirty, &exited));
+            s.spawn(|| reader_thread(Box::new(Boom), &emu, &input, &dirty, &exited));
         });
         assert!(exited.load(Ordering::Acquire));
         assert!(dirty.load(Ordering::Acquire));
@@ -548,6 +509,38 @@ mod tests {
             assert_eq!(line(emu, 0), "late");
         })
         .expect("the reader ended");
+    }
+
+    #[test]
+    fn output_larger_than_the_channel_is_not_lost() {
+        // A pipe has no line discipline to add the carriage return a pty would.
+        let lines = 2 * 1024 * 1024 / "line 0000000\r\n".len();
+        let (emu, _) = read_pipe(|w, _| {
+            let mut out = Vec::with_capacity(2 * 1024 * 1024 + 64);
+            for n in 0..lines {
+                out.extend_from_slice(format!("line {n:07}\r\n").as_bytes());
+            }
+            out.extend_from_slice(b"the marker");
+            assert!(out.len() > 2 * 1024 * 1024 - 64);
+            w.write_all(&out).unwrap();
+        })
+        .expect("the reader ended");
+        // The screen is 5 rows: the last numbered lines, then the marker on the bottom row.
+        assert_eq!(line(&emu, 4), "the marker");
+        assert_eq!(line(&emu, 3), format!("line {:07}", lines - 1));
+        assert_eq!(line(&emu, 0), format!("line {:07}", lines - 4));
+    }
+
+    #[test]
+    fn the_pane_is_exited_only_after_its_output_is_parsed() {
+        let (mut pane, _) = run("printf 'parsed-before-exit'");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.exited() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pane.exited());
+        let text = screen_text(&mut pane);
+        assert!(text.contains("parsed-before-exit"), "screen: {text:?}");
     }
 
     #[test]
