@@ -1,10 +1,9 @@
 //! Saved layouts: which panes were open, where, under what name, and on which session, so a
-//! deck can be opened again as it was. Plain files, no terminal: `<name>.json` in
-//! `$XDG_CONFIG_HOME/stalldeck/layouts`.
+//! deck can be opened again as it was. Plain files, no terminal: `<name>.json` in the
+//! `layouts` folder of the configuration directory.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36,13 +35,9 @@ pub struct Layout {
     pub sidebar: bool,
 }
 
-/// Where layouts live: `$XDG_CONFIG_HOME/stalldeck/layouts`, else
-/// `$HOME/.config/stalldeck/layouts`. Empty or relative values are ignored, as the XDG spec
-/// asks.
-pub fn dir(env_xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    let config = absolute(env_xdg).or_else(|| absolute(home).map(|h| h.join(".config")))?;
-    Some(config.join("stalldeck").join("layouts"))
+/// Where layouts live, under the deck's configuration directory (`platform::config_dir`).
+pub fn dir(config: &Path) -> PathBuf {
+    config.join("layouts")
 }
 
 /// A name that is safe as a file name: 1 to 64 of `A-Z a-z 0-9 . _ -`, not starting with a
@@ -159,23 +154,8 @@ mod tests {
     }
 
     #[test]
-    fn layouts_live_under_the_config_dir() {
-        let xdg = OsStr::new("/x/config");
-        let home = OsStr::new("/home/u");
-        assert_eq!(
-            dir(Some(xdg), Some(home)),
-            Some(PathBuf::from("/x/config/stalldeck/layouts"))
-        );
-        assert_eq!(
-            dir(None, Some(home)),
-            Some(PathBuf::from("/home/u/.config/stalldeck/layouts"))
-        );
-        assert_eq!(
-            dir(Some(OsStr::new("")), Some(home)),
-            Some(PathBuf::from("/home/u/.config/stalldeck/layouts")),
-            "an empty XDG_CONFIG_HOME is ignored"
-        );
-        assert_eq!(dir(None, None), None);
+    fn layouts_live_in_the_config_dir() {
+        assert_eq!(dir(Path::new("/c/stalldeck")), PathBuf::from("/c/stalldeck/layouts"));
     }
 
     #[test]

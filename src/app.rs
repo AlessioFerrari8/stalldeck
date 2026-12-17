@@ -4,6 +4,7 @@ use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::link::PaneKey;
+use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
 use crate::stats::{Stats, Update};
 use anyhow::{Context, Result, bail};
@@ -508,7 +509,7 @@ impl Deck {
         let dir = self
             .layouts_dir
             .as_deref()
-            .context("no place to save layouts: neither XDG_CONFIG_HOME nor HOME is set")?;
+            .with_context(|| format!("no place to save layouts: {}", platform::config_dir_missing()))?;
         layout::save(dir, name, &self.snapshot())
     }
 
@@ -1141,7 +1142,7 @@ pub fn complete(input: &str) -> (String, Vec<String>) {
 pub fn expand_home(s: &str) -> PathBuf {
     match s.strip_prefix("~") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let home = platform::home_dir(&platform::process_env).unwrap_or_default();
             home.join(rest.trim_start_matches('/'))
         }
         _ => PathBuf::from(s),
@@ -1838,11 +1839,11 @@ mod tests {
 
     #[test]
     fn completion_keeps_the_tilde() {
-        let home = std::env::var("HOME").unwrap();
+        let home = platform::home_dir(&platform::process_env).unwrap();
         let (input, cands) = complete("~/");
         assert!(input.starts_with("~/"), "{input}");
         assert!(cands.iter().all(|c| !c.contains('/')), "{cands:?}");
-        assert!(Path::new(&home).is_dir());
+        assert!(home.is_dir());
         assert_eq!(complete("~"), ("~/".into(), vec![]));
     }
 
@@ -2110,7 +2111,7 @@ mod tests {
 
     #[test]
     fn home_is_expanded() {
-        let home = std::env::var("HOME").unwrap();
+        let home = platform::home_dir(&platform::process_env).unwrap();
         assert_eq!(expand_home("~"), PathBuf::from(&home));
         assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
         assert_eq!(expand_home("/a"), PathBuf::from("/a"));

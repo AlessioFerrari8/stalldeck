@@ -6,6 +6,7 @@ pub mod sidebar;
 pub mod theme;
 
 use crate::app::{Deck, Mode};
+use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
@@ -369,7 +370,7 @@ impl Info {
 }
 
 pub fn infos(deck: &mut Deck) -> Vec<Info> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = platform::home_dir(&platform::process_env);
     let codes: Vec<Option<u32>> = deck
         .panes
         .iter_mut()

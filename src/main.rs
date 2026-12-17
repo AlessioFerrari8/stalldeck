@@ -10,6 +10,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
 use stalldeck::layout::{self, Layout};
+use stalldeck::platform;
 use stalldeck::pty::{DEFAULT_HISTORY, Kind};
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
@@ -208,16 +209,13 @@ fn main() -> Result<()> {
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let specs: Vec<_> = args.specs.iter().map(|s| parse_spec(s, &cwd)).collect::<Result<_>>()?;
-    let layouts_dir = layout::dir(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    );
+    let layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
     // Read before the screen changes, so a bad name is a plain error.
     let saved = match args.layout.as_deref().or(args.last.then_some(layout::LAST)) {
         Some(name) => {
             let dir = layouts_dir
                 .as_deref()
-                .context("cannot find layouts: neither XDG_CONFIG_HOME nor HOME is set")?;
+                .with_context(|| format!("cannot find layouts: {}", platform::config_dir_missing()))?;
             Some((name.to_string(), layout::load(dir, name)?))
         }
         None => None,
@@ -475,7 +473,7 @@ mod tests {
     #[test]
     fn specs_take_a_directory_and_a_name() {
         let cwd = Path::new("/work");
-        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let home = platform::home_dir(&platform::process_env).unwrap();
         let spec = |s: &str| parse_spec(s, cwd).unwrap();
         assert_eq!(
             spec("claude:~/api=review"),

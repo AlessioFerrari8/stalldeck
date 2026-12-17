@@ -4,6 +4,7 @@
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
 use crate::app::{Deck, LogLevel, Mode};
+use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
@@ -152,7 +153,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         } => {
             let w = 60.min(area.width.saturating_sub(8)).max(26);
             let mut lines = vec![input_line("start in  ", input, w, theme::accent(*kind))];
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = platform::home_dir(&platform::process_env);
             // What Tab or ↑↓ offered; before either, the recent directories ↑ would give.
             let (heading, shown, sel) = if cands.is_empty() {
                 let recent: Vec<String> = deck
@@ -217,11 +218,11 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         }
         Mode::SaveLayout { input } => {
             let w = 52.min(area.width.saturating_sub(8)).max(26);
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = platform::home_dir(&platform::process_env);
             let place = match &deck.layouts_dir {
                 // The end of a long path says more than its start.
                 Some(d) => format!("in {}", clip_start(&super::tilde(d, home.as_deref()), w as usize - 3)),
-                None => "nowhere: neither XDG_CONFIG_HOME nor HOME is set".into(),
+                None => format!("nowhere: {}", platform::config_dir_missing()),
             };
             let name = if input.trim().is_empty() { "NAME" } else { input.trim() };
             let lines = vec![
@@ -792,7 +793,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
 pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
     let t = theme::t();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = platform::home_dir(&platform::process_env);
     let place = super::tilde(&deck.launch_cwd, home.as_deref());
     let mut lines = vec![
         Line::from(Span::styled("◆ stalldeck", Style::new().fg(t.brand).bold())),

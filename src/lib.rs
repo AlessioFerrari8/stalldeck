@@ -7,6 +7,7 @@ pub mod frame;
 pub mod keys;
 pub mod layout;
 pub mod link;
+pub mod platform;
 pub mod pty;
 pub mod stats;
 pub mod ui;
