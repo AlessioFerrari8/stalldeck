@@ -129,15 +129,17 @@ mod tests {
         c.is_alphanumeric() || c == '_'
     }
 
-    /// Where, from the start of `inside`, a condition names a system, up to the parenthesis
-    /// that closes it.
-    fn systems_in(inside: &str) -> Vec<usize> {
-        let words = [
-            concat!("un", "ix"),
-            concat!("win", "dows"),
-            concat!("target", "_os"),
-            concat!("target", "_family"),
-        ];
+    /// The words of a `cfg` condition that name a system.
+    const SYSTEMS: [&str; 4] = [
+        concat!("un", "ix"),
+        concat!("win", "dows"),
+        concat!("target", "_os"),
+        concat!("target", "_family"),
+    ];
+
+    /// Where, from the start of `inside`, a condition names one of `words`, up to the
+    /// parenthesis that closes it.
+    fn words_in(inside: &str, words: &[&str]) -> Vec<usize> {
         let mut depth = 0usize;
         let end = inside.find(|c| match c {
             '(' => {
@@ -179,7 +181,11 @@ mod tests {
                     continue;
                 }
                 let start = at + open.len();
-                lines.extend(systems_in(&text[start..]).into_iter().map(|i| line_of(start + i)));
+                lines.extend(
+                    words_in(&text[start..], &SYSTEMS)
+                        .into_iter()
+                        .map(|i| line_of(start + i)),
+                );
             }
         }
         lines.into_iter().collect()
@@ -261,6 +267,89 @@ mod tests {
             "only src/platform may name a system:\n{}",
             hits.join("\n")
         );
+    }
+
+    /// Where code may be built only with stalltop (spec §4.6.8): the stats source, the pane
+    /// matcher, the stalltop parts of the limits dock, phase 5's usage, and the `mod` lines
+    /// that declare them. Several do not exist yet.
+    const STALLTOP_MODULES: [&str; 8] = [
+        "src/lib.rs",
+        "src/stats.rs",
+        "src/link.rs",
+        "src/limits/mod.rs",
+        "src/limits/codex.rs",
+        "src/limits/banner.rs",
+        "src/limits/collect.rs",
+        "src/usage/",
+    ];
+
+    /// The numbers (from 1) of the lines of `text` that put code behind stalltop: the word in
+    /// the condition of a `cfg`, however it is wrapped.
+    fn stalltop_cfgs(text: &str) -> Vec<usize> {
+        let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+        let mut lines = std::collections::BTreeSet::new();
+        for open in [concat!("cf", "g("), concat!("cf", "g!("), concat!("cf", "g_attr(")] {
+            for (at, _) in text.match_indices(open) {
+                if text[..at].ends_with(in_word) {
+                    continue;
+                }
+                let start = at + open.len();
+                let found = words_in(&text[start..], &[concat!("stall", "top")]);
+                lines.extend(found.into_iter().map(|i| line_of(start + i)));
+            }
+        }
+        lines.into_iter().collect()
+    }
+
+    #[test]
+    fn stalltop_cfgs_finds_each_form() {
+        let flagged = [
+            concat!("#[cf", "g(stall", "top)]"),
+            concat!("#[cf", "g(not(stall", "top))]"),
+            concat!("#[cf", "g(all(test, stall", "top))]"),
+            concat!("#[cf", "g_attr(stall", "top, ignore)]"),
+            concat!("if cf", "g!(stall", "top) {"),
+        ];
+        for line in flagged {
+            assert_eq!(stalltop_cfgs(line), [1], "{line}");
+        }
+        let wrapped = concat!("#[cf", "g(any(\n    test,\n    stall", "top,\n))]\nfn a() {}");
+        assert_eq!(stalltop_cfgs(wrapped), [3]);
+        let fine = "#[cfg(test)]\n// stalltop is optional\nuse crate::model;\n#[cfg(feature = \"stalltop_x\")]";
+        assert_eq!(stalltop_cfgs(fine), [0usize; 0]);
+    }
+
+    #[test]
+    fn stalltop_cfg_only_in_its_modules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = root.join("src");
+        let mut files = Vec::new();
+        // The platform directory too: nothing there depends on stalltop.
+        sources(&src, Path::new(""), &mut files);
+        files.sort();
+        assert!(files.contains(&src.join("stats.rs")), "nothing was scanned: {files:?}");
+        let mut hits = Vec::new();
+        for file in files {
+            let name = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            if STALLTOP_MODULES
+                .iter()
+                .any(|m| name == *m || (m.ends_with('/') && name.starts_with(m)))
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            hits.extend(stalltop_cfgs(&text).into_iter().map(|line| format!("{name}:{line}")));
+        }
+        assert!(
+            hits.is_empty(),
+            "only the modules of spec §4.6.8 may depend on stalltop:\n{}",
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_process_table_only_on_linux() {
+        assert_eq!(has_process_table(), cfg!(target_os = "linux"));
     }
 
     /// A fake environment holding only `vars`.

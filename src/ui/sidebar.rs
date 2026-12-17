@@ -1,4 +1,5 @@
-//! The left column: one card per pane with status, context, cost and activity.
+//! The left column: one card per pane with status, context, cost and activity, and a note at
+//! the bottom when the stats source has no process data.
 
 use super::{Frames, Info, card_block, theme};
 use crate::model::{self as fmt, EventKind, Status, clip};
@@ -17,15 +18,22 @@ const GAUGE_MAX: usize = 22;
 const SPARK_MAX: usize = 12;
 /// Room the sparkline must have before it gets its `tok/m` caption.
 const SPARK_CAPTION_ROOM: usize = 18;
+/// What the last row says when no pane can be tied to its session (spec §4.6.8).
+pub const NO_PROCESS_DATA: &str = "no process data on this system";
 
 pub fn render(f: &mut Frame, _area: Rect, frames: &Frames, infos: &[Info], now: DateTime<Utc>, tick: u64) {
     for (i, rect, compact) in &frames.cards {
         card(f, *rect, &infos[*i], *compact, now, tick);
     }
+    if let Some(n) = frames.note {
+        let text = format!(" {}", clip(NO_PROCESS_DATA, (n.width as usize).saturating_sub(1)));
+        f.render_widget(Paragraph::new(Span::styled(text, theme::faint())), n);
+    }
     if let Some(s) = frames.sidebar {
         let shown = frames.cards.len();
         if shown < infos.len() {
-            let y = s.y + s.height.saturating_sub(1);
+            // The row above the note, when there is one.
+            let y = s.y + s.height.saturating_sub(1 + u16::from(frames.note.is_some()));
             let more = format!(" +{} more", infos.len() - shown);
             f.render_widget(
                 Paragraph::new(Span::styled(more, theme::muted())),

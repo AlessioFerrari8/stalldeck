@@ -74,6 +74,9 @@ pub struct Frames {
     pub header: Rect,
     pub footer: Rect,
     pub sidebar: Option<Rect>,
+    /// The last row of the sidebar, kept for `no process data on this system` when the stats
+    /// source has none.
+    pub note: Option<Rect>,
     /// Sidebar cards: (pane index, rect, compact).
     pub cards: Vec<(usize, Rect, bool)>,
     /// Visible panes: (pane index, rect including the border).
@@ -241,7 +244,22 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
     };
 
     let n = deck.panes.len();
-    let cards = match sidebar {
+    let (stack, note) = match sidebar {
+        Some(s) if !deck.has_process_data() && s.height > 1 => {
+            let stack = Rect {
+                height: s.height - 1,
+                ..s
+            };
+            let note = Rect {
+                y: s.y + s.height - 1,
+                height: 1,
+                ..s
+            };
+            (Some(stack), Some(note))
+        }
+        other => (other, None),
+    };
+    let cards = match stack {
         Some(s) => cards(s, &deck.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
         None => Vec::new(),
     };
@@ -275,6 +293,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         header,
         footer,
         sidebar,
+        note,
         cards,
         panes,
         tabs,

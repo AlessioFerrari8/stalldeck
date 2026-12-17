@@ -9,7 +9,7 @@ use ratatui::backend::TestBackend;
 use stalldeck::app::{Deck, Prefix};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::pty::Kind;
-use stalldeck::stats::{Options, Update, start};
+use stalldeck::stats::{NullStats, Options, Update, start, start_with};
 use stalldeck::ui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -441,4 +441,58 @@ fn scrollback_note_shows_lines_up() {
     let text = screen(&mut d, 120, 30);
     assert!(text.contains(&format!("scrollback · {h} lines up")), "{text}");
     assert!(text.contains("line 0 "), "the oldest row is on top: {text}");
+}
+
+/// A deck on `NullStats`, as on a system without stalltop or without a process table.
+fn deck_without_process_data() -> Deck {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let stats = start_with(Box::new(NullStats), Duration::from_secs(3600), dirty.clone());
+    Deck::new(Prefix(']'), stats, dirty, std::env::temp_dir())
+}
+
+/// Draws `deck` until `ready` holds for the screen, for up to 15 seconds: the user's
+/// interactive `$SHELL` can take that long to start on a loaded machine.
+fn screen_once(deck: &mut Deck, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> bool) -> String {
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        deck.poll_stats();
+        let text = screen(deck, w, h);
+        if ready(deck, &text) || std::time::Instant::now() >= end {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn without_process_data_the_sidebar_says_so() {
+    let mut d = deck_without_process_data();
+    assert!(!d.has_process_data());
+    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    let sidebar = |text: &str| -> String {
+        text.lines()
+            .map(|l| l.chars().take(32).collect::<String>() + "\n")
+            .collect()
+    };
+    let text = screen_once(&mut d, 120, 30, |d, _| d.update.is_some());
+    assert!(d.update.is_some(), "NullStats still sends its empty polls");
+    let side = sidebar(&text);
+    assert!(side.contains("no process data on this system"), "{text}");
+    assert!(side.contains("1 shell") && side.contains("running"), "{side}");
+    assert!(side.contains(&project()), "the card shows where it runs: {side}");
+    // The first frame gave the pane its rect. The title is set last: the user's prompt could
+    // set its own, but there is no prompt after `exit`.
+    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
+    let pane = frames.panes[0].1;
+    let size = format!("{} {}", pane.height - 2, pane.width - 2);
+    d.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r");
+    let text = screen_once(&mut d, 120, 30, |d, _| d.panes[0].exited());
+    let side = sidebar(&text);
+    assert!(text.contains(&size), "the pane has the size of its rect: {text}");
+    assert!(side.contains("exited (code 3)"), "{side}");
+    assert!(side.contains("degraded-title"), "the card shows the title: {side}");
+    assert!(side.contains("no process data on this system"), "{side}");
+    d.mode = stalldeck::app::Mode::Inspect;
+    let text = screen(&mut d, 160, 45);
+    assert!(text.contains("cwd") && text.contains("exited, code 3"), "{text}");
 }

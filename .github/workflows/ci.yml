@@ -45,3 +45,41 @@ jobs:
       - name: Test
         run: cargo test
         working-directory: stalldeck
+
+  # The build Windows gets (spec §4.6.8): stalltop off, `NullStats`, the degraded sidebar.
+  # Cargo still reads ../stalltop to resolve the optional dependency, so it is checked out.
+  without-stalltop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: stalldeck
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AlessioFerrari8/stalltop
+          path: stalltop
+          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy
+          rustup default stable
+
+      - name: stalltop is not built
+        run: |
+          if cargo tree --no-default-features --prefix none | grep '^stalltop '; then
+            echo "stalltop is in the build without default features"
+            exit 1
+          fi
+        working-directory: stalldeck
+
+      - name: Clippy
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        working-directory: stalldeck
+
+      - name: Test
+        run: cargo test --no-default-features
+        working-directory: stalldeck

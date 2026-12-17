@@ -10,7 +10,6 @@ keywords = ["claude-code", "gemini-cli", "codex", "tui", "agents"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-stalltop = { path = "../stalltop" }
 anyhow = "1.0.104"
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env"] }
@@ -23,3 +22,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 unicode-width = "0.2"
+
+# stalltop reads /proc and does not compile on Windows (spec §4.6.8). build.rs turns on
+# `cfg(stalltop)` only where it is built; without it the deck runs on `NullStats`.
+[target.'cfg(unix)'.dependencies]
+stalltop = { path = "../stalltop", optional = true }
+
+[features]
+default = ["stalltop"]
+stalltop = ["dep:stalltop"]

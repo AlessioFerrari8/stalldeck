@@ -4,24 +4,14 @@
 //! `Session`. The link is what lets the sidebar show context, tokens and cost for each pane.
 
 use crate::model::Agent;
-use chrono::{DateTime, Duration, Utc};
+use crate::stats::PaneInfo;
+use chrono::Duration;
 use stalltop::model::{Session, Status};
 use stalltop::procfs::ProcessTable;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-
-/// What the matcher needs to know about a pane.
-#[derive(Debug, Clone)]
-pub struct PaneKey {
-    pub id: u64,
-    pub agent: Option<Agent>,
-    pub pid: Option<u32>,
-    pub cwd: PathBuf,
-    pub spawned_at: DateTime<Utc>,
-}
 
 /// `pane id -> index into sessions`.
-pub fn assign(panes: &[PaneKey], sessions: &[Session], procs: &dyn ProcessTable) -> HashMap<u64, usize> {
+pub fn assign(panes: &[PaneInfo], sessions: &[Session], procs: &dyn ProcessTable) -> HashMap<u64, usize> {
     let mut out: HashMap<u64, usize> = HashMap::new();
     let mut taken: HashSet<usize> = HashSet::new();
     let all = procs.all();
@@ -96,7 +86,7 @@ pub fn descendants(root: u32, all: &[stalltop::procfs::ProcInfo]) -> HashSet<u32
 
 /// True when the process belongs to some other pane than the one being matched
 /// (so a fallback match must not steal it).
-fn is_foreign(pid: u32, all: &[stalltop::procfs::ProcInfo], panes: &[PaneKey]) -> bool {
+fn is_foreign(pid: u32, all: &[stalltop::procfs::ProcInfo], panes: &[PaneInfo]) -> bool {
     panes
         .iter()
         .filter_map(|p| p.pid)
@@ -106,8 +96,10 @@ fn is_foreign(pid: u32, all: &[stalltop::procfs::ProcInfo], panes: &[PaneKey]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Utc};
     use stalltop::model::Agent as St;
     use stalltop::procfs::ProcInfo;
+    use std::path::PathBuf;
 
     struct Procs(Vec<ProcInfo>);
     impl ProcessTable for Procs {
@@ -146,8 +138,8 @@ mod tests {
         )
     }
 
-    fn pane(id: u64, agent: Option<Agent>, pid: u32, cwd: &str, spawned: i64) -> PaneKey {
-        PaneKey {
+    fn pane(id: u64, agent: Option<Agent>, pid: u32, cwd: &str, spawned: i64) -> PaneInfo {
+        PaneInfo {
             id,
             agent,
             pid: Some(pid),

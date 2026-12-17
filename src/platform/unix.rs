@@ -89,6 +89,12 @@ fn runtime_dir_for(
     }
 }
 
+/// Whether stalltop can see this system's processes: it reads `/proc`, which Linux has and
+/// macOS does not. Without it no pane can be tied to its session (spec §4.6.8).
+pub fn has_process_table() -> bool {
+    cfg!(target_os = "linux")
+}
+
 /// macOS's per-user cache directory, from `confstr`.
 #[cfg(target_os = "macos")]
 fn user_cache_dir() -> Option<PathBuf> {

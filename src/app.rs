@@ -3,11 +3,10 @@
 use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
-use crate::link::PaneKey;
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
-use crate::stats::{Stats, Update};
+use crate::stats::{PaneInfo, Stats, Update};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -384,10 +383,10 @@ impl Deck {
     }
 
     fn publish_panes(&self) {
-        let keys: Vec<PaneKey> = self
+        let keys: Vec<PaneInfo> = self
             .panes
             .iter()
-            .map(|p| PaneKey {
+            .map(|p| PaneInfo {
                 id: p.id,
                 agent: p.kind.agent(),
                 pid: p.pid,
@@ -398,6 +397,12 @@ impl Deck {
         if let Ok(mut shared) = self.stats.panes.lock() {
             *shared = keys;
         }
+    }
+
+    /// Whether the stats source can tie a pane to its session; when it cannot, no card ever
+    /// gets session data and the sidebar says so.
+    pub fn has_process_data(&self) -> bool {
+        self.stats.process_data
     }
 
     /// Takes the newest poll, if any. Returns true when something changed.
