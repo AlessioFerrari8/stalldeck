@@ -313,6 +313,40 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// The bytes of `path` when it is a regular file of at most `cap` bytes, else `None`: a
+/// symlink, a FIFO, a device or a larger file count as absent. It is opened without following
+/// a symlink and without blocking, and read through a cap, so a file swapped after the check
+/// can neither block nor fill memory (spec §6.5.5).
+pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let regular_within = |meta: &std::fs::Metadata| meta.file_type().is_file() && meta.len() <= cap;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if regular_within(&meta) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        // Removed, or swapped for a symlink (`ELOOP`), since the check.
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Swapped for something else since the check: what was opened is what counts.
+    if !regular_within(&file.metadata()?) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    // Grown past the cap since the check.
+    Ok((bytes.len() as u64 <= cap).then_some(bytes))
+}
+
 /// The system's side of `platform::testing`.
 #[cfg(test)]
 pub(super) mod testing {
@@ -581,5 +615,83 @@ mod tests {
         assert!(found);
         assert!(!not_executable);
         assert!(!missing);
+    }
+
+    #[test]
+    fn read_regular_capped_refuses_a_fifo() {
+        let dir = crate::platform::testing::TempDir::new("rrc-fifo");
+        let fifo = dir.path().join("settings.json");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let start = Instant::now();
+        assert_eq!(read_regular_capped(&fifo, 1 << 20).unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(1), "it waited for a writer");
+    }
+
+    #[test]
+    fn read_regular_capped_refuses_a_link_to_dev_zero() {
+        let dir = crate::platform::testing::TempDir::new("rrc-zero");
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert_eq!(read_regular_capped(&link, 1 << 20).unwrap(), None);
+        // A link to a small regular file is refused too: only the file itself is read.
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, "{}").unwrap();
+        let to_real = dir.path().join("to-real.json");
+        std::os::unix::fs::symlink(&real, &to_real).unwrap();
+        assert_eq!(read_regular_capped(&to_real, 1 << 20).unwrap(), None);
+        assert_eq!(read_regular_capped(Path::new("/dev/zero"), 1 << 20).unwrap(), None);
+    }
+
+    #[test]
+    fn read_regular_capped_refuses_a_file_over_the_cap() {
+        let dir = crate::platform::testing::TempDir::new("rrc-big");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, vec![b' '; 11]).unwrap();
+        assert_eq!(read_regular_capped(&path, 10).unwrap(), None);
+        std::fs::write(&path, vec![b' '; 10]).unwrap();
+        assert_eq!(read_regular_capped(&path, 10).unwrap(), Some(vec![b' '; 10]));
+    }
+
+    #[test]
+    fn read_regular_capped_reads_a_small_file() {
+        let dir = crate::platform::testing::TempDir::new("rrc-small");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"statusLine":1}"#).unwrap();
+        assert_eq!(
+            read_regular_capped(&path, 1 << 20).unwrap(),
+            Some(br#"{"statusLine":1}"#.to_vec())
+        );
+        // A missing file is absent, not an error.
+        assert_eq!(read_regular_capped(&dir.path().join("none"), 1 << 20).unwrap(), None);
+        // So is a directory.
+        assert_eq!(read_regular_capped(dir.path(), 1 << 20).unwrap(), None);
+    }
+
+    #[test]
+    fn write_private_leaves_a_0600_file_and_no_temporary() {
+        let dir = crate::platform::testing::TempDir::new("wp");
+        let path = dir.path().join("claude-settings.json");
+        crate::platform::write_private(&path, b"one").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        // Rewritten in place of the old one, with a leftover temporary in the way.
+        std::fs::write(dir.path().join(".claude-settings.json.tmp"), "stale").unwrap();
+        crate::platform::write_private(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["claude-settings.json"]);
+        // A symlink at the temporary's name is not followed.
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(".claude-settings.json.tmp")).unwrap();
+        crate::platform::write_private(&path, b"three").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read(&path).unwrap(), b"three");
     }
 }

@@ -306,17 +306,13 @@ impl TapReader {
     }
 }
 
-/// The state in `path`, if it is whole, small enough and of a version this reads.
+/// The state in `path`, if it is a regular file, whole, small enough and of a version this
+/// reads. It is read without following a symlink or blocking on a FIFO (spec §6.5.5).
 fn parse_state(path: &Path, len: u64) -> Option<State> {
     if len > MAX_STATE {
         return None;
     }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_STATE + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = platform::read_regular_capped(path, MAX_STATE).ok()??;
     let state: State = serde_json::from_slice(&bytes).ok()?;
     (state.v == VERSION).then_some(state)
 }

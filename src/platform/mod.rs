@@ -17,6 +17,32 @@ pub fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// Writes `bytes` to `path` whole or not at all: into `.<name>.tmp` beside it, created new
+/// with [`create_private_file`] (mode `0600`, no symlink followed), then renamed over `path`.
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "a path with no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // A temporary left by a writer that died; a symlink there is removed, not followed.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = create_private_file(&tmp)?;
+    let written = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 /// What the terminal has for the deck.
 #[derive(Debug, PartialEq)]
 pub enum Tty {
