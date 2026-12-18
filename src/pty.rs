@@ -10,7 +10,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -109,6 +109,8 @@ pub struct Pane {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
+    /// Bumped by the reader thread each time it changes the screen; read without any lock.
+    rev: Arc<AtomicU64>,
     /// Exit code, kept once the program has been reaped.
     exit: Option<u32>,
     size: (u16, u16),
@@ -164,6 +166,8 @@ impl Pane {
         let (input, queued) = mpsc::channel::<Vec<u8>>();
         let emu = Arc::new(Mutex::new(Emulator::new(rows, cols, history)));
         let exited = Arc::new(AtomicBool::new(false));
+        let rev = Arc::new(AtomicU64::new(0));
+        let reader_rev = rev.clone();
 
         // From here on an error drops the pane, which kills the program.
         let pane = Pane {
@@ -181,13 +185,14 @@ impl Pane {
             master: pair.master,
             child,
             exited: exited.clone(),
+            rev,
             exit: None,
             size: (rows, cols),
         };
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(reader, &emu, &input, &dirty, &exited))
+            .spawn(move || reader_thread(reader, &emu, &input, &dirty, &exited, &reader_rev))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -270,6 +275,25 @@ impl Pane {
         Some(emu.frame(self.scroll))
     }
 
+    /// The screen's revision, which changes whenever the program's output changes it. Read
+    /// without any lock, so it is cheap to poll.
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    /// The pane's text (see [`Emulator::scan_text`]), or `None` when the program has exited or
+    /// the reader holds the screen at this moment. Never waits for the lock, and drops it
+    /// before returning.
+    pub fn try_scan_text(&self, history_rows: usize) -> Option<String> {
+        if self.exited() {
+            return None;
+        }
+        let emu = self.emu.try_lock().ok()?;
+        let text = emu.scan_text(history_rows);
+        drop(emu);
+        Some(text)
+    }
+
     /// Lines of history available above the live screen.
     pub fn history(&self) -> usize {
         self.emu.lock().map(|e| e.history()).unwrap_or(0)
@@ -304,8 +328,9 @@ fn reader_thread(
     input: &Sender<Vec<u8>>,
     dirty: &AtomicBool,
     exited: &AtomicBool,
+    rev: &AtomicU64,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, emu, input, dirty)));
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, emu, input, dirty, rev)));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
     if read.is_ok()
@@ -314,6 +339,7 @@ fn reader_thread(
         emu.flush_sync();
     }
     exited.store(true, Ordering::Release);
+    rev.fetch_add(1, Ordering::Release);
     dirty.store(true, Ordering::Release);
 }
 
@@ -328,7 +354,13 @@ const CHUNKS_IN_FLIGHT: usize = 8;
 /// as the timeout, then parses. It never writes to the pty: replies to the program's queries go
 /// through the writer's queue, because a write waits once the program stops reading, and the
 /// program's output must keep being drained.
-fn read_output(mut reader: Box<dyn Read + Send>, emu: &Mutex<Emulator>, input: &Sender<Vec<u8>>, dirty: &AtomicBool) {
+fn read_output(
+    mut reader: Box<dyn Read + Send>,
+    emu: &Mutex<Emulator>,
+    input: &Sender<Vec<u8>>,
+    dirty: &AtomicBool,
+    rev: &AtomicU64,
+) {
     let (chunks, output) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
     // The read thread ends at the end of the output, on a read error, or once this loop is
     // gone and a send fails. If it panics its sender drops, and the loop ends as at the end.
@@ -381,6 +413,7 @@ fn read_output(mut reader: Box<dyn Read + Send>, emu: &Mutex<Emulator>, input: &
         for reply in replies {
             let _ = input.send(reply);
         }
+        rev.fetch_add(1, Ordering::Release);
         dirty.store(true, Ordering::Release);
     }
 }
@@ -462,7 +495,13 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let e = emu.clone();
         std::thread::spawn(move || {
-            read_output(Box::new(reader), &e, &input, &AtomicBool::new(false));
+            read_output(
+                Box::new(reader),
+                &e,
+                &input,
+                &AtomicBool::new(false),
+                &AtomicU64::new(0),
+            );
             let _ = done.send(());
         });
         feed(&mut writer, &emu);
@@ -485,9 +524,9 @@ mod tests {
         }
         let emu = Mutex::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
-        let (dirty, exited) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (dirty, exited, rev) = (AtomicBool::new(false), AtomicBool::new(false), AtomicU64::new(0));
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(Box::new(Boom), &emu, &input, &dirty, &exited));
+            s.spawn(|| reader_thread(Box::new(Boom), &emu, &input, &dirty, &exited, &rev));
         });
         assert!(exited.load(Ordering::Acquire));
         assert!(dirty.load(Ordering::Acquire));
@@ -745,5 +784,54 @@ mod tests {
             dirty,
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn rev_changes_when_the_program_prints() {
+        let Some((mut pane, _)) = run("sleep 1; echo rev-mark; sleep 5", None) else {
+            return;
+        };
+        let before = pane.rev();
+        wait_for(&mut pane, "rev-mark");
+        assert_ne!(pane.rev(), before);
+        pane.kill();
+    }
+
+    #[test]
+    fn try_scan_text_gives_none_while_the_lock_is_held() {
+        let Some((mut pane, _)) = run("sleep 5", None) else {
+            return;
+        };
+        let emu = pane.emu.clone();
+        let guard = emu.lock().unwrap();
+        assert_eq!(pane.try_scan_text(0), None);
+        drop(guard);
+        assert!(pane.try_scan_text(0).is_some());
+        pane.kill();
+    }
+
+    #[test]
+    fn try_scan_text_gives_none_for_an_exited_pane() {
+        let Some((mut pane, _)) = run("echo bye", None) else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.exited() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pane.exited());
+        assert_eq!(pane.try_scan_text(0), None);
+        let _ = pane.exit_code();
+    }
+
+    #[test]
+    fn try_scan_text_returns_the_screen_text() {
+        let Some((mut pane, _)) = run("echo scan-me; sleep 5", None) else {
+            return;
+        };
+        wait_for(&mut pane, "scan-me");
+        let text = pane.try_scan_text(0).expect("lock free");
+        assert!(text.contains("scan-me"), "text: {text:?}");
+        pane.kill();
     }
 }

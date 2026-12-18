@@ -568,6 +568,42 @@ impl Emulator {
         }
     }
 
+    /// The text of the last `history_rows` rows of history and the screen, for a scan. Rows
+    /// are joined where the program's line wrapped and split where it ended in a newline;
+    /// wide-character spacers are skipped, control characters become spaces, and trailing
+    /// blanks are trimmed.
+    pub fn scan_text(&self, history_rows: usize) -> String {
+        let grid = self.term.grid();
+        let first = -(history_rows.min(grid.history_size()) as i32);
+        let (rows, cols) = (grid.screen_lines() as i32, grid.columns());
+        let mut text = String::new();
+        for y in first..rows {
+            let line = &grid[Line(y)];
+            let mut row = String::new();
+            for x in 0..cols {
+                let cell = &line[Column(x)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                row.push(printable(cell));
+                for mark in cell.zerowidth().unwrap_or(&[]) {
+                    row.push(if mark.is_control() { ' ' } else { *mark });
+                }
+            }
+            if cols > 0 && line[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                text.push_str(&row);
+            } else {
+                text.push_str(row.trim_end());
+                text.push('\n');
+            }
+        }
+        text.truncate(text.trim_end().len());
+        text
+    }
+
     /// The text of screen line `row`, without trailing blanks. For tests and diagnostics; the
     /// UI draws frames.
     pub fn line_text(&self, row: usize) -> String {
@@ -934,5 +970,55 @@ mod tests {
         assert!(modes.application_cursor && modes.bracketed_paste && modes.mouse);
         emu.feed(b"\x1b[?1l\x1b[?2004l\x1b[?1000l");
         assert_eq!(emu.modes(), Modes::default());
+    }
+
+    #[test]
+    fn scan_text_joins_wrapped_lines() {
+        let mut emu = Emulator::new(5, 20, 100);
+        let line = "0123456789abcdefghij0123456789ABCDEFGHIJ01234";
+        assert_eq!(line.len(), 45);
+        emu.feed(line.as_bytes());
+        assert_eq!(emu.scan_text(0), line);
+    }
+
+    #[test]
+    fn scan_text_breaks_rows_that_ended_in_a_newline() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"one\r\ntwo\r\nthree");
+        assert_eq!(emu.scan_text(0), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn scan_text_skips_wide_char_spacers() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed("日本語".as_bytes());
+        assert_eq!(emu.scan_text(0), "日本語");
+    }
+
+    #[test]
+    fn scan_text_shows_an_overwritten_row() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"old text\r\x1b[2Knew");
+        let text = emu.scan_text(0);
+        assert_eq!(text, "new");
+        assert!(!text.contains("old"));
+    }
+
+    #[test]
+    fn scan_text_includes_history() {
+        let mut emu = Emulator::new(5, 20, 100);
+        for i in 0..30 {
+            emu.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(emu.scan_text(200).contains("line0\n"));
+        assert!(!emu.scan_text(0).contains("line0\n"));
+        assert!(emu.scan_text(0).contains("line29"));
+    }
+
+    #[test]
+    fn scan_text_trims_trailing_blanks() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"abc   \r\n  \r\ndef  ");
+        assert_eq!(emu.scan_text(0), "abc\n\ndef");
     }
 }
