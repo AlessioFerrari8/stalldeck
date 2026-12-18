@@ -15,7 +15,7 @@ one belongs to, and hands the result to the UI.
                      (channel)│           (queue) │                   │ (mutex)
       ┌───────────────────────┴─────────┐  ┌──────▼─────────┐  ┌──────┴─────────┐
       │ stats thread                    │  │ writer thread  │  │ reader thread  │
-      │ collect · link · alerts         │  │                │  │                │
+      │ collect · link · alerts · limits│  │                │  │                │
       └─────────────────────────────────┘  └──────┬─────────┘  └──────▲─────────┘
                                                   │                   │
                                                   │                   │
@@ -210,7 +210,7 @@ and a session that belongs to one pane's process tree is never lent to its neigh
 ## What the stats thread does each second
 
 `collect` (stalltop) → `assign` → the `Alerter`, fed only with the sessions linked to a pane
-→ one `Update { snapshot, links, alerts }` over the channel → `dirty`. The `Alerter` raises
+→ the limits `Collector` (on the same thread, a panic in it caught) → one `Update { snapshot, links, alerts, limits }` over the channel → `dirty`. The `Alerter` raises
 each alert once per change of state (a session needs you, hit a usage limit, can resume),
 and its first poll only records state, so a session that is already stuck when the deck
 starts stays quiet. Because only linked sessions reach it, agents running outside the deck
@@ -405,7 +405,7 @@ two windows, writes `<limits dir>/claude/<session>.json` atomically with mode 06
 nothing, always exiting 0. One file per session, so an idle pane cannot overwrite a newer one;
 files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`) decides
 whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
-(read as small regular files only) leaves the pane untapped with one alert. A `--settings`
+(read as small regular files only; the Claude root's file is followed through a symlink, the project's never) leaves the pane untapped with one alert. A `--settings`
 argument of the user's wins.
 
 **Where it runs.** `limits::Collector` runs on the stats thread right after `collect`, at the
@@ -451,7 +451,7 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
   often) means that time's next occurrence, so reading the same old message again later gives
   a reset a whole number of days later. The deck suppresses a screen reading whose reset is 1
   to 8 whole days (within 2 minutes) after one that pane already gave for the same agent and
-  window. A false hit is judged worse than a missed one, so a real new hit at the identical
+  window; each pane remembers only its last 32 resets. A false hit is judged worse than a missed one, so a real new hit at the identical
   clock time on one of those days is missed.
 - Codex's "less than 25% left" notice is not parsed.
 

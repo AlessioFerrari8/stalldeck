@@ -201,10 +201,12 @@ login file:
   as its status line. Claude pipes that command the JSON it keeps for its status line; the
   command keeps only the session id and the two rate-limit windows, writes them to a private
   file, prints nothing and exits 0. Claude sends rate limits only on Pro, Max and Ultra
-  accounts, and only after the first reply of a session, and only when it redraws its status
-  line, so an idle pane's figure ages.
+  accounts, and only after the first reply of a session. Claude runs the command when it redraws its
+  status line (not confirmed against a real Claude), so an idle pane's figure may age.
 - **Codex: its session log**, where stalltop is built: the `rate_limits` of the latest
   `token_count` event in today's and yesterday's `rollout-*.jsonl`.
+- **A session stalltop reports as rate-limited** (Claude's 5-hour or weekly limit), shown as
+  a hit at 100 %.
 - **A limit message on a pane's screen, for all three agents**: Claude's and Codex's
   "You've hit your … limit" and Claude's "You've used N% of your … limit" banner, Gemini's
   "Usage limit reached" dialog (a hit is shown as 100 %; Codex's and Gemini's as
@@ -220,7 +222,7 @@ case does not matter):
 
 | Value | Effect |
 |---|---|
-| `auto` (default, also unset or empty) | tap, unless you have a `statusLine` of your own in Claude's `settings.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) or in the project's `.claude/settings.json` or `.claude/settings.local.json`: then that pane is left alone and the alert log says `limits: your Claude status line is set, tap skipped` |
+| `auto` (default, also unset or empty) | tap, unless you have a `statusLine` of your own in Claude's `settings.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`; with `--home <dir>`, `<dir>/.claude`) or in the project's `.claude/settings.json` or `.claude/settings.local.json`: then that pane is left alone and the alert log gets one entry titled `limits`: `your Claude status line is set, tap skipped` |
 | `always` | tap anyway, replacing your status line in stalldeck's panes only |
 | `never` | never tap |
 
