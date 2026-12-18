@@ -367,6 +367,40 @@ fn read_capped(path: &Path, cap: u64, follow: bool) -> io::Result<Option<Vec<u8>
     Ok((bytes.len() as u64 <= cap).then_some(bytes))
 }
 
+/// The last `cap` bytes of `path` when it is a regular file, else `None`: a symlink, a FIFO or
+/// a device count as absent. Opened without following a symlink and without blocking, the
+/// file type checked again on what was opened, and only the end read, so neither a swap nor
+/// a huge file can block or fill memory (spec §6.5.5, §6.5.12). The flag says the bytes start
+/// in the middle of the file, so their first line may be a fragment.
+pub fn read_tail_capped(path: &Path, cap: u64) -> io::Result<Option<(Vec<u8>, bool)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let from = meta.len().saturating_sub(cap);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes)?;
+    Ok(Some((bytes, from > 0)))
+}
+
 /// The system's side of `platform::testing`.
 #[cfg(test)]
 pub(super) mod testing {
@@ -396,6 +430,18 @@ pub(super) mod testing {
 
     pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, link)
+    }
+
+    /// A named pipe at `path`: a file a reader would wait on forever.
+    pub fn fifo(path: &Path) -> io::Result<()> {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a NUL-terminated path that lives across the call.
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     /// A no-op on Windows.
@@ -635,6 +681,39 @@ mod tests {
         assert!(found);
         assert!(!not_executable);
         assert!(!missing);
+    }
+
+    #[test]
+    fn read_tail_capped_refuses_a_fifo_a_link_and_a_device() {
+        let dir = crate::platform::testing::TempDir::new("rtc-refuse");
+        let fifo = dir.path().join("fifo");
+        crate::platform::testing::fifo(&fifo).unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, b"x\n").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let zero = dir.path().join("zero");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let start = Instant::now();
+        for path in [&fifo, &link, &zero, Path::new("/dev/zero"), &dir.path().join("none")] {
+            assert_eq!(read_tail_capped(path, 16).unwrap(), None, "{path:?}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "it waited");
+    }
+
+    #[test]
+    fn read_tail_capped_reads_a_small_file_whole_and_a_big_one_by_its_end() {
+        let dir = crate::platform::testing::TempDir::new("rtc-read");
+        let small = dir.path().join("small");
+        std::fs::write(&small, b"abc\n").unwrap();
+        assert_eq!(read_tail_capped(&small, 16).unwrap(), Some((b"abc\n".to_vec(), false)));
+        let big = dir.path().join("big");
+        std::fs::write(&big, b"0123456789").unwrap();
+        assert_eq!(read_tail_capped(&big, 4).unwrap(), Some((b"6789".to_vec(), true)));
+        assert_eq!(
+            read_tail_capped(&big, 10).unwrap(),
+            Some((b"0123456789".to_vec(), false))
+        );
     }
 
     #[test]

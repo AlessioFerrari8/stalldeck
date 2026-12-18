@@ -4,18 +4,20 @@
 
 use super::snapshot::{Reading, Source, Window};
 use crate::model::Agent;
+use crate::platform;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stalltop::providers::codex::day_dir;
 use stalltop::providers::{Roots, local_day};
-use stalltop::tail::JsonlTail;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// The most of a rollout's end that is read: the last figure is near it.
+const TAIL_CAP: u64 = 512 * 1024;
+
 /// What is known of one rollout file.
 struct Tracked {
-    tail: JsonlTail,
     /// The file's size and modification time at the last read: equal means nothing to read.
     stamp: Option<(u64, SystemTime)>,
     /// The figures of the last event that carried a `rate_limits` object.
@@ -67,16 +69,15 @@ impl CodexReader {
         }
         found.sort();
         found.dedup();
-        self.files.retain(|path, _| found.contains(path));
+        let keep: HashSet<&PathBuf> = found.iter().collect();
+        self.files.retain(|path, _| keep.contains(path));
         let mut out = Vec::new();
-        for path in found {
+        for path in &found {
             let tracked = self.files.entry(path.clone()).or_insert_with(|| Tracked {
-                tail: JsonlTail::new(&path),
                 stamp: None,
                 last: Vec::new(),
             });
-            let mtime = refresh(tracked);
-            let Some(mtime) = mtime else { continue };
+            let Some(mtime) = refresh(path, tracked) else { continue };
             for fig in &tracked.last {
                 let at = fig.at.unwrap_or_else(|| DateTime::<Utc>::from(mtime));
                 out.extend(Reading::new(
@@ -93,29 +94,44 @@ impl CodexReader {
     }
 }
 
-/// Reads what was appended, unless the file is as it was. The file's mtime, if it can be read.
-fn refresh(t: &mut Tracked) -> Option<SystemTime> {
-    let meta = std::fs::metadata(t.tail.path()).ok()?;
+/// Reads the end of the file, unless it is as it was. The file's mtime, if it is a regular
+/// file whose time can be read.
+fn refresh(path: &Path, t: &mut Tracked) -> Option<SystemTime> {
+    let meta = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())?;
     let mtime = meta.modified().ok()?;
     let stamp = (meta.len(), mtime);
     if t.stamp == Some(stamp) {
         return Some(mtime);
     }
-    let Ok(read) = t.tail.read_new() else {
-        return Some(mtime);
-    };
-    if read.reset {
+    if t.stamp.is_some_and(|(len, _)| meta.len() < len) {
         t.last.clear();
     }
-    for line in read.lines.iter().filter(|l| l.contains("rate_limits")) {
-        if let Some(figures) = parse(line) {
+    let Ok(Some((bytes, mid_file))) = platform::read_tail_capped(path, TAIL_CAP) else {
+        return Some(mtime);
+    };
+    // Only whole lines: the last one waits for its newline, and the first of a tail that
+    // started mid-file is a fragment.
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        t.stamp = Some(stamp);
+        return Some(mtime);
+    };
+    let mut lines = bytes[..end].split(|&b| b == b'\n');
+    if mid_file {
+        lines.next();
+    }
+    for line in lines {
+        let line = String::from_utf8_lossy(line);
+        if line.contains("rate_limits")
+            && let Some(figures) = parse(&line)
+        {
             t.last = figures;
         }
     }
     t.stamp = Some(stamp);
     Some(mtime)
 }
-
 /// The figures of a `token_count` event whose `rate_limits` is an object; None for any other
 /// line (a `null` or absent `rate_limits` does not replace an earlier figure).
 fn parse(line: &str) -> Option<Vec<Figure>> {
@@ -319,6 +335,60 @@ mod tests {
         assert!(reader(home.path()).read(now).is_empty());
         // The day is the local one.
         assert_eq!(local_day(now), now.with_timezone(&Local).date_naive());
+    }
+
+    #[test]
+    fn percentages_are_clamped_and_unreadable_ones_dropped() {
+        let home = TempDir::new("codex-clamp");
+        let now = Utc::now();
+        let line = ev(
+            "2026-09-26T11:45:00.000Z",
+            r#"{"primary":{"used_percent":140.0,"window_minutes":300,"resets_at":1790431200},"secondary":{"used_percent":-5.0,"window_minutes":10080,"resets_at":1790900000}}"#,
+        );
+        rollout(&codex(home.path()), now, 0, "a", &format!("{line}\n"));
+        let got = reader(home.path()).read(now);
+        let used = |w| got.iter().find(|r| r.window == w).map(|r| r.used_pct);
+        assert_eq!((used(Window::FiveHour), used(Window::Weekly)), (Some(100.0), Some(0.0)));
+    }
+
+    #[test]
+    fn a_fifo_or_a_symlink_named_like_a_rollout_is_skipped() {
+        let home = TempDir::new("codex-special");
+        let now = Utc::now();
+        let sessions = codex(home.path());
+        let real = rollout(&sessions, now, 0, "real", &format!("{BOTH}\n"));
+        let dir = real.parent().unwrap().to_path_buf();
+        platform::testing::fifo(&dir.join("rollout-fifo.jsonl")).unwrap();
+        platform::testing::symlink(&real, &dir.join("rollout-link.jsonl")).unwrap();
+        platform::testing::symlink(Path::new("/dev/zero"), &dir.join("rollout-zero.jsonl")).unwrap();
+        let start = std::time::Instant::now();
+        // Only the real file counts: two readings, not four or six.
+        assert_eq!(reader(home.path()).read(now).len(), 2);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "it waited");
+    }
+
+    #[test]
+    fn a_rollout_larger_than_the_cap_still_yields_its_last_figure() {
+        let home = TempDir::new("codex-big");
+        let now = Utc::now();
+        let old = ev(
+            "2026-09-26T10:00:00.000Z",
+            r#"{"primary":{"used_percent":1.0,"window_minutes":300,"resets_at":1790431200}}"#,
+        );
+        let new = ev(
+            "2026-09-26T12:00:00.000Z",
+            r#"{"primary":{"used_percent":42.0,"window_minutes":300,"resets_at":1790431200}}"#,
+        );
+        let filler = format!("{{\"type\":\"response_item\",\"x\":\"{}\"}}\n", "a".repeat(1000));
+        let mut body = format!("{old}\n");
+        while (body.len() as u64) < 2 * TAIL_CAP {
+            body.push_str(&filler);
+        }
+        body.push_str(&format!("{new}\n"));
+        rollout(&codex(home.path()), now, 0, "a", &body);
+        let got = reader(home.path()).read(now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].used_pct, 42.0);
     }
 
     #[test]
