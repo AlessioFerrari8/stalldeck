@@ -39,9 +39,11 @@ pub fn scan(agent: Agent, text: &str, now: DateTime<Utc>, local: FixedOffset) ->
         .iter()
         .flat_map(|&phrase| text.match_indices(phrase).map(move |(at, _)| (at, Some(phrase))))
         .chain(text.match_indices(LIMIT_RESET).map(|(at, _)| (at, None)))
-        .filter(|&(at, _)| !quoted(text, at))
         .collect();
     marks.sort_by_key(|&(at, _)| at);
+    // In text order, each row is found and judged once, so one long row costs its length once.
+    let mut rows = Rows::default();
+    marks.retain(|&(at, _)| !rows.quoted(text, at));
 
     let mut readings: Vec<Reading> = Vec::new();
     for (i, &(at, phrase)) in marks.iter().enumerate() {
@@ -51,7 +53,7 @@ pub fn scan(agent: Agent, text: &str, now: DateTime<Utc>, local: FixedOffset) ->
         };
         // The message ends where the next one starts, or after its row and three more.
         let next = marks.get(i + 1).map_or(text.len(), |&(next, _)| next);
-        let message = collapse(&text[at..rows_end(text, at).min(next)]);
+        let message = collapse(&text[at..rows_end(text, at, next)]);
         let found = match phrase {
             CLAUDE_HIT | CLAUDE_NEAR => claude(&message, now),
             CODEX_HIT => quota(&message, CODEX_AT, false, now, local).map(|t| (Window::Quota, 100.0, t)),
@@ -72,23 +74,46 @@ pub fn scan(agent: Agent, text: &str, now: DateTime<Utc>, local: FixedOffset) ->
     readings
 }
 
-/// The match at `at` is quoted: a quote right before it, or its row starts with `>`.
-fn quoted(text: &str, at: usize) -> bool {
-    let before = &text[..at];
-    if before.ends_with(QUOTES) {
-        return true;
-    }
-    let row = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
-    row.trim_start_matches(|c: char| c.is_whitespace() || c == '│')
-        .starts_with('>')
+/// The rows of the scanned text, walked forward: where the current one starts and whether it
+/// is a quote, so marks in text order never look back past the row's start more than once.
+#[derive(Default)]
+struct Rows {
+    /// Where the current row starts, and how far the text has been searched for row ends.
+    start: usize,
+    searched: usize,
+    /// The current row starts with `>`: known once the first mark in it has been judged.
+    quote: Option<bool>,
 }
 
-/// The end of the row holding `at` and of the `ROWS_AFTER` rows after it.
-fn rows_end(text: &str, at: usize) -> usize {
-    text[at..]
+impl Rows {
+    /// The match at `at` (not before the last one asked about) is quoted: a quote right before
+    /// it, or its row starts with `>`.
+    fn quoted(&mut self, text: &str, at: usize) -> bool {
+        if let Some(i) = text[self.searched..at].rfind('\n') {
+            self.start = self.searched + i + 1;
+            self.quote = None;
+        }
+        self.searched = at;
+        if text[..at].ends_with(QUOTES) {
+            return true;
+        }
+        // The row's first other character is at or before this mark, so later marks in the
+        // same row get the same answer.
+        let (start, quote) = (self.start, &mut self.quote);
+        *quote.get_or_insert_with(|| {
+            text[start..at]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '│')
+                .starts_with('>')
+        })
+    }
+}
+
+/// The end of the row holding `at` and of the `ROWS_AFTER` rows after it, at most `next`.
+fn rows_end(text: &str, at: usize, next: usize) -> usize {
+    text[at..next]
         .match_indices('\n')
         .nth(ROWS_AFTER)
-        .map_or(text.len(), |(i, _)| at + i)
+        .map_or(next, |(i, _)| at + i)
 }
 
 /// The rows as one line: dialog borders dropped, whitespace collapsed.
@@ -405,6 +430,32 @@ mod tests {
         assert!(scan(Agent::Gemini, gemini, now(), local()).is_empty());
         let claude = "You've hit your 5-hour limit · resets soon";
         assert!(scan(Agent::Claude, claude, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn a_pathological_row_is_scanned_in_bounded_time() {
+        // One logical row of ~100 KB made of openings, indented, then a normal hit: the scan
+        // runs on the UI thread once a second per pane, so it must stay linear in the text.
+        for (agent, phrase) in [(Agent::Claude, CLAUDE_NEAR), (Agent::Codex, CODEX_HIT)] {
+            let row = format!("{}{}", " ".repeat(20_000), phrase.repeat(100_000 / phrase.len()));
+            let text = format!("{row}\n{CODEX}");
+            let start = std::time::Instant::now();
+            let readings = scan(agent, &text, utc("2026-12-10T10:00:00Z"), local());
+            let took = start.elapsed();
+            assert!(took < std::time::Duration::from_millis(500), "{agent:?}: {took:?}");
+            if agent == Agent::Codex {
+                assert_eq!(one(readings).resets_at, Some(utc("2026-12-10T14:45:00Z")));
+            }
+        }
+        // And the Claude banner after the same row is still read where its parser is built.
+        #[cfg(stalltop)]
+        {
+            let row = CLAUDE_NEAR.repeat(100_000 / CLAUDE_NEAR.len());
+            let text = format!("{row}\nYou've used 96% of your 5-hour limit · resets 3:10pm (Europe/Rome)");
+            let r = one(scan(Agent::Claude, &text, utc("2026-12-10T12:00:00Z"), local()));
+            assert_eq!(r.used_pct, 96.0);
+            assert_eq!(r.resets_at, Some(utc("2026-12-10T14:10:00Z")));
+        }
     }
 
     #[test]
