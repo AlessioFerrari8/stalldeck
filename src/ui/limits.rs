@@ -103,13 +103,18 @@ impl Ctx<'_> {
         }
     }
 
-    /// `62%`, right-aligned in three cells when `pad`; without colour a `!` follows 100 %.
+    /// `!` at 100 % without colour.
+    fn mark(&self, pct: u32) -> &'static str {
+        if self.theme.mono && pct >= 100 { "!" } else { "" }
+    }
+
+    /// `62%`, right-aligned in three cells when `pad`; without colour a `!` follows 100 %
+    /// unless `pad` (the full form puts it in the blank cell before the figure instead).
     fn pct_text(&self, pct: u32, pad: bool) -> String {
-        let mark = if self.theme.mono && pct >= 100 { "!" } else { "" };
         if pad {
-            format!("{pct:>2}%{mark}")
+            format!("{pct:>2}%")
         } else {
-            format!("{pct}%{mark}")
+            format!("{pct}%{}", self.mark(pct))
         }
     }
 
@@ -233,14 +238,20 @@ impl Ctx<'_> {
         let f = self.figure(s);
         let style = self.severity(f.pct);
         if bar > 0 {
+            // A cell counts once it holds a whole eighth; full only at 100 %.
             let filled = if f.pct >= 100 {
                 bar
             } else {
-                ((f.pct as usize * bar) as f64 / 100.0).round().min(bar as f64 - 1.0) as usize
+                (f.pct as usize * bar * 8 / 100).div_ceil(8).min(bar - 1)
             };
             cells.push(("█".repeat(filled), style));
             cells.push(("░".repeat(bar - filled), self.faint()));
-            cells.push((" ".into(), Style::new()));
+            // Without colour, a hit's `!` takes the blank cell before the figure, so a
+            // `100%` row is no wider than the others.
+            match self.mark(f.pct) {
+                "" => cells.push((" ".into(), Style::new())),
+                mark => cells.push((mark.into(), style)),
+            }
         }
         cells.push((self.pct_text(f.pct, bar > 0), style));
         if !f.reset.is_empty() {
@@ -468,7 +479,7 @@ mod tests {
         assert!(bold(99.0, "99%"));
         assert!(!text(&claude_row(99.0, &theme)).contains('!'));
         let full = claude_row(100.0, &theme);
-        assert!(text(&full).contains("100%!"), "{:?}", text(&full));
+        assert!(text(&full).contains("!100%"), "{:?}", text(&full));
         assert!(piece(&full, "100%").1.add_modifier.contains(Modifier::BOLD));
         // In colour the colour says it.
         assert!(!text(&claude_row(100.0, &ember())).contains('!'));
@@ -547,6 +558,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_bars_match_the_spec_mockup() {
+        // §6.5.9 at 30 columns: 62 % `███░`, 41 % `██░░`, 12 % `█░░░`, 3 % `░░░░`.
+        let wed = TimeDelta::hours(24);
+        let view = LimitsView {
+            agents: vec![
+                agent(
+                    Agent::Claude,
+                    Some(shown(62.0, TimeDelta::minutes(100))),
+                    Some(shown(41.0, wed)),
+                    None,
+                ),
+                agent(
+                    Agent::Codex,
+                    Some(shown(12.0, TimeDelta::minutes(185))),
+                    Some(shown(3.0, wed)),
+                    None,
+                ),
+            ],
+        };
+        let lines = dock_lines(&view, DockForm::Full, now(), zone(), 30, &ember());
+        let bars: Vec<String> = lines[1..]
+            .iter()
+            .map(|l| text(l).chars().filter(|c| *c == '█' || *c == '░').collect())
+            .collect();
+        assert_eq!(bars, ["███░", "██░░", "█░░░", "░░░░"], "{lines:?}");
+    }
+
+    #[test]
+    fn a_mono_hit_with_a_weekday_reset_fits_30() {
+        let view = LimitsView {
+            agents: vec![agent(
+                Agent::Claude,
+                None,
+                Some(shown(100.0, TimeDelta::hours(24))),
+                None,
+            )],
+        };
+        let lines = dock_lines(&view, DockForm::Full, now(), zone(), 30, &mono());
+        let row = text(&lines[2]);
+        assert!(row.width() <= 30 && !row.contains('…'), "{row:?}");
+        assert!(
+            row.contains('!') && row.contains("100%") && row.ends_with("Wed 09:00"),
+            "{row:?}"
+        );
     }
 
     #[test]
