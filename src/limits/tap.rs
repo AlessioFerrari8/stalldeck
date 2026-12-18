@@ -122,6 +122,35 @@ pub fn parse_payload(bytes: &[u8]) -> Result<Capture, TapError> {
     })
 }
 
+/// What `stalldeck __statusline [LIMITS_DIR]` does, and nothing else: reads the payload from
+/// stdin (the rest of an oversized one stays unread), and writes its state file under the
+/// limits directory: `dir`, else `STALLDECK_LIMITS_DIR`, else `<runtime dir>/limits`. It
+/// prints nothing and returns nothing: Claude's status line must never see an error, and a
+/// directory that is not private (or cannot be found) is not used.
+pub fn run_statusline(dir: Option<PathBuf>) {
+    let Ok(bytes) = read_payload(&mut io::stdin().lock()) else {
+        return;
+    };
+    let Ok(cap) = parse_payload(&bytes) else {
+        return;
+    };
+    let dir = match dir.or_else(|| platform::process_env("STALLDECK_LIMITS_DIR").map(PathBuf::from)) {
+        Some(dir) => Some(dir),
+        // The runtime directory itself may not exist yet; `ensure_dir` makes one level.
+        None => platform::runtime_dir(&platform::process_env).and_then(|runtime| {
+            ensure_dir(&runtime).ok()?;
+            Some(runtime.join(crate::runtime::LIMITS))
+        }),
+    };
+    let Some(dir) = dir else {
+        return;
+    };
+    if ensure_dir(&dir).is_err() {
+        return;
+    }
+    let _ = write_state(&dir, &cap, Utc::now());
+}
+
 /// The state file's content.
 #[derive(Serialize, Deserialize)]
 struct State {

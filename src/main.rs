@@ -187,7 +187,20 @@ fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
 /// Panics of threads other than the main one, printed once the terminal is restored.
 static LATE_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// `stalldeck __statusline [LIMITS_DIR]`, which Claude's status line runs: before clap and
+/// before the terminal check. It exits 0 and prints nothing, whatever happens, a panic
+/// included.
+fn statusline(dir: Option<PathBuf>) -> ! {
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| stalldeck::limits::tap::run_statusline(dir));
+    std::process::exit(0)
+}
+
 fn main() -> Result<()> {
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|a| a == "__statusline") {
+        statusline(raw.next().map(PathBuf::from));
+    }
     let args = Args::parse();
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
