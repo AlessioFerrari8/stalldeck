@@ -46,6 +46,8 @@ and each pane's `exited` flag.
 | `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, bars, status marks, tool glyphs | yes (one `OnceLock`) |
 | `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
 | `ui/sidebar.rs` | the cards | draws |
+| `ui/limits.rs` | the limits dock's lines, built by a pure function of the view, the clock, the zone, the width and a `Theme` | yes |
+| `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap` (the `__statusline` command and its state files), `launch` (the Claude launch arguments), `codex` (Codex's log), `banner` (messages on a screen), `collect` (the stats-thread collector) | `snapshot`, `banner`: yes |
 | `ui/pane.rs` | a `Frame` → a ratatui buffer, inside a titled border | draws |
 | `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, opening a layout, event loop, mouse, panic hook, `last.json` at exit | — |
@@ -377,6 +379,81 @@ content of the panes is never themed: `draw_screen` copies the program's own col
 was raised or 140 ms have passed (that tick moves the spinners and the pulse), then waits up
 to 25 ms for input and drains the events that are already queued, so a burst of keys or a
 paste draws once.
+
+## Limits
+
+The dock at the bottom of the sidebar (`ui/limits.rs`, placed by `ui/sidebar.rs`) draws a
+`LimitsView`: for each agent kind that has a pane, the merged 5-hour, weekly and quota
+readings. Everything is local and passive: no network, no credential file.
+
+**Readings.** One figure is a `Reading { agent, window, used_pct, resets_at, source,
+observed_at }`; `used_pct` is clamped to 0–100 and a non-finite value is rejected. Windows are
+`FiveHour`, `Weekly` and `Quota` (a Codex or Gemini hit, which names no window). Sources:
+
+| Source | Where it comes from | Runs on |
+|---|---|---|
+| `StatusLine` | Claude's status-line JSON, through the tap | stats thread |
+| `Rollout` | the `rate_limits` of Codex's newest `token_count` event, `window_minutes` 300 = 5 h and 10080 = weekly (`limits/codex.rs`, only `cfg(stalltop)`) | stats thread |
+| `Session` | a session stalltop reports as rate-limited (5-hour or session → `FiveHour`, weekly → `Weekly`, at 100 %) | stats thread |
+| `Screen` | a limit message in a pane's text (`limits/banner.rs`; Claude's needs stalltop's parser) | UI thread |
+
+**The tap.** A Claude pane is started as `claude --settings <limits dir>/claude-settings.json …`
+(`limits/launch.rs`, from the two places the deck spawns a pane, so restart and resume are tapped
+too; `Pane::spawn_command` is untouched). That file's status line runs `stalldeck __statusline
+<limits dir>`: `tap::run_statusline` reads at most 1 MiB of stdin, keeps the session id and the
+two windows, writes `<limits dir>/claude/<session>.json` atomically with mode 0600 and prints
+nothing, always exiting 0. One file per session, so an idle pane cannot overwrite a newer one;
+files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`) decides
+whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
+(read as small regular files only) leaves the pane untapped with one alert. A `--settings`
+argument of the user's wins.
+
+**Where it runs.** `limits::Collector` runs on the stats thread right after `collect`, at the
+same interval, and returns its readings in `Update.limits`; a panic in it is caught and costs
+that update only. No new thread or timer. The screen scan runs on the UI thread in
+`Deck::scan_screens`, after `poll_stats`: a pane of an agent is scanned when its output changed
+(`Pane::rev`) and at least a second after its last scan, with `try_lock` (a busy or exited pane
+waits), and the match happens after the lock is released. Found readings live on the `Deck`
+(8 per agent kind). `Deck::limits_view` merges the last poll's readings with them, and
+`merge` runs at draw time with the machine's clock.
+
+**The merge rule** (`snapshot::merge`, pure, independent of arrival order), per agent and window:
+1. A reading whose `resets_at` is not in the future, or lies further ahead than the window is
+   long plus slack (5 h 10 min, 7 d 1 h), is dropped; so is one with no `resets_at` older than
+   30 minutes.
+2. Among reported readings (not `Screen`), the newest window wins (latest `resets_at`; those
+   within 2 minutes are one window); inside it the higher `used_pct`, then source
+   (`StatusLine`, `Rollout`, `Session`), then the newest `observed_at`.
+3. **The no-reset rule:** a reading with no `resets_at` competes only when no other reported
+   reading has one, and any reported reading, even without a reset, beats a screen reading
+   that has one. A reported figure thus outranks a screen message by kind, whatever the screen
+   says about the clock.
+4. A `Screen` reading is used only when no reported one survives, or to raise the use of the
+   chosen one when it is the same window (within 2 minutes): a hit on screen lifts the tap's
+   95 % to 100 %.
+
+A window with no surviving reading shows `–`, an agent with none `no data`. A reading older
+than 5 minutes is drawn as stale. Estimates (`est.`) never appear in the dock.
+
+**The dock's room.** Cards come first. The dock takes the rows under the last card in the
+largest of three forms that fits (full, one line per agent, one line for all) and is hidden
+with no free row, with `+N more`, with no sidebar or with no agent pane. It ignores the mouse.
+
+**Unverified.**
+- No real Claude, Codex or Gemini has been run against the tap, the Codex log reader or the
+  screen matchers. The tap follows the documented status-line payload, the Codex reader a test
+  fixture's shape and the screen matchers strings from transcripts and program bundles. What
+  Claude does with an empty status line, whether workspace trust delays the status line, and
+  whether Codex's snap directory (`~/snap/codex/current`) holds the log are all unchecked.
+- macOS and Windows are untested for any of this; the Codex reader and Claude's screen parser
+  exist only where stalltop is built.
+- A message on screen with a clock time and no date (Codex's and Gemini's always, Claude's
+  often) means that time's next occurrence, so reading the same old message again later gives
+  a reset a whole number of days later. The deck suppresses a screen reading whose reset is 1
+  to 8 whole days (within 2 minutes) after one that pane already gave for the same agent and
+  window. A false hit is judged worse than a missed one, so a real new hit at the identical
+  clock time on one of those days is missed.
+- Codex's "less than 25% left" notice is not parsed.
 
 ## Keys, modes and the mouse
 

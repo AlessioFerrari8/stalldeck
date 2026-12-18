@@ -44,6 +44,9 @@ takes you to it.**
   and back; the programs get the new size on every switch.
 - **A tab per pane** in the header, with its status, and the totals and the time on the right.
   The footer says which mode the deck is in and shows the keys that fit.
+- **Limits dock.** At the bottom of the sidebar, for each agent kind that has a pane open: how
+  much of its 5-hour and weekly limits is used and when each resets (see
+  [The limits dock](#the-limits-dock)).
 - **Any program.** `shell` panes sit next to the agents (tests, logs, `git`).
 
 It reads the files the agents already write on your disk, through stalltop (my monitor for
@@ -168,6 +171,67 @@ takes the latest one of that directory); a shell, or an agent whose session was 
 just starts. A pane whose directory is gone, or whose kind this stalldeck does not know, is
 skipped with an entry in the alert log; the others open.
 
+### The limits dock
+
+At the bottom of the sidebar, one entry per agent kind with a pane open (Claude, Codex,
+Gemini):
+
+```
+ ─ limits ──────────────────
+ claude  5h ███░ 62% 1h40m
+         wk ██░░ 41% Wed 09:00
+ codex   5h █░░░ 12% 3h05m
+         wk ░░░░  3% Sun 18:00
+ gemini  limit reached · 2h07m
+```
+
+Each row is the share of the window used and when it resets: a countdown under 24 hours, later
+the weekday and time on a 24-hour local clock. A window nobody reported shows `–`, an agent
+with nothing at all shows `no data`; the dock never invents a number. A figure older than five
+minutes is marked stale (the full form says how old). The dock is drawn only in the room the
+cards leave free: the full form above, else one line per agent, else one line for all
+(`cl 62% · cx 12% · ge –`), else nothing. It also disappears with the sidebar (under 84
+columns, or `Ctrl-]` `s`).
+
+The numbers are the agents' own, read locally; stalldeck calls no network service and reads no
+login file:
+
+- **Claude: a status-line tap.** A Claude pane starts as `claude --settings <file> …`, where
+  the file (in stalldeck's private runtime directory) makes Claude run `stalldeck __statusline`
+  as its status line. Claude pipes that command the JSON it keeps for its status line; the
+  command keeps only the session id and the two rate-limit windows, writes them to a private
+  file, prints nothing and exits 0. Claude sends rate limits only on Pro, Max and Ultra
+  accounts, and only after the first reply of a session, and only when it redraws its status
+  line, so an idle pane's figure ages.
+- **Codex: its session log**, where stalltop is built: the `rate_limits` of the latest
+  `token_count` event in today's and yesterday's `rollout-*.jsonl`.
+- **A limit message on a pane's screen, for all three agents**: Claude's and Codex's
+  "You've hit your … limit" and Claude's "You've used N% of your … limit" banner, Gemini's
+  "Usage limit reached" dialog (a hit is shown as 100 %; Codex's and Gemini's as
+  `limit reached` for the agent, since their messages name no window). This is the only source for
+  Gemini. A message without a reset time is ignored.
+
+When several sources know the same window the newest window wins, and a screen message only
+raises a reported figure or fills a gap; see "Limits" in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+**`STALLDECK_CLAUDE_TAP`** (set in the environment of the `stalldeck` that starts the pane;
+case does not matter):
+
+| Value | Effect |
+|---|---|
+| `auto` (default, also unset or empty) | tap, unless you have a `statusLine` of your own in Claude's `settings.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) or in the project's `.claude/settings.json` or `.claude/settings.local.json`: then that pane is left alone and the alert log says `limits: your Claude status line is set, tap skipped` |
+| `always` | tap anyway, replacing your status line in stalldeck's panes only |
+| `never` | never tap |
+
+Any other value is treated as `auto`, with an alert. A `--settings` you pass to `claude`
+yourself always wins and nothing is added. A status line set by an organization's managed
+settings outranks the tap and cannot be seen from here: the dock then says `no data`.
+`STALLDECK_LIMITS_DIR` moves the directory the tap's files live in.
+
+`stalldeck __statusline` is internal: Claude runs it, you do not. It is not in `--help`, and
+its arguments and the files it writes may change.
+
 ### Try it without any agent
 
 ```sh
@@ -233,6 +297,11 @@ Only agents running in this deck raise alerts. The design is in
 - **It is not tmux.** There is no detach. Run stalldeck inside tmux if you need that.
 - **The GIF uses stand-in agents**, so it shows no real sessions, paths or money. The cards in
   it are real output of the deck.
+- **The limits dock is unverified against real agents.** The tests never start a real Claude,
+  Codex or Gemini, so the tap, the Codex log and the screen messages are built from the
+  documented payload, test fixtures and strings found in the programs. Check Claude's row
+  against `/usage` and Codex's against `/status` before you trust it. Codex's and Gemini's
+  rows are the least tested; macOS and Windows are untested.
 - **stalldeck needs the `context_tokens` field** that was added to stalltop for it. Until
   stalltop is published with it, build both from the same checkout pair.
 
