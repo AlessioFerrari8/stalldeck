@@ -128,13 +128,22 @@ pub fn parse_payload(bytes: &[u8]) -> Result<Capture, TapError> {
 /// prints nothing and returns nothing: Claude's status line must never see an error, and a
 /// directory that is not private (or cannot be found) is not used.
 pub fn run_statusline(dir: Option<PathBuf>) {
+    // Debug builds only: lets a test prove that a panic here is silent and exits 0.
+    #[cfg(debug_assertions)]
+    if platform::process_env("STALLDECK_TEST_PANIC").is_some() {
+        panic!("STALLDECK_TEST_PANIC");
+    }
     let Ok(bytes) = read_payload(&mut io::stdin().lock()) else {
         return;
     };
     let Ok(cap) = parse_payload(&bytes) else {
         return;
     };
-    let dir = match dir.or_else(|| platform::process_env("STALLDECK_LIMITS_DIR").map(PathBuf::from)) {
+    let dir = match dir.or_else(|| {
+        platform::process_env("STALLDECK_LIMITS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }) {
         Some(dir) => Some(dir),
         // The runtime directory itself may not exist yet; `ensure_dir` makes one level.
         None => platform::runtime_dir(&platform::process_env).and_then(|runtime| {

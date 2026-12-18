@@ -3,7 +3,7 @@
 //! writes a state file and says nothing, whatever it is given. The Windows twin is
 //! `tests/windows.rs::the_tap_writes_where_told`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -24,8 +24,10 @@ fn scratch(name: &str, mode: &str) -> PathBuf {
 }
 
 /// Runs the tap with `input` on stdin; `setup` adjusts the child's command (env only there).
-/// A `BrokenPipe` while writing is ignored: the tap may stop reading.
-fn tap(input: &[u8], setup: impl FnOnce(&mut Command)) -> (Output, Duration) {
+/// A `BrokenPipe` while writing is ignored: the tap may stop reading. With `hold_open` stdin
+/// gets no EOF until the child has exited, so a child that waits for one hangs; it is killed
+/// after 10 s and the exit status then fails the test.
+fn run(input: &[u8], hold_open: bool, setup: impl FnOnce(&mut Command)) -> (Output, Duration) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_stalldeck"));
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     setup(&mut cmd);
@@ -33,12 +35,36 @@ fn tap(input: &[u8], setup: impl FnOnce(&mut Command)) -> (Output, Duration) {
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let data = input.to_vec();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&data);
+        if hold_open {
+            let _ = wait.recv();
+        }
     });
-    let out = child.wait_with_output().unwrap();
+    let deadline = start + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let took = start.elapsed();
+    let _ = done.send(());
     let _ = writer.join();
-    (out, start.elapsed())
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let _ = child.stdout.take().unwrap().read_to_end(&mut stdout);
+    let _ = child.stderr.take().unwrap().read_to_end(&mut stderr);
+    (Output { status, stdout, stderr }, took)
+}
+
+fn tap(input: &[u8], setup: impl FnOnce(&mut Command)) -> (Output, Duration) {
+    run(input, false, setup)
 }
 
 fn with_dir(input: &[u8], dir: &Path) -> (Output, Duration) {
@@ -117,7 +143,10 @@ fn oversized_stdin_is_tolerated() {
     let mut input = br#"{"session_id":"abc123-def","pad":""#.to_vec();
     input.resize(3 << 20, b'a');
     input.extend_from_slice(b"\"}");
-    let (out, took) = with_dir(&input, &dir);
+    // No EOF while the child runs: it must stop reading on its own, after 1 MiB.
+    let (out, took) = run(&input, true, |c| {
+        c.arg("__statusline").arg(&dir);
+    });
     silent(&out);
     assert!(took < Duration::from_secs(5), "took {took:?}");
     assert!(files(&dir).is_empty(), "too large: nothing written");
@@ -150,15 +179,44 @@ fn without_an_argument_the_environment_decides() {
             .env("XDG_RUNTIME_DIR", &xdg);
     });
     silent(&out);
-    let found = std::fs::read_dir(&xdg).unwrap().count() > 0;
-    assert!(found, "something was written under the runtime dir");
-    assert!(
-        xdg.join("stalldeck/limits/claude/abc123-def.json").exists()
-            || xdg.join("limits/claude/abc123-def.json").exists()
-            || walk(&xdg).iter().any(|p| p.ends_with("limits/claude/abc123-def.json")),
-        "{:?}",
-        walk(&xdg)
-    );
+    let want = xdg.join("stalldeck/limits/claude/abc123-def.json");
+    assert!(want.exists(), "{:?}", walk(&xdg));
+}
+
+#[test]
+fn an_empty_environment_variable_falls_back_to_the_runtime_dir() {
+    let xdg = scratch("empty", "700");
+    let (out, _) = tap(DOCS.as_bytes(), |c| {
+        c.arg("__statusline")
+            .env("STALLDECK_LIMITS_DIR", "")
+            .env("XDG_RUNTIME_DIR", &xdg);
+    });
+    silent(&out);
+    assert!(xdg.join("stalldeck/limits/claude/abc123-def.json").exists());
+}
+
+#[test]
+fn the_argument_beats_the_environment() {
+    let arg = scratch("arg", "700");
+    let env = scratch("argenv", "700");
+    let (out, _) = tap(DOCS.as_bytes(), |c| {
+        c.arg("__statusline").arg(&arg).env("STALLDECK_LIMITS_DIR", &env);
+    });
+    silent(&out);
+    assert!(arg.join("claude/abc123-def.json").exists());
+    assert!(files(&env).is_empty());
+}
+
+/// The hook that makes `run_statusline` panic exists in debug builds only.
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_is_silent_and_exits_zero() {
+    let dir = scratch("panic", "700");
+    let (out, _) = tap(DOCS.as_bytes(), |c| {
+        c.arg("__statusline").arg(&dir).env("STALLDECK_TEST_PANIC", "1");
+    });
+    silent(&out);
+    assert!(files(&dir).is_empty(), "it panicked before writing");
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
