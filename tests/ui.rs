@@ -497,6 +497,11 @@ fn without_process_data_the_sidebar_says_so() {
     let pane = frames.panes[0].1;
     let size = format!("{} {}", pane.height - 2, pane.width - 2);
     d.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r");
+    // `exited` can be seen before the exit code is reaped: wait for the code, then draw.
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    while d.panes[0].exit_code().is_none() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let text = screen_once(&mut d, 120, 30, |d, _| d.panes[0].exited());
     let side = sidebar(&text);
     assert!(text.contains(&size), "the pane has the size of its rect: {text}");
