@@ -11,7 +11,7 @@ use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
@@ -79,11 +79,26 @@ pub struct Frames {
     pub note: Option<Rect>,
     /// Sidebar cards: (pane index, rect, compact).
     pub cards: Vec<(usize, Rect, bool)>,
+    /// The limits dock: the rows its form takes at the bottom of the sidebar, above the note,
+    /// out of those the cards leave free (spec §6.5.9). None when nothing fits, when the cards
+    /// overflow, without a sidebar or without an agent pane.
+    pub dock: Option<Rect>,
     /// Visible panes: (pane index, rect including the border).
     pub panes: Vec<(usize, Rect)>,
     /// Header tabs that are shown: (pane index, rect).
     pub tabs: Vec<(usize, Rect)>,
     pub body: Rect,
+}
+
+impl Frames {
+    /// The pane a left click at `at` focuses: its tab, its card or the pane itself. The dock
+    /// and the other rows take no click.
+    pub fn focus_at(&self, at: Position) -> Option<usize> {
+        let tab = self.tabs.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
+        let card = || self.cards.iter().find(|(_, r, _)| r.contains(at)).map(|(i, _, _)| *i);
+        let pane = || self.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
+        tab.or_else(card).or_else(pane)
+    }
 }
 
 /// What a header tab needs to know about its pane.
@@ -263,6 +278,14 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         Some(s) => cards(s, &deck.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
         None => Vec::new(),
     };
+    // The cards are laid out first; the dock gets the rows under the last one, and none at all
+    // when some cards did not fit and the `+N more` line is drawn.
+    let dock = stack.and_then(|s| {
+        let agents: Vec<_> = deck.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        let end = cards.last().map_or(s.y, |(_, r, _)| r.y + r.height);
+        let free = if cards.len() < n { 0 } else { s.y + s.height - end };
+        sidebar::dock_rect(s, free, &agents)
+    });
 
     let panes = if n == 0 {
         Vec::new()
@@ -295,6 +318,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         sidebar,
         note,
         cards,
+        dock,
         panes,
         tabs,
         body,
@@ -440,7 +464,7 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
 
     header(f, frames.header, deck, &infos, now, tick);
     if let Some(s) = frames.sidebar {
-        sidebar::render(f, s, &frames, &infos, now, tick);
+        sidebar::render(f, s, &frames, &infos, &deck.limits_view(now), now, tick);
     }
     if deck.panes.is_empty() {
         overlay::welcome(f, frames.body, deck);

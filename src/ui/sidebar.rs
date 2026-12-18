@@ -2,7 +2,8 @@
 //! the bottom when the stats source has no process data.
 
 use super::{Frames, Info, card_block, theme};
-use crate::model::{self as fmt, EventKind, Status, clip};
+use crate::limits::LimitsView;
+use crate::model::{self as fmt, Agent, EventKind, Status, clip};
 use crate::pty::Kind;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -21,7 +22,78 @@ const SPARK_CAPTION_ROOM: usize = 18;
 /// What the last row says when no pane can be tied to its session (spec §4.6.8).
 pub const NO_PROCESS_DATA: &str = "no process data on this system";
 
-pub fn render(f: &mut Frame, _area: Rect, frames: &Frames, infos: &[Info], now: DateTime<Utc>, tick: u64) {
+/// The limits dock's three forms, from the most rows to the fewest (spec §6.5.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockForm {
+    /// A title row, then each agent's own rows: Claude 2, Codex 2, Gemini 1.
+    Full,
+    /// One row per agent, its most-used window.
+    PerAgent,
+    /// One row for every agent.
+    OneLine,
+}
+
+impl DockForm {
+    /// Rows the form takes with the agent kinds `kinds` present.
+    pub fn rows(self, kinds: &[Agent]) -> u16 {
+        let kinds = distinct(kinds);
+        match self {
+            DockForm::Full => 1 + kinds.iter().map(|&a| agent_rows(a)).sum::<u16>(),
+            DockForm::PerAgent => kinds.len() as u16,
+            DockForm::OneLine => 1,
+        }
+    }
+}
+
+/// Rows of an agent in the full form: its five-hour and weekly windows, or Gemini's one quota.
+fn agent_rows(agent: Agent) -> u16 {
+    match agent {
+        Agent::Claude | Agent::Codex => 2,
+        Agent::Gemini => 1,
+    }
+}
+
+fn distinct(kinds: &[Agent]) -> Vec<Agent> {
+    let mut kinds = kinds.to_vec();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+/// The largest form of the dock that fits in the `free_rows` under the cards, with the agent
+/// kinds `kinds` present; none without a row or without an agent.
+pub fn dock_form(free_rows: u16, kinds: &[Agent]) -> Option<DockForm> {
+    if kinds.is_empty() {
+        return None;
+    }
+    [DockForm::Full, DockForm::PerAgent, DockForm::OneLine]
+        .into_iter()
+        .find(|form| form.rows(kinds) <= free_rows)
+}
+
+/// The dock's rect in the `stack` of cards (the sidebar less its note row): the rows its form
+/// takes, at the bottom. `free_rows` are those under the last card, 0 when the `+N more` line
+/// is drawn, so the dock never takes a card's row or that line's.
+pub(super) fn dock_rect(stack: Rect, free_rows: u16, kinds: &[Agent]) -> Option<Rect> {
+    let rows = dock_form(free_rows, kinds)?.rows(kinds);
+    Some(Rect {
+        y: stack.y + stack.height - rows,
+        height: rows,
+        ..stack
+    })
+}
+
+/// Draws the cards, the `+N more` line, the note and, in `frames.dock`, the limits dock, whose
+/// rect stays blank until it has lines of its own.
+pub fn render(
+    f: &mut Frame,
+    _area: Rect,
+    frames: &Frames,
+    infos: &[Info],
+    _limits: &LimitsView,
+    now: DateTime<Utc>,
+    tick: u64,
+) {
     for (i, rect, compact) in &frames.cards {
         card(f, *rect, &infos[*i], *compact, now, tick);
     }
@@ -513,6 +585,26 @@ mod tests {
     fn long_places_keep_their_end() {
         assert_eq!(clip_start("/tmp/a/work", 20), "/tmp/a/work");
         assert_eq!(clip_start("/tmp/a/work", 6), "…/work");
+    }
+
+    #[test]
+    fn dock_form_ladder() {
+        let three = [Agent::Claude, Agent::Codex, Agent::Gemini];
+        let ladder: Vec<_> = [6, 5, 3, 2, 1, 0].iter().map(|&rows| dock_form(rows, &three)).collect();
+        assert_eq!(
+            ladder,
+            [
+                Some(DockForm::Full),
+                Some(DockForm::PerAgent),
+                Some(DockForm::PerAgent),
+                Some(DockForm::OneLine),
+                Some(DockForm::OneLine),
+                None,
+            ]
+        );
+        assert_eq!(dock_form(28, &[]), None, "no agent pane, no dock");
+        assert_eq!(dock_form(2, &[Agent::Gemini]), Some(DockForm::Full));
+        assert_eq!(dock_form(1, &[Agent::Gemini]), Some(DockForm::PerAgent));
     }
 
     #[test]

@@ -6,10 +6,11 @@ use chrono::{DateTime, Utc};
 use common::TempDir;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::{Position, Rect};
 use stalldeck::app::{Deck, Prefix};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
-use stalldeck::pty::Kind;
-use stalldeck::stats::{NullStats, Options, Update, start, start_with};
+use stalldeck::pty::{Kind, Pane};
+use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, start, start_with};
 use stalldeck::ui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -504,4 +505,209 @@ fn without_process_data_the_sidebar_says_so() {
     d.mode = stalldeck::app::Mode::Inspect;
     let text = screen(&mut d, 160, 45);
     assert!(text.contains("cwd") && text.contains("exited, code 3"), "{text}");
+}
+
+/// A source that can tie panes to sessions but finds none, so the sidebar has no note row
+/// whatever source the build has.
+struct Linked;
+
+impl StatsSource for Linked {
+    fn collect(&mut self, panes: &[PaneInfo]) -> Update {
+        NullStats.collect(panes)
+    }
+
+    fn has_process_data(&self) -> bool {
+        true
+    }
+}
+
+/// A deck on `Linked` whose panes are plain shells labelled as `kinds`: a test never starts a
+/// real agent.
+fn labelled_deck(kinds: &[Kind]) -> Deck {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let opts = Options {
+        home: Some(PathBuf::from("/nonexistent")),
+        desktop: false,
+        bell: false,
+        interval: Duration::from_secs(3600),
+        limits_dir: None,
+    };
+    let stats = start_with(Box::new(Linked), opts, dirty.clone());
+    let mut d = Deck::new(Prefix(']'), stats, dirty.clone(), std::env::temp_dir());
+    for &kind in kinds {
+        add_labelled(&mut d, kind);
+    }
+    d
+}
+
+/// One more pane running the test shell, labelled as `kind`.
+fn add_labelled(d: &mut Deck, kind: Kind) {
+    let id = 10_000 + d.panes.len() as u64;
+    let pane = Pane::spawn_command(
+        id,
+        kind,
+        common::shell().into(),
+        &[],
+        &std::env::temp_dir(),
+        (24, 80),
+        100,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("the test shell starts");
+    d.panes.push(pane);
+}
+
+/// Kills every pane's shell and waits until each has been reaped.
+fn stop(mut d: Deck) {
+    for p in &mut d.panes {
+        p.kill();
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    for p in &mut d.panes {
+        while p.exit_code().is_none() {
+            assert!(std::time::Instant::now() < end, "a test shell was not reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn frames(d: &Deck, w: u16, h: u16) -> ui::Frames {
+    ui::layout(Rect::new(0, 0, w, h), d)
+}
+
+/// The bottom row of the last card, plus one.
+fn cards_end(f: &ui::Frames) -> u16 {
+    f.cards.last().map_or(0, |(_, r, _)| r.y + r.height)
+}
+
+const THREE: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Gemini];
+
+#[test]
+fn dock_sits_at_the_bottom_of_the_sidebar() {
+    let mut d = labelled_deck(&[Kind::Claude, Kind::Shell]);
+    let f = frames(&d, 120, 30);
+    let s = f.sidebar.expect("sidebar");
+    let dock = f.dock.expect("a claude card and a shell card leave 17 rows");
+    assert_eq!(dock.y + dock.height, s.y + s.height, "{dock:?} in {s:?}");
+    assert_eq!((dock.x, dock.width), (s.x, s.width));
+    assert_eq!(dock.height, 3, "the full form: a title and claude's two rows");
+    assert!(dock.y >= cards_end(&f), "{dock:?} under {:?}", f.cards);
+    // The dock is blank for now; drawing the frame must still work.
+    let _ = screen(&mut d, 120, 30);
+    stop(d);
+
+    // With the note on the last row, the dock sits just above it.
+    let mut d = deck_without_process_data();
+    add_labelled(&mut d, Kind::Claude);
+    let f = frames(&d, 120, 30);
+    let (dock, note) = (f.dock.expect("dock"), f.note.expect("note"));
+    assert_eq!(dock.y + dock.height, note.y);
+    stop(d);
+}
+
+#[test]
+fn dock_degrades_with_the_free_rows() {
+    // Three agent cards take 21 rows; the full form needs 6 more, one per kind 3, one line 1.
+    let d = labelled_deck(&THREE);
+    for (sidebar, height) in [(28, 6), (27, 6), (26, 3), (24, 3), (23, 1), (22, 1)] {
+        let f = frames(&d, 120, sidebar + 2);
+        assert_eq!(f.sidebar.unwrap().height, sidebar);
+        let dock = f.dock.unwrap_or_else(|| panic!("no dock in {sidebar} rows"));
+        assert_eq!(dock.height, height, "sidebar of {sidebar} rows");
+        assert!(dock.y >= cards_end(&f), "sidebar of {sidebar} rows");
+    }
+    stop(d);
+}
+
+#[test]
+fn dock_is_hidden_without_free_rows() {
+    let d = labelled_deck(&THREE);
+    let f = frames(&d, 120, 23);
+    assert_eq!(f.cards.len(), 3);
+    assert!(f.cards.iter().all(|c| !c.2), "the cards fill 21 rows in full");
+    assert_eq!(f.dock, None);
+    stop(d);
+}
+
+#[test]
+fn dock_is_hidden_when_the_cards_overflow() {
+    let mut d = labelled_deck(&[Kind::Claude; 5]);
+    // 14 rows of sidebar: four compact cards and the "+1 more" line leave one row blank.
+    let f = frames(&d, 120, 16);
+    assert_eq!(f.cards.len(), 4);
+    assert_eq!(f.dock, None);
+    assert!(screen(&mut d, 120, 16).contains("+1 more"));
+    stop(d);
+}
+
+#[test]
+fn dock_is_hidden_without_a_sidebar() {
+    let mut d = labelled_deck(&[Kind::Claude]);
+    assert!(frames(&d, 120, 30).dock.is_some());
+    let f = frames(&d, 83, 30);
+    assert!(f.sidebar.is_none());
+    assert_eq!(f.dock, None, "below 84 columns");
+    d.sidebar = false;
+    assert_eq!(frames(&d, 120, 30).dock, None, "toggled off");
+    stop(d);
+}
+
+#[test]
+fn dock_is_hidden_with_only_shell_panes() {
+    let d = labelled_deck(&[Kind::Shell, Kind::Shell]);
+    assert_eq!(frames(&d, 120, 30).dock, None);
+    stop(d);
+    let d = labelled_deck(&[]);
+    assert_eq!(frames(&d, 120, 30).dock, None, "nor with no pane at all");
+}
+
+#[test]
+fn a_click_in_the_dock_does_nothing() {
+    let d = labelled_deck(&[Kind::Claude, Kind::Codex]);
+    let f = frames(&d, 120, 30);
+    let dock = f.dock.expect("dock");
+    for y in dock.y..dock.y + dock.height {
+        for x in dock.x..dock.x + dock.width {
+            assert_eq!(f.focus_at(Position::new(x, y)), None, "({x}, {y})");
+        }
+    }
+    let (_, card, _) = f.cards[1];
+    assert_eq!(
+        f.focus_at(Position::new(card.x + 2, card.y + 1)),
+        Some(1),
+        "cards still focus"
+    );
+    stop(d);
+}
+
+#[test]
+fn the_dock_follows_the_cards_compact_switch() {
+    // A sidebar of 22 rows: three agent cards leave one row, so the dock is one line.
+    let mut d = labelled_deck(&THREE);
+    let f = frames(&d, 120, 24);
+    assert_eq!(f.sidebar.unwrap().height, 22);
+    assert_eq!(f.dock.map(|r| r.height), Some(1));
+    // A fourth card turns them all compact, which frees ten rows: the full form.
+    add_labelled(&mut d, Kind::Claude);
+    let f = frames(&d, 120, 24);
+    assert!(f.cards.iter().all(|c| c.2));
+    assert_eq!(f.dock.map(|r| r.height), Some(6));
+    stop(d);
+}
+
+#[test]
+fn a_tiny_sidebar_has_no_dock() {
+    // The middle row keeps three rows while the screen has them: screens of 1 to 7 rows give
+    // sidebars of 1, 2, 3, 3, 3, 4 and 5 rows.
+    let mut d = labelled_deck(&THREE);
+    let mut seen = Vec::new();
+    for h in 1..=7 {
+        let f = frames(&d, 120, h);
+        let sidebar = f.sidebar.expect("sidebar").height;
+        seen.push(sidebar);
+        assert_eq!(f.dock, None, "sidebar of {sidebar} rows");
+        let _ = screen(&mut d, 120, h);
+    }
+    assert!(seen.contains(&5) && seen.contains(&1), "{seen:?}");
+    stop(d);
 }
