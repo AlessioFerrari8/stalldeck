@@ -21,7 +21,7 @@ pub enum Window {
 
 impl Window {
     /// The furthest a reset can plausibly be: the window's length plus slack.
-    fn max_ahead(self) -> TimeDelta {
+    pub(crate) fn max_ahead(self) -> TimeDelta {
         match self {
             Window::FiveHour => TimeDelta::hours(5) + TimeDelta::minutes(10),
             Window::Weekly | Window::Quota => TimeDelta::days(7) + TimeDelta::hours(1),

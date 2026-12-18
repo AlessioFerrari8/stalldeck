@@ -1,0 +1,415 @@
+//! Limit messages on a pane's screen (spec §6.5.7). Pure: the clock and the local offset are
+//! passed in.
+
+use super::snapshot::{Reading, Source, Window};
+use crate::model::Agent;
+use chrono::{DateTime, Days, FixedOffset, NaiveTime, TimeZone, Utc};
+
+/// Claude's hit line: `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`.
+const CLAUDE_HIT: &str = "You've hit your ";
+/// Claude's near-limit banner: `You've used 96% of your 5-hour limit · resets …`.
+const CLAUDE_NEAR: &str = "You've used ";
+/// Codex's hit, whose time follows `or try again at`.
+const CODEX_HIT: &str = "You've hit your usage limit.";
+const CODEX_AT: &str = "try again at ";
+/// Gemini's dialog, whose time follows `Access resets at`.
+const GEMINI_HIT: &str = "Usage limit reached for ";
+const GEMINI_AT: &str = "Access resets at ";
+/// Claude's line when a limit is over: a hit before it no longer holds.
+const LIMIT_RESET: &str = "Usage limit reset";
+/// A message is read from its row and this many rows after it.
+const ROWS_AFTER: usize = 3;
+/// A match right after one of these is quoted text, not the agent's message.
+const QUOTES: [char; 7] = ['"', '\'', '`', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}'];
+
+/// The phrases that open the agent's own messages: the pane's agent decides what is read.
+fn openings(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::Claude => &[CLAUDE_HIT, CLAUDE_NEAR],
+        Agent::Codex => &[CODEX_HIT],
+        Agent::Gemini => &[GEMINI_HIT],
+    }
+}
+
+/// The readings in a pane's text: at most one per window, from its last occurrence. A figure
+/// read off the screen is source `Screen`, observed `now`; a time without a zone is in `local`.
+pub fn scan(agent: Agent, text: &str, now: DateTime<Utc>, local: FixedOffset) -> Vec<Reading> {
+    // Every unquoted occurrence, in order: `Some(phrase)` opens a message, `None` is a reset.
+    let mut marks: Vec<(usize, Option<&str>)> = openings(agent)
+        .iter()
+        .flat_map(|&phrase| text.match_indices(phrase).map(move |(at, _)| (at, Some(phrase))))
+        .chain(text.match_indices(LIMIT_RESET).map(|(at, _)| (at, None)))
+        .filter(|&(at, _)| !quoted(text, at))
+        .collect();
+    marks.sort_by_key(|&(at, _)| at);
+
+    let mut readings: Vec<Reading> = Vec::new();
+    for (i, &(at, phrase)) in marks.iter().enumerate() {
+        let Some(phrase) = phrase else {
+            readings.clear();
+            continue;
+        };
+        // The message ends where the next one starts, or after its row and three more.
+        let next = marks.get(i + 1).map_or(text.len(), |&(next, _)| next);
+        let message = collapse(&text[at..rows_end(text, at).min(next)]);
+        let found = match phrase {
+            CLAUDE_HIT | CLAUDE_NEAR => claude(&message, now),
+            CODEX_HIT => quota(&message, CODEX_AT, false, now, local).map(|t| (Window::Quota, 100.0, t)),
+            _ => quota(&message, GEMINI_AT, true, now, local).map(|t| (Window::Quota, 100.0, t)),
+        };
+        let Some((window, used_pct, reset)) = found else {
+            continue;
+        };
+        // A reset in the past (a dated one rolled into next year) or too far ahead is a mis-read.
+        if reset <= now || reset - now > window.max_ahead() {
+            continue;
+        }
+        if let Some(reading) = Reading::new(agent, window, used_pct, Some(reset), Source::Screen, now) {
+            readings.retain(|r| r.window != window);
+            readings.push(reading);
+        }
+    }
+    readings
+}
+
+/// The match at `at` is quoted: a quote right before it, or its row starts with `>`.
+fn quoted(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    if before.ends_with(QUOTES) {
+        return true;
+    }
+    let row = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+    row.trim_start_matches(|c: char| c.is_whitespace() || c == '│')
+        .starts_with('>')
+}
+
+/// The end of the row holding `at` and of the `ROWS_AFTER` rows after it.
+fn rows_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .match_indices('\n')
+        .nth(ROWS_AFTER)
+        .map_or(text.len(), |(i, _)| at + i)
+}
+
+/// The rows as one line: dialog borders dropped, whitespace collapsed.
+fn collapse(rows: &str) -> String {
+    rows.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Claude's hit line or near-limit banner: its window, its use and its reset. The time is read
+/// by stalltop's `parse_limit`, given a hit line rebuilt from the message's own words.
+#[cfg(stalltop)]
+fn claude(message: &str, now: DateTime<Utc>) -> Option<(Window, f64, DateTime<Utc>)> {
+    let (used_pct, rest) = match message.strip_prefix(CLAUDE_HIT) {
+        Some(rest) => (100.0, rest),
+        None => {
+            let (pct, rest) = message.strip_prefix(CLAUDE_NEAR)?.split_once("% of your ")?;
+            let number = !pct.is_empty() && pct.len() <= 5 && pct.chars().all(|c| c.is_ascii_digit() || c == '.');
+            (number.then(|| pct.parse().ok()).flatten()?, rest)
+        }
+    };
+    let (kind, rest) = rest.split_once(" limit")?;
+    let window = match kind {
+        "5-hour" | "session" => Window::FiveHour,
+        "weekly" => Window::Weekly,
+        _ => return None,
+    };
+    // `· resets <when> (<zone>)`, one of the ` · ` parts after the limit's name.
+    let when = rest
+        .strip_prefix(" · ")?
+        .split(" · ")
+        .find_map(|part| part.strip_prefix("resets "))?;
+    let when = &when[..=when.find(')')?];
+    if !when.contains('(') {
+        return None;
+    }
+    let line = format!("{CLAUDE_HIT}{kind} limit · resets {when}");
+    let reset = stalltop::limits::parse_limit(&line, now)?.reset_at?;
+    Some((window, used_pct, reset))
+}
+
+/// Without stalltop there is no parser for Claude's times (spec §4.6.8): nothing is read.
+#[cfg(not(stalltop))]
+fn claude(_message: &str, _now: DateTime<Utc>) -> Option<(Window, f64, DateTime<Utc>)> {
+    None
+}
+
+/// Codex's or Gemini's hit: the time after `marker`, ended by a period or the message's end.
+/// Gemini's zone abbreviation (`PST`) is skipped and ignored: the time is read as local.
+fn quota(message: &str, marker: &str, zone: bool, now: DateTime<Utc>, local: FixedOffset) -> Option<DateTime<Utc>> {
+    let (_, after) = message.split_once(marker)?;
+    let (time, rest) = clock(after)?;
+    let mut rest = rest.trim_start();
+    if zone {
+        let word = rest.find(|c: char| !c.is_ascii_uppercase()).unwrap_or(rest.len());
+        if (2..=5).contains(&word) {
+            rest = &rest[word..];
+        }
+    }
+    if !(rest.is_empty() || rest.starts_with('.')) {
+        return None;
+    }
+    next_local(time, now, local)
+}
+
+/// `h:mm AM` / `h:mm PM` (either case, the space optional) at the start of `s`, and what follows.
+fn clock(s: &str) -> Option<(NaiveTime, &str)> {
+    let (hour, rest) = s.split_once(':')?;
+    if hour.is_empty() || hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let minute = rest.get(..2)?;
+    if !minute.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest[2..].strip_prefix(' ').unwrap_or(&rest[2..]);
+    let meridiem = rest.get(..2)?;
+    let pm = if meridiem.eq_ignore_ascii_case("am") {
+        false
+    } else if meridiem.eq_ignore_ascii_case("pm") {
+        true
+    } else {
+        return None;
+    };
+    let rest = &rest[2..];
+    if rest.starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    if !(1..=12).contains(&hour) {
+        return None;
+    }
+    let time = NaiveTime::from_hms_opt(hour % 12 + if pm { 12 } else { 0 }, minute.parse().ok()?, 0)?;
+    Some((time, rest))
+}
+
+/// The next time the local clock shows `time` after `now`: today, else tomorrow.
+fn next_local(time: NaiveTime, now: DateTime<Utc>, local: FixedOffset) -> Option<DateTime<Utc>> {
+    let here = now.with_timezone(&local);
+    let mut date = here.date_naive();
+    let mut at = local.from_local_datetime(&date.and_time(time)).single()?;
+    if at <= here {
+        date = date.checked_add_days(Days::new(1))?;
+        at = local.from_local_datetime(&date.and_time(time)).single()?;
+    }
+    Some(at.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::snapshot::{Source, Window};
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// 16:00 in Rome (CET, UTC+1).
+    fn now() -> DateTime<Utc> {
+        utc("2026-12-10T15:00:00Z")
+    }
+
+    fn local() -> FixedOffset {
+        FixedOffset::east_opt(3600).unwrap()
+    }
+
+    fn one(readings: Vec<Reading>) -> Reading {
+        assert_eq!(readings.len(), 1, "{readings:?}");
+        readings[0]
+    }
+
+    const CODEX: &str = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 3:45 PM.";
+    const GEMINI: &str = "Usage limit reached for all Pro models.\nAccess resets at 3:42 PM PST.";
+
+    #[cfg(stalltop)]
+    #[test]
+    fn claude_hit_is_read() {
+        let r = one(scan(
+            Agent::Claude,
+            "You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)",
+            now(),
+            local(),
+        ));
+        assert_eq!(r.agent, Agent::Claude);
+        assert_eq!(r.window, Window::FiveHour);
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T20:10:00Z")));
+        assert_eq!(r.source, Source::Screen);
+        assert_eq!(r.observed_at, now());
+    }
+
+    #[cfg(stalltop)]
+    #[test]
+    fn weekly_hit_with_a_date() {
+        let r = one(scan(
+            Agent::Claude,
+            "You've hit your weekly limit · resets Dec 11, 3am (Europe/Rome)",
+            now(),
+            local(),
+        ));
+        assert_eq!(r.window, Window::Weekly);
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(utc("2026-12-11T02:00:00Z")));
+    }
+
+    #[cfg(stalltop)]
+    #[test]
+    fn a_hit_with_the_credits_suffix_is_read() {
+        let r = one(scan(
+            Agent::Claude,
+            "You've hit your 5-hour limit · resets 9:10pm (Europe/Rome) · out of usage credits",
+            now(),
+            local(),
+        ));
+        assert_eq!(r.window, Window::FiveHour);
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T20:10:00Z")));
+    }
+
+    #[cfg(stalltop)]
+    #[test]
+    fn the_near_limit_banner_is_a_reading_of_its_percentage() {
+        let r = one(scan(
+            Agent::Claude,
+            "You've used 96% of your 5-hour limit · resets 3:10pm (Europe/Rome) · /upgrade to keep using Claude Code",
+            utc("2026-12-10T12:00:00Z"),
+            local(),
+        ));
+        assert_eq!(r.window, Window::FiveHour);
+        assert_eq!(r.used_pct, 96.0);
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:10:00Z")));
+        assert_eq!(r.source, Source::Screen);
+    }
+
+    #[test]
+    fn codex_hit_is_a_quota_reading() {
+        // 16:00 local: 3:45 PM has passed, so it is tomorrow's.
+        let r = one(scan(Agent::Codex, CODEX, now(), local()));
+        assert_eq!(r.agent, Agent::Codex);
+        assert_eq!(r.window, Window::Quota);
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(utc("2026-12-11T14:45:00Z")));
+        assert_eq!(r.source, Source::Screen);
+        // 11:00 local: today's.
+        let r = one(scan(Agent::Codex, CODEX, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:45:00Z")));
+    }
+
+    #[test]
+    fn gemini_dialog_is_a_quota_reading() {
+        // PST is ignored: the time is the machine's local time.
+        let r = one(scan(Agent::Gemini, GEMINI, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.agent, Agent::Gemini);
+        assert_eq!(r.window, Window::Quota);
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:42:00Z")));
+        assert_eq!(r.source, Source::Screen);
+    }
+
+    #[test]
+    fn a_bordered_dialog_is_read() {
+        let text = "\
+╭──────────────────────────────────────────╮
+│ Usage limit reached for all Pro models.  │
+│                                          │
+│ Access resets at 3:42 PM PST.            │
+╰──────────────────────────────────────────╯";
+        let r = one(scan(Agent::Gemini, text, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:42:00Z")));
+    }
+
+    #[test]
+    fn a_message_split_over_rows_is_read() {
+        let text = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit\nhttps://chatgpt.com/codex/settings/usage to purchase more credits or try again\nat 3:45 PM.";
+        let r = one(scan(Agent::Codex, text, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:45:00Z")));
+        #[cfg(stalltop)]
+        {
+            let text = "You've hit your 5-hour limit · resets\n9:10pm (Europe/Rome)";
+            let r = one(scan(Agent::Claude, text, now(), local()));
+            assert_eq!(r.resets_at, Some(utc("2026-12-10T20:10:00Z")));
+        }
+    }
+
+    #[test]
+    fn quoted_text_does_not_match() {
+        let claude = "> the CLI prints \"You've hit your 5-hour limit\" when the quota ends";
+        assert!(scan(Agent::Claude, claude, now(), local()).is_empty());
+        let claude = "the CLI prints 'You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)'";
+        assert!(scan(Agent::Claude, claude, now(), local()).is_empty());
+        let claude = "> You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)";
+        assert!(scan(Agent::Claude, claude, now(), local()).is_empty());
+        // The same Codex line is read bare, and not quoted or on a `>` row.
+        assert_eq!(scan(Agent::Codex, CODEX, now(), local()).len(), 1);
+        for quote in ['"', '\'', '`'] {
+            let text = format!("it says {quote}{CODEX}{quote}");
+            assert!(scan(Agent::Codex, &text, now(), local()).is_empty(), "{quote}");
+        }
+        assert!(scan(Agent::Codex, &format!("> {CODEX}"), now(), local()).is_empty());
+        assert!(scan(Agent::Codex, &format!("  > why {CODEX}"), now(), local()).is_empty());
+        let boxed = format!("│ > {}", GEMINI.replace('\n', " │\n│ "));
+        assert!(scan(Agent::Gemini, &boxed, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn wrong_agent_does_not_match() {
+        let claude = "You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)";
+        assert!(scan(Agent::Codex, claude, now(), local()).is_empty());
+        assert!(scan(Agent::Gemini, claude, now(), local()).is_empty());
+        assert!(scan(Agent::Claude, CODEX, now(), local()).is_empty());
+        assert!(scan(Agent::Gemini, CODEX, now(), local()).is_empty());
+        assert!(scan(Agent::Claude, GEMINI, now(), local()).is_empty());
+        assert!(scan(Agent::Codex, GEMINI, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn usage_limit_reset_cancels_a_hit() {
+        let text = format!("{CODEX}\nUsage limit reset · continuing automatically");
+        assert!(scan(Agent::Codex, &text, now(), local()).is_empty());
+        let text = "You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)\n\n\n\n\nUsage limit reset · continuing automatically";
+        assert!(scan(Agent::Claude, text, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn a_hit_after_a_reset_counts() {
+        let text = format!("Usage limit reset · continuing automatically\n{GEMINI}");
+        let r = one(scan(Agent::Gemini, &text, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:42:00Z")));
+    }
+
+    #[test]
+    fn the_last_occurrence_wins() {
+        let later = CODEX.replace("3:45 PM", "5:05 PM");
+        let text = format!("{CODEX}\n{later}");
+        let r = one(scan(Agent::Codex, &text, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T16:05:00Z")));
+        let text = format!("{later}\n{CODEX}");
+        let r = one(scan(Agent::Codex, &text, utc("2026-12-10T10:00:00Z"), local()));
+        assert_eq!(r.resets_at, Some(utc("2026-12-10T14:45:00Z")));
+        #[cfg(stalltop)]
+        {
+            let text = "You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)\nYou've hit your weekly limit · resets Dec 11, 3am (Europe/Rome)\nYou've used 96% of your 5-hour limit · resets 6:10pm (Europe/Rome)";
+            let readings = scan(Agent::Claude, text, now(), local());
+            assert_eq!(readings.len(), 2, "{readings:?}");
+            let five = readings.iter().find(|r| r.window == Window::FiveHour).unwrap();
+            assert_eq!(five.used_pct, 96.0);
+            assert_eq!(five.resets_at, Some(utc("2026-12-10T17:10:00Z")));
+            assert!(readings.iter().any(|r| r.window == Window::Weekly));
+        }
+    }
+
+    #[test]
+    fn a_hit_without_a_reset_time_is_ignored() {
+        let codex = CODEX.replace("at 3:45 PM.", "later.");
+        assert!(scan(Agent::Codex, &codex, now(), local()).is_empty());
+        let gemini = "Usage limit reached for all Pro models.";
+        assert!(scan(Agent::Gemini, gemini, now(), local()).is_empty());
+        let claude = "You've hit your 5-hour limit · resets soon";
+        assert!(scan(Agent::Claude, claude, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn a_reset_in_the_past_is_ignored() {
+        let text = "You've hit your weekly limit · resets Dec 11, 3am (Europe/Rome)";
+        assert!(scan(Agent::Claude, text, utc("2026-12-12T12:00:00Z"), local()).is_empty());
+    }
+}
