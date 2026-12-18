@@ -3,6 +3,7 @@
 use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
+use crate::limits::launch::{self, TapSetup};
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
@@ -10,7 +11,7 @@ use crate::stats::{PaneInfo, Stats, Update};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -198,6 +199,10 @@ pub struct Deck {
     /// Where layouts are saved (see `layout::dir`); `None` when there is no home to keep them
     /// in, and then nothing is saved.
     pub layouts_dir: Option<PathBuf>,
+    /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
+    pub tap: TapSetup,
+    /// The limits notes raised so far, each raised once.
+    limits_notes: HashSet<String>,
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -228,6 +233,8 @@ impl Deck {
             pending_bell: false,
             ctx_levels: HashMap::new(),
             layouts_dir: None,
+            tap: TapSetup::off(),
+            limits_notes: HashSet::new(),
             stats,
             dirty,
             next_id: 1,
@@ -280,6 +287,25 @@ impl Deck {
             .map(|(t, _)| t.as_str())
     }
 
+    /// The arguments `kind`'s program starts with in `cwd`, given `args`: what the deck's two
+    /// spawn sites, a new pane and a restart, both pass to `Pane::spawn_command`. A Claude pane
+    /// gets the limits tap first (spec §6.5.5); a reason not to is raised once as an alert.
+    pub fn launch_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Vec<String> {
+        let plan = launch::plan(&self.tap, kind, cwd, args);
+        if let Some(note) = plan.note {
+            self.limits_note(note);
+        }
+        plan.args
+    }
+
+    /// Raises `note` (`limits: ...`) as an alert titled `limits`, once per deck.
+    pub fn limits_note(&mut self, note: String) {
+        if self.limits_notes.insert(note.clone()) {
+            let body = note.strip_prefix("limits: ").unwrap_or(&note).to_string();
+            self.alert(None, LogLevel::Warn, "limits".into(), body);
+        }
+    }
+
     /// Starts `kind` in `cwd` and focuses it.
     pub fn add_pane(&mut self, kind: Kind, cwd: &Path) -> Result<()> {
         self.add_pane_with_args(kind, cwd, &[])
@@ -295,6 +321,7 @@ impl Deck {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display());
         }
+        let args = self.launch_args(kind, cwd, args);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let pane = Pane::spawn_command(
             self.next_id,
@@ -325,14 +352,10 @@ impl Deck {
     /// With `resume` the agent is asked to continue its last session. The old pane is
     /// dropped, which kills what is left of its program; its name and last session stay.
     fn respawn(&mut self, i: usize, resume: bool) -> Result<()> {
-        let old = self.panes.get(i).context("no pane to restart")?;
-        let kind = old.kind;
-        let args = if resume {
-            kind.resume_args(old.last_session.as_deref())
-        } else {
-            Vec::new()
-        };
+        let args = self.respawn_args(i, resume)?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let old = &self.panes[i];
+        let kind = old.kind;
         let mut pane = Pane::spawn_command(
             self.next_id,
             kind,
@@ -350,6 +373,18 @@ impl Deck {
         self.focus = i;
         self.publish_panes();
         Ok(())
+    }
+
+    /// The arguments pane `i`'s program starts again with: the resume ones with `resume`.
+    fn respawn_args(&mut self, i: usize, resume: bool) -> Result<Vec<String>> {
+        let old = self.panes.get(i).context("no pane to restart")?;
+        let (kind, cwd) = (old.kind, old.cwd.clone());
+        let args = if resume {
+            kind.resume_args(old.last_session.as_deref())
+        } else {
+            Vec::new()
+        };
+        Ok(self.launch_args(kind, &cwd, &args))
     }
 
     /// `r` and `R`: restarts the focused pane once its program has exited. A pane that still
@@ -2052,5 +2087,76 @@ mod tests {
         assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
         assert_eq!(expand_home("/a"), PathBuf::from("/a"));
         assert_eq!(expand_home("~bob"), PathBuf::from("~bob"));
+    }
+
+    /// A tap on `base`: limits in `base/limits`, the Claude root in `base/root`.
+    fn tap_on(base: &TempDir) -> TapSetup {
+        std::fs::create_dir_all(base.path().join("root")).unwrap();
+        TapSetup {
+            enabled: true,
+            exe: PathBuf::from("/opt/stalldeck/bin/stalldeck"),
+            limits_dir: base.path().join("limits"),
+            mode: launch::TapMode::Auto,
+            claude_root: base.path().join("root"),
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn launch_args_puts_the_settings_first() {
+        let base = TempDir::new("deck-launch");
+        let mut d = deck();
+        d.tap = tap_on(&base);
+        let file = base.path().join("limits").join(launch::SETTINGS);
+        let args = d.launch_args(Kind::Claude, base.path(), &strings(&["--resume", "abc"]));
+        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
+        expected.extend(strings(&["--resume", "abc"]));
+        assert_eq!(args, expected);
+        assert!(file.is_file());
+        assert_eq!(d.launch_args(Kind::Shell, base.path(), &[]), Vec::<String>::new());
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn launch_args_raises_a_note_once() {
+        let base = TempDir::new("deck-launch-note");
+        let mut d = deck();
+        d.tap = tap_on(&base);
+        std::fs::write(
+            base.path().join("root/settings.json"),
+            r#"{"statusLine":{"type":"command","command":"mine"}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let args = d.launch_args(Kind::Claude, base.path(), &strings(&["--continue"]));
+            assert_eq!(args, strings(&["--continue"]), "untapped");
+        }
+        assert_eq!(d.log.len(), 1, "{:?}", d.log);
+        let entry = &d.log[0];
+        assert_eq!(entry.title, "limits");
+        let shown = format!("{}: {}", entry.title, entry.body);
+        assert_eq!(shown, launch::STATUS_LINE_SET);
+    }
+
+    #[test]
+    fn respawn_goes_through_the_same_helper() {
+        let base = TempDir::new("deck-respawn");
+        let Some((_, args)) = testing::script("exit 0", Some("exit 0")) else {
+            return;
+        };
+        let mut d = deck();
+        // A shell stands in for Claude: nothing here starts the real program.
+        d.add_pane_with_args(Kind::Shell, base.path(), &args).unwrap();
+        d.panes[0].kind = Kind::Claude;
+        d.panes[0].last_session = Some("abc".into());
+        d.tap = tap_on(&base);
+        let file = base.path().join("limits").join(launch::SETTINGS);
+        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
+        expected.extend(strings(&["--resume", "abc"]));
+        assert_eq!(d.respawn_args(0, true).unwrap(), expected);
+        assert_eq!(d.respawn_args(0, false).unwrap(), expected[..2].to_vec());
     }
 }

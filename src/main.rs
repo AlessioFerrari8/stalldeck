@@ -8,6 +8,7 @@ use crossterm::event::{
 use crossterm::execute;
 use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
 use stalldeck::layout::{self, Layout};
+use stalldeck::limits::launch::TapSetup;
 use stalldeck::platform::{self, Tty, TtyWatch};
 use stalldeck::pty::{DEFAULT_HISTORY, Kind};
 use stalldeck::stats::{self, Options};
@@ -237,6 +238,12 @@ fn main() -> Result<()> {
     deck.bell = !args.no_bell;
     deck.history = args.history;
     deck.layouts_dir = layouts_dir;
+    // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5).
+    let (tap, notes) = TapSetup::from_env(args.home.as_deref());
+    deck.tap = tap;
+    for note in notes {
+        deck.limits_note(note);
+    }
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
