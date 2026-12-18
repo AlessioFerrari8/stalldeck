@@ -307,6 +307,12 @@ impl Pane {
         self.emu.lock().is_ok_and(|e| e.modes().bracketed_paste)
     }
 
+    /// The emulator itself, for a test that holds its lock as the reader would.
+    #[cfg(test)]
+    pub(crate) fn emu_for_test(&self) -> Arc<Mutex<Emulator>> {
+        self.emu.clone()
+    }
+
     /// Asks the program to stop. Dropping the pane kills it as well.
     pub fn kill(&mut self) {
         let _ = self.child.kill();

@@ -186,7 +186,43 @@ fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
 }
 
 /// Panics of threads other than the main one, printed once the terminal is restored.
-static LATE_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LATE_PANICS: Mutex<LatePanics> = Mutex::new(LatePanics::new());
+
+/// The late panics kept, at most this many distinct ones: a panic that repeats every poll (a
+/// caught one goes through the hook too) must not grow memory or flood the exit.
+const LATE_MAX: usize = 16;
+
+/// The first `LATE_MAX` distinct panic messages, and how many others there were.
+struct LatePanics {
+    kept: Vec<String>,
+    more: usize,
+}
+
+impl LatePanics {
+    const fn new() -> LatePanics {
+        LatePanics {
+            kept: Vec::new(),
+            more: 0,
+        }
+    }
+
+    fn push(&mut self, message: String) {
+        if self.kept.len() < LATE_MAX && !self.kept.contains(&message) {
+            self.kept.push(message);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    /// What to print at exit: the kept messages, then `(+K more)` when some were not kept.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = self.kept.clone();
+        if self.more > 0 {
+            lines.push(format!("(+{} more)", self.more));
+        }
+        lines
+    }
+}
 
 /// `stalldeck __statusline [LIMITS_DIR]`, which Claude's status line runs: before clap and
 /// before the terminal check. It exits 0 and prints nothing, whatever happens, a panic
@@ -303,7 +339,7 @@ fn main() -> Result<()> {
     if let Err(e) = ratatui::try_restore() {
         let _ = writeln!(std::io::stderr(), "stalldeck: cannot restore the terminal: {e}");
     }
-    for late in LATE_PANICS.lock().map(|l| l.clone()).unwrap_or_default() {
+    for late in LATE_PANICS.lock().map(|l| l.lines()).unwrap_or_default() {
         let _ = writeln!(std::io::stderr(), "stalldeck: a thread panicked: {late}");
     }
     // What the run cost, once the screen is back: also after a signal, which ends `run` too.
@@ -436,6 +472,25 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn late_panics_are_capped_and_counted() {
+        let mut late = LatePanics::new();
+        for n in 0..LATE_MAX + 5 {
+            late.push(format!("panic {n}"));
+        }
+        // A repeat of one already kept only counts.
+        late.push("panic 0".into());
+        let lines = late.lines();
+        assert_eq!(lines.len(), LATE_MAX + 1, "{lines:?}");
+        assert_eq!(lines[0], "panic 0");
+        assert_eq!(lines[LATE_MAX - 1], format!("panic {}", LATE_MAX - 1));
+        assert_eq!(lines[LATE_MAX], "(+6 more)");
+        let mut few = LatePanics::new();
+        few.push("once".into());
+        assert_eq!(few.lines(), ["once"]);
+        assert!(LatePanics::new().lines().is_empty());
+    }
 
     #[test]
     fn specs_take_a_directory_and_a_name() {

@@ -4,7 +4,7 @@ use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, TapSetup};
-use crate::limits::{LimitsView, Reading, banner};
+use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, Session, Status};
 use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
@@ -32,6 +32,11 @@ const SCAN_EVERY: Duration = Duration::from_secs(1);
 const SCAN_ROWS: usize = 200;
 /// The screen readings kept per agent kind.
 const SCREEN_CAP: usize = 8;
+/// The resets remembered per pane, to know an old message read again (`stale_repeat`).
+const SEEN_CAP: usize = 32;
+/// How many days later an old message's time can resolve to: a reset is never read further
+/// ahead than a week and an hour.
+const REPEAT_DAYS: i64 = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -215,6 +220,9 @@ pub struct Deck {
     screen: Vec<Reading>,
     /// Per pane id, the `Pane::rev` last scanned and when.
     scans: HashMap<u64, (u64, Instant)>,
+    /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
+    /// the reset passes, at most `SEEN_CAP`: a message still on screen read again later.
+    seen: HashMap<u64, Vec<(Agent, Window, DateTime<Utc>)>>,
     /// How many times a pane's text was scanned.
     #[cfg(test)]
     scans_done: usize,
@@ -252,6 +260,7 @@ impl Deck {
             limits_notes: HashSet::new(),
             screen: Vec::new(),
             scans: HashMap::new(),
+            seen: HashMap::new(),
             #[cfg(test)]
             scans_done: 0,
             stats,
@@ -476,6 +485,7 @@ impl Deck {
     /// readings, and a time without a zone is in `local`. Readings whose window is over go.
     pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
         self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let mut found = Vec::new();
         for pane in &self.panes {
             let Some(agent) = pane.kind.agent() else { continue };
@@ -493,7 +503,20 @@ impl Deck {
             {
                 self.scans_done += 1;
             }
-            found.extend(banner::scan(agent, &text, utc, local));
+            let seen = self.seen.entry(pane.id).or_default();
+            for reading in banner::scan(agent, &text, utc, local) {
+                let Some(reset) = reading.resets_at else { continue };
+                if stale_repeat(seen, &reading, reset) {
+                    continue;
+                }
+                if !seen.contains(&(agent, reading.window, reset)) {
+                    if seen.len() == SEEN_CAP {
+                        seen.remove(0);
+                    }
+                    seen.push((agent, reading.window, reset));
+                }
+                found.push(reading);
+            }
         }
         for reading in found {
             self.keep_screen(reading);
@@ -1178,6 +1201,19 @@ impl Deck {
 /// (rate-limited) count. They are visited by rank, then oldest first, then by index: from
 /// the focused one to the one after it, round again at the end; from anywhere else, to the
 /// first.
+/// A message read again after its reset: a time without a date means its next occurrence, so
+/// the same words now give the same clock time one or more days later. A false hit is worse
+/// than a missed one, so a reset whole days after one this pane already gave, for the same agent
+/// and window (within the 2 minutes messages are rounded to), is that old message.
+fn stale_repeat(seen: &[(Agent, Window, DateTime<Utc>)], reading: &Reading, reset: DateTime<Utc>) -> bool {
+    let slack = chrono::TimeDelta::minutes(2);
+    seen.iter()
+        .filter(|&&(agent, window, _)| agent == reading.agent && window == reading.window)
+        .any(|&(_, _, before)| {
+            (1..=REPEAT_DAYS).any(|days| (reset - (before + chrono::TimeDelta::days(days))).abs() <= slack)
+        })
+}
+
 pub fn next_waiting(cands: &[(usize, u8, Option<DateTime<Utc>>)], focus: usize) -> Option<usize> {
     let mut order: Vec<_> = cands.iter().filter(|c| c.1 <= 1).collect();
     order.sort_by_key(|&&(i, rank, since)| (rank, since, i));
@@ -2323,20 +2359,104 @@ mod tests {
     #[test]
     fn scan_screens_runs_at_most_once_a_second_per_pane() {
         let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Gemini, "while :; do echo tick; sleep 0.1; done") else {
+        let Some(i) = scripted(&mut d, Kind::Gemini, "echo one; sleep 0.5; echo two; sleep 30") else {
             return;
         };
-        shows(&d, i, "tick");
+        shows(&d, i, "one");
+        // A scan can miss a round while the reader holds the screen: retry until one is made.
         let (t0, utc) = (Instant::now(), Utc::now());
-        d.scan_screens(t0, utc, rome());
-        assert_eq!(d.scans_done, 1);
-        let rev = d.panes[i].rev();
-        wait_until("more output", || d.panes[i].rev() != rev);
+        wait_until("a first scan", || {
+            d.scan_screens(t0, utc, rome());
+            d.scans_done == 1
+        });
+        shows(&d, i, "two");
         d.scan_screens(t0 + Duration::from_millis(500), utc, rome());
         d.scan_screens(t0 + Duration::from_millis(999), utc, rome());
         assert_eq!(d.scans_done, 1, "changed, but within the second");
         d.scan_screens(t0 + Duration::from_secs(1), utc, rome());
         assert_eq!(d.scans_done, 2);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn a_busy_pane_records_nothing_and_is_retried() {
+        let mut d = deck();
+        let Some(i) = scripted(&mut d, Kind::Codex, "echo busy; sleep 30") else {
+            return;
+        };
+        shows(&d, i, "busy");
+        let emu = d.panes[i].emu_for_test();
+        let guard = emu.lock().unwrap();
+        let t0 = Instant::now();
+        d.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(d.scans_done, 0);
+        assert!(d.scans.is_empty(), "nothing recorded for a missed round");
+        drop(guard);
+        // At once, not a second later: the missed round did not start the throttle.
+        d.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(d.scans_done, 1);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn a_closed_pane_is_forgotten() {
+        let mut d = deck();
+        let Some(i) = scripted(&mut d, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
+            return;
+        };
+        shows(&d, i, "Access resets");
+        let id = d.panes[i].id;
+        d.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
+        assert!(d.scans.contains_key(&id) && d.seen.contains_key(&id));
+        stop(&mut d);
+        d.panes.clear();
+        d.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
+        assert!(!d.scans.contains_key(&id) && !d.seen.contains_key(&id));
+    }
+
+    #[test]
+    fn a_stale_hit_does_not_come_back_for_the_next_day() {
+        let mut d = deck();
+        let script = format!("{GEMINI_HIT}; sleep 1; echo more; sleep 1; echo again; sleep 30");
+        let Some(i) = scripted(&mut d, Kind::Gemini, &script) else {
+            return;
+        };
+        shows(&d, i, "Access resets");
+        let t0 = Instant::now();
+        d.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
+        assert_eq!(d.screen[0].resets_at, Some(at("2026-12-10T14:42:00Z")));
+        // After the reset the dialog is still in the scanned rows: read again, its time now
+        // means tomorrow's 3:42 PM, which is the same message, not a new hit.
+        shows(&d, i, "more");
+        d.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
+        assert_eq!(d.scans_done, 2);
+        assert!(d.screen.is_empty(), "no new reading: {:?}", d.screen);
+        // Days later still not.
+        shows(&d, i, "again");
+        d.scan_screens(t0 + Duration::from_secs(4), at("2026-12-12T15:00:00Z"), rome());
+        assert_eq!(d.scans_done, 3);
+        assert!(d.screen.is_empty(), "no new reading: {:?}", d.screen);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn a_new_hit_after_a_stale_one_counts() {
+        let mut d = deck();
+        let later = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 5:10 PM PST.\\n'";
+        let script = format!("{GEMINI_HIT}; sleep 1; {later}; sleep 30");
+        let Some(i) = scripted(&mut d, Kind::Gemini, &script) else {
+            return;
+        };
+        shows(&d, i, "3:42 PM");
+        let t0 = Instant::now();
+        d.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        assert_eq!(d.screen.len(), 1);
+        shows(&d, i, "5:10 PM");
+        d.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
+        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
+        assert_eq!(d.screen[0].resets_at, Some(at("2026-12-10T16:10:00Z")));
+        assert_eq!(d.screen[0].observed_at, at("2026-12-10T15:00:00Z"));
         stop(&mut d);
     }
 
