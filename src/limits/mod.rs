@@ -1,5 +1,7 @@
 //! The limits dock's data (spec §6.5): what the agents report about their own limits.
 
+#[cfg(stalltop)]
+pub mod codex;
 pub mod launch;
 pub mod snapshot;
 pub mod tap;
