@@ -329,9 +329,13 @@ pub fn status_mark(status: &Status, tick: u64) -> (&'static str, Style) {
 /// Where the context gauge changes colour.
 pub const MARKS: [f64; 2] = [0.6, 0.85];
 
-/// Gauge colour by how full the context is.
+/// Gauge colour by how full the context is, in the theme in use.
 pub fn fill(frac: f64) -> Color {
-    let t = t();
+    fill_in(t(), frac)
+}
+
+/// Gauge colour by how full something is, in `t`: good below 60 %, warn below 85 %, else bad.
+pub fn fill_in(t: &Theme, frac: f64) -> Color {
     if frac < MARKS[0] {
         t.good
     } else if frac < MARKS[1] {

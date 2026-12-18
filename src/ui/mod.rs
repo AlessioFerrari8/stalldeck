@@ -1,5 +1,6 @@
 //! Drawing. `layout` is shared with mouse handling so clicks hit what was drawn.
 
+pub mod limits;
 pub mod overlay;
 pub mod pane;
 pub mod sidebar;
@@ -9,7 +10,7 @@ use crate::app::{Deck, Mode};
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -448,7 +449,13 @@ pub(crate) fn tilde(path: &std::path::Path, home: Option<&std::path::Path>) -> S
     }
 }
 
+/// Draws the deck at `now`, with times of day in the machine's local zone.
 pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
+    render_at(f, deck, now, Local::now().offset().fix());
+}
+
+/// Draws the deck at `now`, with times of day in `zone`, which is read once per frame.
+pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: FixedOffset) {
     let frames = layout(f.area(), deck);
     // Panes follow their rect: the program inside sees the real size.
     for (i, r) in &frames.panes {
@@ -464,7 +471,7 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
 
     header(f, frames.header, deck, &infos, now, tick);
     if let Some(s) = frames.sidebar {
-        sidebar::render(f, s, &frames, &infos, &deck.limits_view(now), now, tick);
+        sidebar::render(f, s, &frames, &infos, &deck.limits_view(now), now, zone, tick);
     }
     if deck.panes.is_empty() {
         overlay::welcome(f, frames.body, deck);

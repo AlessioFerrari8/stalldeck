@@ -1,11 +1,12 @@
 //! The left column: one card per pane with status, context, cost and activity, and a note at
 //! the bottom when the stats source has no process data.
 
+use super::limits::dock_lines;
 use super::{Frames, Info, card_block, theme};
 use crate::limits::LimitsView;
 use crate::model::{self as fmt, Agent, EventKind, Status, clip};
 use crate::pty::Kind;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -46,7 +47,7 @@ impl DockForm {
 }
 
 /// Rows of an agent in the full form: its five-hour and weekly windows, or Gemini's one quota.
-fn agent_rows(agent: Agent) -> u16 {
+pub(super) fn agent_rows(agent: Agent) -> u16 {
     match agent {
         Agent::Claude | Agent::Codex => 2,
         Agent::Gemini => 1,
@@ -83,17 +84,22 @@ pub(super) fn dock_rect(stack: Rect, free_rows: u16, kinds: &[Agent]) -> Option<
     })
 }
 
-/// Draws the cards, the `+N more` line, the note and, in `frames.dock`, the limits dock, whose
-/// rect stays blank until it has lines of its own.
+/// Draws the cards, the `+N more` line, the note and, in `frames.dock`, the limits dock, with
+/// times of day in `zone`.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     f: &mut Frame,
     _area: Rect,
     frames: &Frames,
     infos: &[Info],
-    _limits: &LimitsView,
+    limits: &LimitsView,
     now: DateTime<Utc>,
+    zone: FixedOffset,
     tick: u64,
 ) {
+    if let Some(d) = frames.dock {
+        dock(f, d, limits, now, zone);
+    }
     for (i, rect, compact) in &frames.cards {
         card(f, *rect, &infos[*i], *compact, now, tick);
     }
@@ -118,6 +124,31 @@ pub fn render(
             );
         }
     }
+}
+
+/// The dock in its rect, whose height is the rows of its form: the 30 columns inside the
+/// sidebar's sides, the first of them a blank margin (spec §6.5.9).
+fn dock(f: &mut Frame, rect: Rect, limits: &LimitsView, now: DateTime<Utc>, zone: FixedOffset) {
+    let kinds: Vec<Agent> = limits.agents.iter().map(|a| a.agent).collect();
+    let Some(form) = dock_form(rect.height, &kinds) else {
+        return;
+    };
+    let inner = Rect {
+        x: rect.x + 1,
+        width: rect.width.saturating_sub(2),
+        ..rect
+    };
+    let lines: Vec<Line> = dock_lines(limits, form, now, zone, inner.width, theme::t())
+        .into_iter()
+        .map(|line| {
+            Line::from(
+                line.into_iter()
+                    .map(|(s, style)| Span::styled(s, style))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc>, tick: u64) {

@@ -2,12 +2,13 @@
 
 mod common;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use common::TempDir;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Position, Rect};
 use stalldeck::app::{Deck, Prefix};
+use stalldeck::limits::{Reading, Source, Window};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::pty::{Kind, Pane};
 use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, start, start_with};
@@ -709,5 +710,273 @@ fn a_tiny_sidebar_has_no_dock() {
         let _ = screen(&mut d, 120, h);
     }
     assert!(seen.contains(&5) && seen.contains(&1), "{seen:?}");
+    stop(d);
+}
+
+/// A Tuesday, 08:00 UTC: the dock's tests draw at this instant, in `zone()`.
+fn dock_now() -> DateTime<Utc> {
+    "2026-12-15T08:00:00Z".parse().unwrap()
+}
+
+fn zone() -> FixedOffset {
+    FixedOffset::east_opt(3600).unwrap()
+}
+
+fn mins(m: i64) -> TimeDelta {
+    TimeDelta::minutes(m)
+}
+
+/// A reading of `agent` for `window`, `used` %, resetting `resets_in` after `dock_now()`,
+/// observed `ago` before it.
+fn reading(agent: Agent, window: Window, used: f64, resets_in: TimeDelta, source: Source, ago: TimeDelta) -> Reading {
+    let now = dock_now();
+    Reading::new(agent, window, used, Some(now + resets_in), source, now - ago).expect("a finite figure")
+}
+
+/// The spec's example (§6.5.9): Claude at 62 % and 41 %, Codex at 12 % and 3 %, a Gemini hit.
+fn example_readings() -> Vec<Reading> {
+    // Wednesday 09:00 and Sunday 18:00 at +01:00.
+    let wed = TimeDelta::hours(24);
+    let sun = TimeDelta::days(5) + TimeDelta::hours(9);
+    vec![
+        reading(
+            Agent::Claude,
+            Window::FiveHour,
+            62.0,
+            mins(100),
+            Source::StatusLine,
+            mins(1),
+        ),
+        reading(Agent::Claude, Window::Weekly, 41.0, wed, Source::StatusLine, mins(1)),
+        reading(
+            Agent::Codex,
+            Window::FiveHour,
+            12.0,
+            mins(185),
+            Source::Rollout,
+            mins(1),
+        ),
+        reading(Agent::Codex, Window::Weekly, 3.0, sun, Source::Rollout, mins(1)),
+        reading(Agent::Gemini, Window::Quota, 100.0, mins(127), Source::Screen, mins(0)),
+    ]
+}
+
+/// A deck of `kinds` whose last poll brought `limits`.
+fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Deck {
+    let mut d = labelled_deck(kinds);
+    d.update = Some(Update {
+        snapshot: Snapshot {
+            at: dock_now(),
+            sessions: vec![],
+        },
+        links: HashMap::new(),
+        alerts: vec![],
+        limits,
+    });
+    d
+}
+
+/// The dock's rows as drawn on a `w`×`h` screen at `dock_now()`, one per line.
+fn dock_text(d: &mut Deck, w: u16, h: u16) -> String {
+    let dock = frames(d, w, h).dock.expect("a dock");
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| ui::render_at(f, d, dock_now(), zone())).unwrap();
+    let buf = t.backend().buffer();
+    (dock.y..dock.y + dock.height)
+        .map(|y| {
+            let row: String = (dock.x..dock.x + dock.width).map(|x| buf[(x, y)].symbol()).collect();
+            row.trim_end().to_string() + "\n"
+        })
+        .collect()
+}
+
+#[test]
+fn dock_full_form_shows_both_windows() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    let text = dock_text(&mut d, 120, 30);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert!(lines[0].contains("limits"), "{text}");
+    for (line, words) in [
+        (1, &["claude", "5h", "62%", "1h40m"][..]),
+        (2, &["wk", "41%", "Wed 09:00"]),
+        (3, &["codex", "5h", "12%", "3h05m"]),
+        (4, &["wk", " 3%", "Sun 18:00"]),
+        (5, &["gemini", "limit reached · 2h07m"]),
+    ] {
+        for word in words {
+            assert!(lines[line].contains(word), "{word:?} on row {line}: {text}");
+        }
+    }
+    stop(d);
+}
+
+#[test]
+fn dock_says_no_data_when_nothing_is_known() {
+    let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini], vec![]);
+    let text = dock_text(&mut d, 120, 30);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[1].contains("claude") && lines[1].contains("no data"), "{text}");
+    assert!(lines[2].trim().is_empty(), "claude's second row stays empty: {text}");
+    assert!(lines[3].contains("gemini") && lines[3].contains("no data"), "{text}");
+    stop(d);
+}
+
+#[test]
+fn a_missing_window_shows_a_dash() {
+    let only_weekly = vec![reading(
+        Agent::Claude,
+        Window::Weekly,
+        41.0,
+        TimeDelta::hours(24),
+        Source::StatusLine,
+        mins(1),
+    )];
+    let mut d = deck_with_limits(&[Kind::Claude], only_weekly);
+    let text = dock_text(&mut d, 120, 30);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].contains("5h –"), "{text}");
+    assert!(lines[2].contains("wk") && lines[2].contains("41%"), "{text}");
+    assert!(!text.contains("no data"), "{text}");
+    stop(d);
+}
+
+#[test]
+fn a_quota_hit_replaces_the_first_row() {
+    let readings = vec![
+        reading(
+            Agent::Codex,
+            Window::FiveHour,
+            12.0,
+            mins(185),
+            Source::Rollout,
+            mins(1),
+        ),
+        reading(
+            Agent::Codex,
+            Window::Weekly,
+            3.0,
+            TimeDelta::days(2),
+            Source::Rollout,
+            mins(1),
+        ),
+        reading(Agent::Codex, Window::Quota, 100.0, mins(127), Source::Screen, mins(0)),
+    ];
+    let mut d = deck_with_limits(&[Kind::Codex], readings);
+    let text = dock_text(&mut d, 120, 30);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[1].contains("codex") && lines[1].contains("limit reached · 2h07m"),
+        "{text}"
+    );
+    assert!(!text.contains("5h"), "the hit takes the five-hour row: {text}");
+    assert!(
+        lines[2].contains("wk") && lines[2].contains("3%"),
+        "the log's weekly row stays: {text}"
+    );
+    stop(d);
+}
+
+#[test]
+fn a_stale_figure_shows_its_age() {
+    let readings = vec![
+        reading(
+            Agent::Claude,
+            Window::FiveHour,
+            62.0,
+            mins(100),
+            Source::StatusLine,
+            mins(14),
+        ),
+        reading(
+            Agent::Claude,
+            Window::Weekly,
+            41.0,
+            TimeDelta::hours(24),
+            Source::StatusLine,
+            mins(14),
+        ),
+    ];
+    let mut d = deck_with_limits(&[Kind::Claude], readings);
+    let text = dock_text(&mut d, 120, 30);
+    assert!(text.contains("14m ago"), "{text}");
+    assert!(text.contains("62%") && text.contains("41%"), "{text}");
+    stop(d);
+
+    let fresh = vec![reading(
+        Agent::Claude,
+        Window::FiveHour,
+        62.0,
+        mins(100),
+        Source::StatusLine,
+        mins(4),
+    )];
+    let mut d = deck_with_limits(&[Kind::Claude], fresh);
+    assert!(!dock_text(&mut d, 120, 30).contains("ago"));
+    stop(d);
+}
+
+#[test]
+fn reported_figures_are_not_labelled_est() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    let text = dock_text(&mut d, 120, 30);
+    assert!(text.contains("62%"), "{text}");
+    assert!(!text.contains("est"), "{text}");
+    stop(d);
+}
+
+#[test]
+fn expired_readings_are_not_drawn() {
+    let readings = vec![
+        reading(
+            Agent::Claude,
+            Window::FiveHour,
+            62.0,
+            mins(-1),
+            Source::StatusLine,
+            mins(10),
+        ),
+        reading(
+            Agent::Claude,
+            Window::Weekly,
+            41.0,
+            mins(-30),
+            Source::StatusLine,
+            mins(40),
+        ),
+    ];
+    let mut d = deck_with_limits(&[Kind::Claude], readings);
+    let text = dock_text(&mut d, 120, 30);
+    assert!(!text.contains("62%") && !text.contains("41%"), "{text}");
+    assert!(text.contains("no data"), "{text}");
+    stop(d);
+}
+
+#[test]
+fn dock_per_agent_form_shows_the_most_used_window() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    // A sidebar of 26 rows: three agent cards leave five, one per kind.
+    let text = dock_text(&mut d, 120, 28);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].contains("claude  5h 62% 1h40m"), "{text}");
+    assert!(lines[1].contains("codex   5h 12% 3h05m"), "{text}");
+    assert!(lines[2].contains("gemini  limit reached · 2h07m"), "{text}");
+    stop(d);
+}
+
+#[test]
+fn dock_one_line_form_shows_the_highest_of_each() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    // A sidebar of 22 rows: three agent cards leave one.
+    let text = dock_text(&mut d, 120, 24);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("cl 62% · cx 12% · ge !"), "{text}");
+    stop(d);
+
+    let mut d = deck_with_limits(&THREE, vec![]);
+    let text = dock_text(&mut d, 120, 24);
+    assert!(text.contains("cl – · cx – · ge –"), "{text}");
     stop(d);
 }
