@@ -17,6 +17,9 @@ pub fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// A temporary this old is a dead writer's, not a live one's.
+const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Writes `bytes` to `path` whole or not at all: into `.<name>.tmp` beside it, created new
 /// with [`create_private_file`] (mode `0600`, no symlink followed), then renamed over `path`.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -28,12 +31,24 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     tmp_name.push(name);
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
-    // A temporary left by a writer that died; a symlink there is removed, not followed.
-    match std::fs::remove_file(&tmp) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut file = create_private_file(&tmp)?;
+    let mut file = match create_private_file(&tmp) {
+        // A live writer's temporary is left alone; a dead one's (a plain file older than
+        // about 10 s) is removed once and the creation retried.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&tmp)?;
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age > STALE_TMP);
+            if !(meta.file_type().is_file() && old) {
+                return Err(e);
+            }
+            std::fs::remove_file(&tmp)?;
+            create_private_file(&tmp)?
+        }
+        other => other?,
+    };
     let written = file.write_all(bytes).and_then(|()| file.flush());
     drop(file);
     let done = written.and_then(|()| std::fs::rename(&tmp, path));

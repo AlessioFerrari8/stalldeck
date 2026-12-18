@@ -75,16 +75,18 @@ impl TapSetup {
     /// The tap of this process: its own executable, `STALLDECK_CLAUDE_TAP`, the limits
     /// directory and the Claude root (`home` is `--home`). The notes say what was not usable.
     pub fn from_env(home: Option<&Path>) -> (Self, Vec<String>) {
-        Self::from_parts(&platform::process_env, home, std::env::current_exe())
+        let cwd = std::env::current_dir().unwrap_or_default();
+        Self::from_parts(&platform::process_env, home, &cwd, std::env::current_exe())
     }
 
-    fn from_parts(env: Env, home: Option<&Path>, exe: io::Result<PathBuf>) -> (Self, Vec<String>) {
+    fn from_parts(env: Env, home: Option<&Path>, cwd: &Path, exe: io::Result<PathBuf>) -> (Self, Vec<String>) {
         let mut notes = Vec::new();
         let value = env(MODE_VAR).map(|v| v.to_string_lossy().into_owned());
         let (mode, note) = TapMode::parse(value.as_deref());
         notes.extend(note);
         let limits_dir = match env("STALLDECK_LIMITS_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => Some(PathBuf::from(dir)),
+            // Taken from the deck's directory, so it never depends on a pane's.
+            Some(dir) => Some(cwd.join(dir)),
             // Nothing is made here: `plan` makes and checks it when a pane is tapped.
             None => platform::runtime_dir(env).map(|dir| dir.join(runtime::LIMITS)),
         };
@@ -149,22 +151,25 @@ fn has_settings_flag(args: &[String]) -> bool {
 }
 
 /// Whether a settings file Claude reads for a pane in `cwd` sets a status line: the Claude
-/// root's, then the project's two.
+/// root's, then the project's two. The root's may be a link the user made (home-manager,
+/// stow) and is followed; a project's, which may be hostile, never is.
 fn user_status_line(setup: &TapSetup, cwd: &Path) -> bool {
     let project = cwd.join(".claude");
-    [
-        setup.claude_root.join("settings.json"),
-        project.join("settings.json"),
-        project.join("settings.local.json"),
-    ]
-    .iter()
-    .any(|file| has_status_line(file))
+    has_status_line(&setup.claude_root.join("settings.json"), true)
+        || has_status_line(&project.join("settings.json"), false)
+        || has_status_line(&project.join("settings.local.json"), false)
 }
 
 /// Whether `file` has the key `statusLine` at its top. It is read only as a small regular
-/// file (the project may be hostile); anything else, or what does not parse, is absent.
-fn has_status_line(file: &Path) -> bool {
-    let Ok(Some(bytes)) = platform::read_regular_capped(file, MAX_SETTINGS) else {
+/// file (through a symlink only with `follow`); anything else, or what does not parse, is
+/// absent.
+fn has_status_line(file: &Path, follow: bool) -> bool {
+    let read = if follow {
+        platform::read_regular_capped_following(file, MAX_SETTINGS)
+    } else {
+        platform::read_regular_capped(file, MAX_SETTINGS)
+    };
+    let Ok(Some(bytes)) = read else {
         return false;
     };
     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -395,8 +400,8 @@ mod tests {
     fn the_settings_file_is_0600_with_a_quoted_command() {
         let base = TempDir::new("launch-quoted");
         let mut setup = setup(&base);
-        setup.exe = PathBuf::from("/opt/my tools/it's/stalldeck");
-        setup.limits_dir = base.path().join("lim'its dir");
+        setup.exe = PathBuf::from("/opt/my tools/it's/$(touch x)/`touch y`/new\nline/stalldeck");
+        setup.limits_dir = base.path().join("lim'its dir $(touch x) `touch y`\n;touch z");
         let p = plan(&setup, Kind::Claude, &project(&base), &[]);
         assert_eq!(p.args, tapped(&setup, &[]));
         let file = settings_of(&setup);
@@ -411,8 +416,16 @@ mod tests {
         let Some((program, args)) = script(&format!("printf '%s\\n' {command}"), None) else {
             return;
         };
-        let out = std::process::Command::new(program).args(args).output().unwrap();
+        // Run where a command that slipped through would leave its files.
+        let sandbox = base.path().join("sandbox");
+        std::fs::create_dir(&sandbox).unwrap();
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(&sandbox)
+            .output()
+            .unwrap();
         assert!(out.status.success());
+        assert_eq!(std::fs::read_dir(&sandbox).unwrap().count(), 0, "something ran");
         let expected = format!(
             "{}\n__statusline\n{}\n",
             setup.exe.display(),
@@ -489,7 +502,8 @@ mod tests {
             ("STALLDECK_LIMITS_DIR", limits.clone().into()),
         ];
         let env = move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
-        let (tap, notes) = TapSetup::from_parts(&env, Some(base.path()), Ok("/bin/stalldeck".into()));
+        let (tap, notes) =
+            TapSetup::from_parts(&env, Some(base.path()), Path::new("/deck"), Ok("/bin/stalldeck".into()));
         assert!(tap.enabled);
         assert_eq!(tap.mode, TapMode::Auto);
         assert_eq!(tap.limits_dir, limits);
@@ -497,7 +511,7 @@ mod tests {
         assert_eq!(tap.claude_root, base.path().join(".claude"));
         assert_eq!(notes, [note]);
         // No executable to point at: no tap, and a note.
-        let (tap, notes) = TapSetup::from_parts(&env, None, Err(io::Error::other("gone")));
+        let (tap, notes) = TapSetup::from_parts(&env, None, Path::new("/deck"), Err(io::Error::other("gone")));
         assert!(!tap.enabled);
         assert!(notes.iter().any(|n| n.contains("tap skipped")), "{notes:?}");
     }
@@ -558,5 +572,57 @@ mod tests {
         assert_eq!(claude_root(&home, None), PathBuf::from("/h/.claude"));
         let empty = env_of(vec![("CLAUDE_CONFIG_DIR", ""), ("HOME", "/h")]);
         assert_eq!(claude_root(&empty, None), PathBuf::from("/h/.claude"));
+    }
+
+    #[test]
+    fn a_linked_root_settings_file_is_followed_and_a_linked_project_one_is_not() {
+        let base = TempDir::new("launch-linked");
+        let setup = setup(&base);
+        let dotfiles = base.path().join("dotfiles.json");
+        std::fs::write(&dotfiles, USER_LINE).unwrap();
+        // home-manager, stow, chezmoi: the root's settings.json is a link the user made.
+        symlink(&dotfiles, &setup.claude_root.join("settings.json")).unwrap();
+        let p = plan(&setup, Kind::Claude, &project(&base), &s(&["--continue"]));
+        assert_eq!(p.args, s(&["--continue"]));
+        assert_eq!(p.note.as_deref(), Some(STATUS_LINE_SET));
+        // A link to /dev/zero there is still absent.
+        std::fs::remove_file(setup.claude_root.join("settings.json")).unwrap();
+        symlink(Path::new("/dev/zero"), &setup.claude_root.join("settings.json")).unwrap();
+        let p = plan(&setup, Kind::Claude, &project(&base), &[]);
+        assert_eq!(p.args, tapped(&setup, &[]));
+        // The project's own settings.json, linked the same way, counts as absent.
+        symlink(&dotfiles, &project(&base).join(".claude/settings.json")).unwrap();
+        let p = plan(&setup, Kind::Claude, &project(&base), &[]);
+        assert_eq!(
+            p,
+            Plan {
+                args: tapped(&setup, &[]),
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_relative_limits_dir_is_taken_from_the_decks_directory() {
+        let vars: Vec<(&str, OsString)> = vec![("STALLDECK_LIMITS_DIR", "run/limits".into())];
+        let env = move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+        let (tap, _) = TapSetup::from_parts(&env, None, Path::new("/deck/here"), Ok("/bin/stalldeck".into()));
+        assert_eq!(tap.limits_dir, PathBuf::from("/deck/here/run/limits"));
+        // So the file and the command do not depend on the pane's directory.
+        let base = TempDir::new("launch-relative");
+        let mut setup = setup(&base);
+        let vars: Vec<(&str, OsString)> = vec![("STALLDECK_LIMITS_DIR", "limits".into())];
+        let env = move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+        let (tap, _) = TapSetup::from_parts(&env, None, base.path(), Ok("/bin/stalldeck".into()));
+        setup.limits_dir = tap.limits_dir;
+        assert!(setup.limits_dir.is_absolute());
+        let p = plan(&setup, Kind::Claude, &project(&base), &[]);
+        assert_eq!(p.args, tapped(&setup, &[]));
+        assert!(base.path().join("limits").join(SETTINGS).is_file());
+        let text = std::fs::read_to_string(base.path().join("limits").join(SETTINGS)).unwrap();
+        assert!(
+            text.contains(&base.path().join("limits").display().to_string()),
+            "{text}"
+        );
     }
 }

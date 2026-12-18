@@ -318,10 +318,26 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
 /// a symlink and without blocking, and read through a cap, so a file swapped after the check
 /// can neither block nor fill memory (spec §6.5.5).
 pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    read_capped(path, cap, false)
+}
+
+/// As [`read_regular_capped`], but a symlink at `path` is followed: for a file the user
+/// links on purpose (home-manager, stow). What it ends at must still be a regular file of at
+/// most `cap` bytes, opened without blocking and read through the cap.
+pub fn read_regular_capped_following(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    read_capped(path, cap, true)
+}
+
+fn read_capped(path: &Path, cap: u64, follow: bool) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let regular_within = |meta: &std::fs::Metadata| meta.file_type().is_file() && meta.len() <= cap;
-    match std::fs::symlink_metadata(path) {
+    let meta = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    match meta {
         Ok(meta) if regular_within(&meta) => {}
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -329,7 +345,11 @@ pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>>
     }
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(if follow {
+            libc::O_NONBLOCK
+        } else {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK
+        })
         .open(path)
     {
         Ok(file) => file,
@@ -677,8 +697,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
         let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
-        // Rewritten in place of the old one, with a leftover temporary in the way.
-        std::fs::write(dir.path().join(".claude-settings.json.tmp"), "stale").unwrap();
+        // A temporary of a live writer is left alone, and this write fails.
+        let tmp = dir.path().join(".claude-settings.json.tmp");
+        std::fs::write(&tmp, "live").unwrap();
+        assert!(crate::platform::write_private(&path, b"lost").is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"live");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        // A dead writer's, older than about 10 s, is removed once and the write retried.
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         crate::platform::write_private(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         let names: Vec<_> = std::fs::read_dir(dir.path())
@@ -686,12 +718,58 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, ["claude-settings.json"]);
-        // A symlink at the temporary's name is not followed.
+        // A symlink at the temporary's name is neither followed nor removed.
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "keep").unwrap();
-        std::os::unix::fs::symlink(&victim, dir.path().join(".claude-settings.json.tmp")).unwrap();
-        crate::platform::write_private(&path, b"three").unwrap();
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(crate::platform::write_private(&path, b"three").is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-        assert_eq!(std::fs::read(&path).unwrap(), b"three");
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert!(std::fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn read_regular_capped_following_reads_through_a_link_to_a_small_file() {
+        let dir = crate::platform::testing::TempDir::new("rrcf-small");
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // And a link to that link.
+        let chain = dir.path().join("chain.json");
+        std::os::unix::fs::symlink(&link, &chain).unwrap();
+        for path in [&real, &link, &chain] {
+            assert_eq!(read_regular_capped_following(path, 10).unwrap(), Some(b"{}".to_vec()));
+        }
+        assert_eq!(
+            read_regular_capped_following(&dir.path().join("none"), 10).unwrap(),
+            None
+        );
+        let dangling = dir.path().join("dangling.json");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        assert_eq!(read_regular_capped_following(&dangling, 10).unwrap(), None);
+    }
+
+    #[test]
+    fn read_regular_capped_following_refuses_a_fifo_a_device_and_a_big_file() {
+        let dir = crate::platform::testing::TempDir::new("rrcf-bad");
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b' '; 11]).unwrap();
+        for (name, target) in [
+            ("to-fifo", fifo.as_path()),
+            ("to-zero", Path::new("/dev/zero")),
+            ("to-big", &big),
+        ] {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let start = Instant::now();
+            assert_eq!(read_regular_capped_following(&link, 10).unwrap(), None, "{name}");
+            assert!(start.elapsed() < Duration::from_secs(1), "{name} waited");
+            assert_eq!(read_regular_capped_following(target, 10).unwrap(), None, "{name}");
+        }
     }
 }
