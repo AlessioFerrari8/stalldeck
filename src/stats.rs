@@ -2,6 +2,8 @@
 //! [`StatsSource`]: stalltop's where it is built and can see processes, else [`NullStats`].
 
 use crate::app::LogLevel;
+use crate::limits::Reading;
+use crate::limits::collect::Collector;
 use crate::model;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -31,6 +33,8 @@ pub struct Update {
     pub links: HashMap<u64, usize>,
     /// Alerts raised by this poll, in the order the source raised them.
     pub alerts: Vec<AlertMsg>,
+    /// What the agents report about their limits, read right after the poll (spec §6.5.8).
+    pub limits: Vec<Reading>,
 }
 
 /// An alert from the stats source, with the pane it is about.
@@ -65,6 +69,7 @@ impl StatsSource for NullStats {
             },
             links: HashMap::new(),
             alerts: Vec::new(),
+            limits: Vec::new(),
         }
     }
 
@@ -86,6 +91,8 @@ pub struct Options {
     pub desktop: bool,
     pub bell: bool,
     pub interval: Duration,
+    /// Where the Claude tap writes its files; None: no tap to read.
+    pub limits_dir: Option<PathBuf>,
 }
 
 /// The source this build has: stalltop's where it is built, else [`NullStats`].
@@ -102,22 +109,28 @@ pub fn default_source(_opts: &Options) -> Box<dyn StatsSource> {
 
 /// Starts the polling thread on [`default_source`]. It ends when the receiver is dropped.
 pub fn start(opts: Options, dirty: Arc<AtomicBool>) -> Stats {
-    start_with(default_source(&opts), opts.interval, dirty)
+    start_with(default_source(&opts), opts, dirty)
 }
 
-/// Starts the polling thread on `source`, one poll every `interval`. It ends when the
+/// Starts the polling thread on `source`, one poll every `opts.interval`, each followed by the
+/// limits collector on the same thread (`opts.home`, `opts.limits_dir`). It ends when the
 /// receiver is dropped.
-pub fn start_with(mut source: Box<dyn StatsSource>, interval: Duration, dirty: Arc<AtomicBool>) -> Stats {
+pub fn start_with(mut source: Box<dyn StatsSource>, opts: Options, dirty: Arc<AtomicBool>) -> Stats {
     let (tx, rx) = channel();
     let panes: Arc<Mutex<Vec<PaneInfo>>> = Arc::default();
     let shared = panes.clone();
     let process_data = source.has_process_data();
+    let mut collector = Collector::new(opts.home.as_deref(), opts.limits_dir);
+    let interval = opts.interval;
     std::thread::Builder::new()
         .name("stats".into())
         .spawn(move || {
             loop {
                 let keys = shared.lock().map(|k| k.clone()).unwrap_or_default();
-                if tx.send(source.collect(&keys)).is_err() {
+                let mut update = source.collect(&keys);
+                // A panic in the collector is caught there and costs only these readings.
+                update.limits = collector.read_guarded(&update.snapshot.sessions, Utc::now());
+                if tx.send(update).is_err() {
                     return;
                 }
                 dirty.store(true, Ordering::Release);
@@ -210,6 +223,7 @@ mod from_stalltop {
                 },
                 links,
                 alerts,
+                limits: Vec::new(),
             }
         }
 
@@ -397,6 +411,7 @@ mod from_stalltop {
                 desktop: false,
                 bell: false,
                 interval: std::time::Duration::from_secs(3600),
+                limits_dir: None,
             };
             let mut source = StalltopStats::new(&opts);
             let roots = Roots::resolve(opts.home.as_deref());
@@ -558,9 +573,39 @@ mod tests {
             desktop: false,
             bell: false,
             interval: Duration::from_secs(3600),
+            limits_dir: None,
         };
         let expected = cfg!(stalltop) && crate::platform::has_process_table();
         assert_eq!(default_source(&opts).has_process_data(), expected);
+    }
+
+    #[test]
+    fn the_update_carries_the_limits() {
+        use crate::limits::Window;
+        use crate::limits::tap::{parse_payload, write_state};
+        use crate::platform::testing::TempDir;
+        let dir = TempDir::new("stats-limits");
+        let now = Utc::now();
+        let resets = (now + chrono::TimeDelta::hours(1)).timestamp();
+        let payload = format!(
+            r#"{{"session_id":"s1","rate_limits":{{"five_hour":{{"used_percentage":62,"resets_at":{resets}}}}}}}"#
+        );
+        let limits = dir.path().join("limits");
+        crate::runtime::ensure_dir(&limits).unwrap();
+        write_state(&limits, &parse_payload(payload.as_bytes()).unwrap(), now).unwrap();
+        let opts = Options {
+            home: Some(dir.path().join("home")),
+            desktop: false,
+            bell: false,
+            interval: Duration::from_secs(3600),
+            limits_dir: Some(limits),
+        };
+        let stats = start_with(Box::new(NullStats), opts, Arc::default());
+        let update = stats.rx.recv_timeout(Duration::from_secs(10)).expect("a first update");
+        assert_eq!(update.limits.len(), 1, "{:?}", update.limits);
+        assert_eq!(update.limits[0].agent, model::Agent::Claude);
+        assert_eq!(update.limits[0].window, Window::FiveHour);
+        assert_eq!(update.limits[0].used_pct, 62.0);
     }
 
     #[test]

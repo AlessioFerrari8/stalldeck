@@ -4,12 +4,13 @@ use crate::context;
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, TapSetup};
-use crate::model::{self as fmt, Session, Status};
+use crate::limits::{LimitsView, Reading, banner};
+use crate::model::{self as fmt, Agent, Session, Status};
 use crate::platform;
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
 use crate::stats::{PaneInfo, Stats, Update};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,12 @@ pub const NAME_MAX: usize = 24;
 pub const LOG_CAP: usize = 100;
 /// How many recent directories the new pane dialog offers.
 pub const RECENT_MAX: usize = 8;
+/// A pane's screen is scanned for limit messages at most this often (spec §6.5.7).
+const SCAN_EVERY: Duration = Duration::from_secs(1);
+/// The history rows a scan reads besides the screen.
+const SCAN_ROWS: usize = 200;
+/// The screen readings kept per agent kind.
+const SCREEN_CAP: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -203,6 +210,14 @@ pub struct Deck {
     pub tap: TapSetup,
     /// The limits notes raised so far, each raised once.
     limits_notes: HashSet<String>,
+    /// Limit messages found on the agents' screens (spec §6.5.7), at most `SCREEN_CAP` per
+    /// agent kind; kept after the message goes, until its window is over.
+    screen: Vec<Reading>,
+    /// Per pane id, the `Pane::rev` last scanned and when.
+    scans: HashMap<u64, (u64, Instant)>,
+    /// How many times a pane's text was scanned.
+    #[cfg(test)]
+    scans_done: usize,
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
@@ -235,6 +250,10 @@ impl Deck {
             layouts_dir: None,
             tap: TapSetup::off(),
             limits_notes: HashSet::new(),
+            screen: Vec::new(),
+            scans: HashMap::new(),
+            #[cfg(test)]
+            scans_done: 0,
             stats,
             dirty,
             next_id: 1,
@@ -448,6 +467,76 @@ impl Deck {
             changed = true;
         }
         changed
+    }
+
+    /// Reads the limit messages on the agents' screens (spec §6.5.7). A pane of an agent is
+    /// scanned when its output changed and at least `SCAN_EVERY` after its last scan; its text
+    /// is copied out without waiting for its lock (a busy or exited pane waits for the next
+    /// round) and matched after the lock is gone. `now` paces the scans, `utc` dates the
+    /// readings, and a time without a zone is in `local`. Readings whose window is over go.
+    pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
+        self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        let mut found = Vec::new();
+        for pane in &self.panes {
+            let Some(agent) = pane.kind.agent() else { continue };
+            let rev = pane.rev();
+            if let Some(&(last, at)) = self.scans.get(&pane.id)
+                && (last == rev || now.saturating_duration_since(at) < SCAN_EVERY)
+            {
+                continue;
+            }
+            let Some(text) = pane.try_scan_text(SCAN_ROWS) else {
+                continue;
+            };
+            self.scans.insert(pane.id, (rev, now));
+            #[cfg(test)]
+            {
+                self.scans_done += 1;
+            }
+            found.extend(banner::scan(agent, &text, utc, local));
+        }
+        for reading in found {
+            self.keep_screen(reading);
+        }
+        self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
+    }
+
+    /// Keeps a reading found on a screen. The same one found again keeps its first
+    /// `observed_at`; past `SCREEN_CAP` of one agent kind, the oldest seen goes.
+    fn keep_screen(&mut self, reading: Reading) {
+        let same = |r: &Reading| {
+            Reading {
+                observed_at: reading.observed_at,
+                ..*r
+            } == reading
+        };
+        if self.screen.iter().any(same) {
+            return;
+        }
+        self.screen.push(reading);
+        let of_kind = |r: &&Reading| r.agent == reading.agent;
+        if self.screen.iter().filter(of_kind).count() > SCREEN_CAP
+            && let Some(oldest) = self
+                .screen
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.agent == reading.agent)
+                .min_by_key(|(_, r)| r.observed_at)
+                .map(|(i, _)| i)
+        {
+            self.screen.remove(oldest);
+        }
+    }
+
+    /// The dock's figures at `now`: the last poll's readings merged with the screen's, for each
+    /// agent kind that has a pane open, in the order Claude, Codex, Gemini.
+    pub fn limits_view(&self, now: DateTime<Utc>) -> LimitsView {
+        let mut present: Vec<Agent> = self.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        present.sort();
+        present.dedup();
+        let polled = self.update.as_ref().map_or(&[][..], |u| u.limits.as_slice());
+        let readings: Vec<Reading> = polled.iter().chain(&self.screen).copied().collect();
+        crate::limits::view(&readings, &present, now)
     }
 
     /// Takes one poll: its alerts go to the log (the last one stays in the footer), every
@@ -1176,6 +1265,8 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{Source, Window};
+    use crate::model::Agent;
     use crate::platform::testing::{self, TempDir};
     use crate::stats::{Options, start};
 
@@ -1187,6 +1278,7 @@ mod tests {
                 desktop: false,
                 bell: false,
                 interval: Duration::from_secs(3600),
+                limits_dir: None,
             },
             dirty.clone(),
         );
@@ -1314,6 +1406,7 @@ mod tests {
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],
+            limits: vec![],
         }
     }
 
@@ -1540,6 +1633,7 @@ mod tests {
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],
+            limits: vec![],
         }
     }
 
@@ -1603,6 +1697,7 @@ mod tests {
             },
             links: std::collections::HashMap::new(),
             alerts,
+            limits: vec![],
         }
     }
 
@@ -1651,6 +1746,7 @@ mod tests {
             },
             links: std::collections::HashMap::from([(pane_id, 0)]),
             alerts: vec![],
+            limits: vec![],
         }
     }
 
@@ -2158,5 +2254,283 @@ mod tests {
         expected.extend(strings(&["--resume", "abc"]));
         assert_eq!(d.respawn_args(0, true).unwrap(), expected);
         assert_eq!(d.respawn_args(0, false).unwrap(), expected[..2].to_vec());
+    }
+
+    // The screen scan (spec §6.5.7). Every pane runs `/bin/sh -c <script>` and is given an
+    // agent's kind afterwards: nothing here starts a real agent.
+
+    /// A pane of `kind` running `script` by the test shell; None where there is no such shell.
+    fn scripted(d: &mut Deck, kind: Kind, script: &str) -> Option<usize> {
+        let (program, args) = testing::script(script, None)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let pane = Pane::spawn_command(
+            d.next_id,
+            Kind::Shell,
+            program,
+            &args,
+            &std::env::temp_dir(),
+            (24, 80),
+            DEFAULT_HISTORY,
+            d.dirty.clone(),
+        )
+        .expect("spawn");
+        d.next_id += 1;
+        d.panes.push(pane);
+        let i = d.panes.len() - 1;
+        d.panes[i].kind = kind;
+        Some(i)
+    }
+
+    /// Waits until pane `i`'s text holds `needle`.
+    fn shows(d: &Deck, i: usize, needle: &str) {
+        let pane = &d.panes[i];
+        wait_until(needle, || pane.try_scan_text(0).is_some_and(|t| t.contains(needle)));
+    }
+
+    /// Kills every pane's program and waits for it.
+    fn stop(d: &mut Deck) {
+        for pane in &mut d.panes {
+            pane.kill();
+        }
+        for pane in &mut d.panes {
+            wait_until("the program to end", || pane.exited());
+            wait_until("the program to be reaped", || pane.exit_code().is_some());
+        }
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// UTC+1, as in Rome in December.
+    fn rome() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(3600).unwrap()
+    }
+
+    const GEMINI_HIT: &str = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 3:42 PM PST.\\n'";
+
+    fn reading(
+        agent: Agent,
+        window: Window,
+        pct: f64,
+        resets: DateTime<Utc>,
+        source: Source,
+        seen: DateTime<Utc>,
+    ) -> Reading {
+        Reading::new(agent, window, pct, Some(resets), source, seen).unwrap()
+    }
+
+    #[test]
+    fn scan_screens_runs_at_most_once_a_second_per_pane() {
+        let mut d = deck();
+        let Some(i) = scripted(&mut d, Kind::Gemini, "while :; do echo tick; sleep 0.1; done") else {
+            return;
+        };
+        shows(&d, i, "tick");
+        let (t0, utc) = (Instant::now(), Utc::now());
+        d.scan_screens(t0, utc, rome());
+        assert_eq!(d.scans_done, 1);
+        let rev = d.panes[i].rev();
+        wait_until("more output", || d.panes[i].rev() != rev);
+        d.scan_screens(t0 + Duration::from_millis(500), utc, rome());
+        d.scan_screens(t0 + Duration::from_millis(999), utc, rome());
+        assert_eq!(d.scans_done, 1, "changed, but within the second");
+        d.scan_screens(t0 + Duration::from_secs(1), utc, rome());
+        assert_eq!(d.scans_done, 2);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn shell_panes_are_never_scanned() {
+        let mut d = deck();
+        let Some(i) = scripted(
+            &mut d,
+            Kind::Shell,
+            &format!("{GEMINI_HIT}; while :; do echo tick; sleep 0.1; done"),
+        ) else {
+            return;
+        };
+        shows(&d, i, "Access resets");
+        let t0 = Instant::now();
+        for n in 0..3 {
+            d.scan_screens(t0 + Duration::from_secs(2 * n), at("2026-12-10T10:00:00Z"), rome());
+        }
+        assert_eq!(d.scans_done, 0);
+        assert!(d.screen.is_empty());
+        stop(&mut d);
+    }
+
+    #[test]
+    fn an_unchanged_pane_is_not_rescanned() {
+        let mut d = deck();
+        let Some(i) = scripted(&mut d, Kind::Codex, "echo still; sleep 30") else {
+            return;
+        };
+        shows(&d, i, "still");
+        // The program prints nothing more: let its output settle.
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        d.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(d.scans_done, 1);
+        d.scan_screens(t0 + Duration::from_secs(2), Utc::now(), rome());
+        d.scan_screens(t0 + Duration::from_secs(4), Utc::now(), rome());
+        assert_eq!(d.scans_done, 1, "nothing new on the pane");
+        stop(&mut d);
+    }
+
+    #[test]
+    fn a_hit_on_screen_becomes_a_reading() {
+        let mut d = deck();
+        let Some(i) = scripted(&mut d, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
+            return;
+        };
+        shows(&d, i, "Access resets");
+        let utc = at("2026-12-10T10:00:00Z");
+        d.scan_screens(Instant::now(), utc, rome());
+        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
+        let r = d.screen[0];
+        assert_eq!(
+            (r.agent, r.window, r.source),
+            (Agent::Gemini, Window::Quota, Source::Screen)
+        );
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(at("2026-12-10T14:42:00Z")));
+        assert_eq!(r.observed_at, utc);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn the_same_hit_keeps_its_first_observed_at() {
+        let mut d = deck();
+        let Some(i) = scripted(
+            &mut d,
+            Kind::Gemini,
+            &format!("{GEMINI_HIT}; sleep 1; echo more; sleep 30"),
+        ) else {
+            return;
+        };
+        shows(&d, i, "Access resets");
+        let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
+        d.scan_screens(t0, first, rome());
+        shows(&d, i, "more");
+        d.scan_screens(
+            t0 + Duration::from_secs(2),
+            first + chrono::TimeDelta::minutes(1),
+            rome(),
+        );
+        assert_eq!(d.scans_done, 2);
+        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
+        assert_eq!(d.screen[0].observed_at, first);
+        stop(&mut d);
+    }
+
+    #[test]
+    fn at_most_eight_screen_readings_per_agent_kind() {
+        let mut d = deck();
+        let now = at("2026-12-10T10:00:00Z");
+        for n in 0..10 {
+            let seen = now + chrono::TimeDelta::minutes(n);
+            let resets = now + chrono::TimeDelta::hours(1 + n);
+            d.keep_screen(reading(
+                Agent::Gemini,
+                Window::Quota,
+                100.0,
+                resets,
+                Source::Screen,
+                seen,
+            ));
+        }
+        let codex = reading(
+            Agent::Codex,
+            Window::Quota,
+            100.0,
+            now + chrono::TimeDelta::hours(2),
+            Source::Screen,
+            now,
+        );
+        d.keep_screen(codex);
+        let gemini: Vec<&Reading> = d.screen.iter().filter(|r| r.agent == Agent::Gemini).collect();
+        assert_eq!(gemini.len(), 8);
+        assert!(
+            gemini
+                .iter()
+                .all(|r| r.observed_at >= now + chrono::TimeDelta::minutes(2)),
+            "the two oldest went: {gemini:?}"
+        );
+        assert!(d.screen.contains(&codex), "another kind keeps its own");
+    }
+
+    #[test]
+    fn expired_screen_readings_are_pruned() {
+        let mut d = deck();
+        let now = at("2026-12-10T10:00:00Z");
+        let gone = reading(
+            Agent::Gemini,
+            Window::Quota,
+            100.0,
+            now,
+            Source::Screen,
+            now - chrono::TimeDelta::hours(1),
+        );
+        let live = reading(
+            Agent::Codex,
+            Window::Quota,
+            100.0,
+            now + chrono::TimeDelta::minutes(1),
+            Source::Screen,
+            now,
+        );
+        d.keep_screen(gone);
+        d.keep_screen(live);
+        d.scan_screens(Instant::now(), now, rome());
+        assert_eq!(d.screen, vec![live]);
+    }
+
+    #[test]
+    fn limits_view_combines_the_update_and_the_screen() {
+        let mut d = deck();
+        let (Some(_), Some(_)) = (
+            scripted(&mut d, Kind::Gemini, "sleep 30"),
+            scripted(&mut d, Kind::Claude, "sleep 30"),
+        ) else {
+            return;
+        };
+        let now = Utc::now();
+        let five = now + chrono::TimeDelta::hours(1);
+        let mut update = empty_update(vec![]);
+        update.limits = vec![reading(
+            Agent::Claude,
+            Window::FiveHour,
+            95.0,
+            five,
+            Source::StatusLine,
+            now,
+        )];
+        d.absorb(update);
+        d.keep_screen(reading(
+            Agent::Claude,
+            Window::FiveHour,
+            100.0,
+            five,
+            Source::Screen,
+            now,
+        ));
+        let quota = now + chrono::TimeDelta::hours(2);
+        d.keep_screen(reading(Agent::Gemini, Window::Quota, 100.0, quota, Source::Screen, now));
+        let view = d.limits_view(now);
+        let agents: Vec<Agent> = view.agents.iter().map(|a| a.agent).collect();
+        assert_eq!(
+            agents,
+            [Agent::Claude, Agent::Gemini],
+            "the kinds open, in the dock's order"
+        );
+        let claude = view.agents[0].five_hour.expect("the tap's figure");
+        assert_eq!(
+            (claude.source, claude.used_pct),
+            (Source::StatusLine, 100.0),
+            "lifted by the screen"
+        );
+        assert_eq!(view.agents[1].quota.map(|q| q.resets_at), Some(Some(quota)));
+        stop(&mut d);
     }
 }

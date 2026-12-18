@@ -25,6 +25,7 @@ fn deck() -> Deck {
             desktop: false,
             bell: false,
             interval: Duration::from_secs(3600),
+            limits_dir: None,
         },
         dirty.clone(),
     );
@@ -66,6 +67,7 @@ fn session_update(pane_id: u64, status: Status, now: DateTime<Utc>) -> Update {
         },
         links: HashMap::from([(pane_id, 0)]),
         alerts: vec![],
+        limits: vec![],
     }
 }
 
@@ -446,7 +448,14 @@ fn scrollback_note_shows_lines_up() {
 /// A deck on `NullStats`, as on a system without stalltop or without a process table.
 fn deck_without_process_data() -> Deck {
     let dirty = Arc::new(AtomicBool::new(false));
-    let stats = start_with(Box::new(NullStats), Duration::from_secs(3600), dirty.clone());
+    let opts = Options {
+        home: Some(PathBuf::from("/nonexistent")),
+        desktop: false,
+        bell: false,
+        interval: Duration::from_secs(3600),
+        limits_dir: None,
+    };
+    let stats = start_with(Box::new(NullStats), opts, dirty.clone());
     Deck::new(Prefix(']'), stats, dirty, std::env::temp_dir())
 }
 

@@ -3,6 +3,7 @@
 pub mod banner;
 #[cfg(stalltop)]
 pub mod codex;
+pub mod collect;
 pub mod launch;
 pub mod snapshot;
 pub mod tap;

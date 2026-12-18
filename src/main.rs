@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{Local, Offset, Utc};
 use clap::{ArgGroup, Parser};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
@@ -225,12 +225,16 @@ fn main() -> Result<()> {
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
 
     let dirty = Arc::new(AtomicBool::new(true));
+    // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5), and the
+    // stats thread reads what the tap writes.
+    let (tap, notes) = TapSetup::from_env(args.home.as_deref());
     let stats = stats::start(
         Options {
             home: args.home.clone(),
             desktop: !args.no_notify,
             bell: !args.no_bell,
             interval: Duration::from_millis(args.interval),
+            limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
         },
         dirty.clone(),
     );
@@ -238,8 +242,6 @@ fn main() -> Result<()> {
     deck.bell = !args.no_bell;
     deck.history = args.history;
     deck.layouts_dir = layouts_dir;
-    // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5).
-    let (tap, notes) = TapSetup::from_env(args.home.as_deref());
     deck.tap = tap;
     for note in notes {
         deck.limits_note(note);
@@ -342,6 +344,8 @@ fn run(
             return Ok(());
         }
         deck.poll_stats();
+        // Limit messages on the agents' screens (spec §6.5.7): never waits for a pane.
+        deck.scan_screens(Instant::now(), Utc::now(), Local::now().offset().fix());
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
         if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
             if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
@@ -485,6 +489,7 @@ mod tests {
                 desktop: false,
                 bell: false,
                 interval: Duration::from_secs(3600),
+                limits_dir: None,
             },
             dirty.clone(),
         );

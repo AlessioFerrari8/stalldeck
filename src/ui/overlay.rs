@@ -876,6 +876,7 @@ mod tests {
                 desktop: false,
                 bell: false,
                 interval: std::time::Duration::from_secs(3600),
+                limits_dir: None,
             },
             dirty.clone(),
         );
