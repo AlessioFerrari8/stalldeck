@@ -301,6 +301,18 @@ pub fn register_shutdown(stop: &Arc<AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates `path` for writing, new: it must not exist, a symlink at it is not followed, and
+/// the mode is `0600`. For state other users must not read or plant.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+}
+
 /// The system's side of `platform::testing`.
 #[cfg(test)]
 pub(super) mod testing {
@@ -348,6 +360,40 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::time::Instant;
+
+    #[test]
+    fn create_private_file_is_0600() {
+        let dir = crate::platform::testing::TempDir::new("cpf-mode");
+        let path = dir.path().join("f");
+        let mut f = create_private_file(&path).unwrap();
+        io::Write::write_all(&mut f, b"x").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn create_private_file_refuses_an_existing_file() {
+        let dir = crate::platform::testing::TempDir::new("cpf-exists");
+        let path = dir.path().join("f");
+        std::fs::write(&path, "old").unwrap();
+        let err = create_private_file(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn create_private_file_does_not_follow_a_symlink() {
+        let dir = crate::platform::testing::TempDir::new("cpf-link");
+        let (victim, link) = (dir.path().join("victim"), dir.path().join("link"));
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(create_private_file(&link).is_err());
+        let gone = dir.path().join("gone");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &gone).unwrap();
+        assert!(create_private_file(&gone).is_err());
+        assert!(!dir.path().join("nowhere").exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
 
     /// Both ways of waiting are compiled on every Unix system, so both are checked here,
     /// whichever one `tty_state` picks.
