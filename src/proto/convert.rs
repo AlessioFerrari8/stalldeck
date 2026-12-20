@@ -430,6 +430,7 @@ impl From<WireCode> for KeyCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emu::Emulator;
     use crate::keys;
     use crate::platform::testing;
     use crate::proto::tests::{self as wire, at, every_variant_roundtrips};
@@ -562,6 +563,19 @@ mod tests {
         };
         assert_eq!(LedgerView::from(&entry), wire::ledger_entry());
         assert_eq!(LedgerEntry::from(wire::ledger_entry()), entry);
+    }
+
+    #[test]
+    fn a_title_longer_than_a_frame_does_not_stop_the_pane_list() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(format!("\x1b]2;{}\x07", "a".repeat(FRAME_MAX)).as_bytes());
+        let pane = PaneState {
+            title: emu.title().into(),
+            ..pane()
+        };
+        assert!(!pane.title.is_empty());
+        let list = DaemonMsg::Panes(vec![PaneMeta::from(&pane)]);
+        write_frame(&mut Vec::new(), &list).unwrap();
     }
 
     #[test]

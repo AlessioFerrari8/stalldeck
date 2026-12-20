@@ -116,7 +116,7 @@ emulator answers the cursor position (`CSI 6n`), status (`CSI 5n`), device attri
 (`CSI c`, `CSI > c`), the size in cells and in pixels (`CSI 18t`, `CSI 14t`, 0×0 pixels per
 cell) and the colour queries (`OSC 10/11/4 ?`). After each chunk the reader takes the replies
 and puts them on the writer's queue. The OSC window title is kept, control characters
-removed, and shown in the pane's border.
+removed and cut to 256 characters, and shown in the pane's border.
 
 **Input.** `keys::encode` turns a key into bytes; `Pane::write` puts them on the queue and
 returns. The writer thread delivers them. The queue exists because a PTY holds only a few

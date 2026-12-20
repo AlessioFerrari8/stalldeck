@@ -30,6 +30,11 @@ const MIN_COLS: u16 = 2;
 /// selectors and joiners; vt100 kept about as many.
 const MAX_MARKS: usize = 8;
 
+/// Characters kept of a window title. The program chooses how many it sends, and its title goes
+/// to every client in the list of panes: one longer than a message of the protocol may be would
+/// leave them all without that list. The border shows far fewer.
+pub const TITLE_MAX: usize = 256;
+
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xe6,
     g: 0xe6,
@@ -419,7 +424,7 @@ impl Emulator {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Title(title) => {
-                    self.title = title.chars().filter(|c| !c.is_control()).collect();
+                    self.title = title.chars().filter(|c| !c.is_control()).take(TITLE_MAX).collect();
                 }
                 Event::ResetTitle => self.title.clear(),
                 Event::Bell => self.bell = true,
@@ -486,7 +491,7 @@ impl Emulator {
         std::mem::take(&mut self.bell)
     }
 
-    /// The window title the program set, without control characters.
+    /// The window title the program set, without control characters and cut to [`TITLE_MAX`].
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -711,6 +716,14 @@ mod tests {
         // a C1 control such as U+009B, an 8-bit CSI, does.
         emu.feed("\x1b]2;x\u{9b}31my\x07".as_bytes());
         assert_eq!(emu.title(), "x31my");
+    }
+
+    #[test]
+    fn a_long_title_is_cut() {
+        let mut emu = Emulator::new(5, 20, 100);
+        let long = "é".repeat(TITLE_MAX + 1);
+        emu.feed(format!("\x1b]2;{long}\x07").as_bytes());
+        assert_eq!(emu.title(), "é".repeat(TITLE_MAX));
     }
 
     #[test]
