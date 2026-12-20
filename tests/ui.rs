@@ -8,6 +8,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Position, Rect};
 use stalldeck::app::{Deck, Prefix};
+use stalldeck::hub::LogLevel;
 use stalldeck::limits::{Reading, Source, Window};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::pty::{Kind, Pane};
@@ -104,9 +105,9 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     let mut d = deck();
     // A shell stands in for the agent: a test must never start a real `claude`.
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    let id = d.panes[0].id;
-    d.panes[0].kind = Kind::Claude;
-    d.absorb(session_update(
+    let id = d.hub.panes[0].id;
+    d.hub.panes[0].kind = Kind::Claude;
+    d.hub.absorb(session_update(
         id,
         Status::NeedsYou {
             what: "Bash: rm -rf build".into(),
@@ -114,6 +115,7 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
         },
         Utc::now(),
     ));
+    d.apply_events();
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("needs you"), "{text}");
     assert!(text.contains("opus-5-5"), "{text}");
@@ -156,8 +158,8 @@ fn at_80x24_tabs_show_who_waits() {
     for _ in 0..3 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
-    let id = d.panes[1].id;
-    d.update = Some(session_update(
+    let id = d.hub.panes[1].id;
+    d.hub.update = Some(session_update(
         id,
         Status::NeedsYou {
             what: "Bash: ls".into(),
@@ -204,7 +206,7 @@ fn many_panes_switch_the_sidebar_to_compact_cards() {
     // Shells stand in for agents: seven shell cards of four rows would still fit.
     for i in 0..7 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.panes[i].kind = Kind::Claude;
+        d.hub.panes[i].kind = Kind::Claude;
     }
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert!(frames.cards.iter().all(|(_, r, compact)| *compact && r.height == 3));
@@ -249,7 +251,7 @@ fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
 fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.panes[0].name = Some("logs".into());
+    d.hub.panes[0].name = Some("logs".into());
     let text = screen(&mut d, 120, 30);
     let title = text.lines().nth(1).unwrap_or_default();
     assert!(title.contains("logs"), "the pane's border: {text}");
@@ -265,9 +267,10 @@ fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
 fn the_costs_overlay_totals_every_session() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    let id = d.panes[0].id;
-    d.panes[0].kind = Kind::Claude;
-    d.absorb(session_update(id, Status::Idle, Utc::now()));
+    let id = d.hub.panes[0].id;
+    d.hub.panes[0].kind = Kind::Claude;
+    d.hub.absorb(session_update(id, Status::Idle, Utc::now()));
+    d.apply_events();
     d.close_focused();
     d.mode = stalldeck::app::Mode::Costs;
     let text = screen(&mut d, 120, 30);
@@ -284,10 +287,10 @@ fn the_costs_overlay_totals_every_session() {
 fn an_exited_pane_says_how_to_restart_it() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.panes[0].write(b"exit 3\r");
+    d.hub.panes[0].write(b"exit 3\r");
     // The user's interactive `$SHELL` can take seconds to start on a loaded machine.
     let end = std::time::Instant::now() + Duration::from_secs(15);
-    while !d.panes[0].exited() && std::time::Instant::now() < end {
+    while !d.hub.panes[0].exited() && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
     let text = screen(&mut d, 120, 30);
@@ -301,10 +304,11 @@ fn an_exited_pane_says_how_to_restart_it() {
 fn linked_pane(edit: impl FnOnce(&mut Session)) -> Deck {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.panes[0].kind = Kind::Claude;
-    let mut u = session_update(d.panes[0].id, Status::Idle, Utc::now());
+    d.hub.panes[0].kind = Kind::Claude;
+    let mut u = session_update(d.hub.panes[0].id, Status::Idle, Utc::now());
     edit(&mut u.snapshot.sessions[0]);
-    d.absorb(u);
+    d.hub.absorb(u);
+    d.apply_events();
     d
 }
 
@@ -313,7 +317,7 @@ fn context_badge_on_pane_title() {
     let mut d = linked_pane(|s| s.context_tokens = 190_000);
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("ctx 95%"), "{text}");
-    assert_eq!(d.log.len(), 1, "and the log has the warning");
+    assert_eq!(d.hub.log.len(), 1, "and the log has the warning");
     let header = text.lines().next().unwrap_or_default();
     assert!(header.contains("! 1"), "the header counts it as unread: {header}");
 }
@@ -339,12 +343,13 @@ fn inspector_shows_tools_and_files() {
 fn doing_now_shows_the_request() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.panes[0].kind = Kind::Claude;
+    d.hub.panes[0].kind = Kind::Claude;
     let what = Status::NeedsYou {
         what: "Bash: rm -rf build".into(),
         since: Utc::now(),
     };
-    d.absorb(session_update(d.panes[0].id, what, Utc::now()));
+    d.hub.absorb(session_update(d.hub.panes[0].id, what, Utc::now()));
+    d.apply_events();
     let text = screen(&mut d, 120, 30);
     let card: String = text
         .lines()
@@ -359,8 +364,9 @@ fn the_log_lists_alerts_newest_first() {
     let mut d = deck();
     d.mode = stalldeck::app::Mode::Log { sel: 0 };
     assert!(screen(&mut d, 120, 30).contains("nothing yet"));
-    d.alert(None, stalldeck::app::LogLevel::Info, "first".into(), "one".into());
-    d.alert(None, stalldeck::app::LogLevel::Bad, "second".into(), "two".into());
+    d.hub.alert(None, LogLevel::Info, "first".into(), "one".into());
+    d.hub.alert(None, LogLevel::Bad, "second".into(), "two".into());
+    d.apply_events();
     let text = screen(&mut d, 80, 24);
     let row = |s: &str| {
         text.lines()
@@ -411,7 +417,7 @@ fn quitting_says_the_layout_is_kept() {
     d.mode = stalldeck::app::Mode::ConfirmQuit;
     assert!(!screen(&mut d, 80, 24).contains("layout is kept"));
     let config = TempDir::new("layouts");
-    d.layouts_dir = Some(config.path().join("layouts"));
+    d.hub.layouts_dir = Some(config.path().join("layouts"));
     let text = screen(&mut d, 80, 24);
     assert!(text.contains("the layout is kept · reopen it with --last"), "{text}");
     d.mode = stalldeck::app::Mode::SaveLayout { input: "work".into() };
@@ -437,7 +443,7 @@ fn scrollback_note_shows_lines_up() {
         assert!(std::time::Instant::now() < end, "the output never arrived");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let h = d.panes[0].history();
+    let h = d.hub.panes[0].history();
     assert!(h > 100, "{h}");
     d.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
     d.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
@@ -478,15 +484,15 @@ fn screen_once(deck: &mut Deck, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> b
 #[test]
 fn without_process_data_the_sidebar_says_so() {
     let mut d = deck_without_process_data();
-    assert!(!d.has_process_data());
+    assert!(!d.hub.has_process_data());
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let sidebar = |text: &str| -> String {
         text.lines()
             .map(|l| l.chars().take(32).collect::<String>() + "\n")
             .collect()
     };
-    let text = screen_once(&mut d, 120, 30, |d, _| d.update.is_some());
-    assert!(d.update.is_some(), "NullStats still sends its empty polls");
+    let text = screen_once(&mut d, 120, 30, |d, _| d.hub.update.is_some());
+    assert!(d.hub.update.is_some(), "NullStats still sends its empty polls");
     let side = sidebar(&text);
     assert!(side.contains("no process data on this system"), "{text}");
     assert!(side.contains("1 shell") && side.contains("running"), "{side}");
@@ -496,13 +502,13 @@ fn without_process_data_the_sidebar_says_so() {
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     let pane = frames.panes[0].1;
     let size = format!("{} {}", pane.height - 2, pane.width - 2);
-    d.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r");
+    d.hub.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r");
     // `exited` can be seen before the exit code is reaped: wait for the code, then draw.
     let end = std::time::Instant::now() + Duration::from_secs(15);
-    while d.panes[0].exit_code().is_none() && std::time::Instant::now() < end {
+    while d.hub.panes[0].exit_code().is_none() && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let text = screen_once(&mut d, 120, 30, |d, _| d.panes[0].exited());
+    let text = screen_once(&mut d, 120, 30, |d, _| d.hub.panes[0].exited());
     let side = sidebar(&text);
     assert!(text.contains(&size), "the pane has the size of its rect: {text}");
     assert!(side.contains("exited (code 3)"), "{side}");
@@ -548,7 +554,7 @@ fn labelled_deck(kinds: &[Kind]) -> Deck {
 
 /// One more pane running the test shell, labelled as `kind`.
 fn add_labelled(d: &mut Deck, kind: Kind) {
-    let id = 10_000 + d.panes.len() as u64;
+    let id = 10_000 + d.hub.panes.len() as u64;
     let pane = Pane::spawn_command(
         id,
         kind,
@@ -560,16 +566,16 @@ fn add_labelled(d: &mut Deck, kind: Kind) {
         Arc::new(AtomicBool::new(false)),
     )
     .expect("the test shell starts");
-    d.panes.push(pane);
+    d.hub.panes.push(pane);
 }
 
 /// Kills every pane's shell and waits until each has been reaped.
 fn stop(mut d: Deck) {
-    for p in &mut d.panes {
+    for p in &mut d.hub.panes {
         p.kill();
     }
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    for p in &mut d.panes {
+    for p in &mut d.hub.panes {
         while p.exit_code().is_none() {
             assert!(std::time::Instant::now() < end, "a test shell was not reaped");
             std::thread::sleep(Duration::from_millis(10));
@@ -769,7 +775,7 @@ fn example_readings() -> Vec<Reading> {
 /// A deck of `kinds` whose last poll brought `limits`.
 fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Deck {
     let mut d = labelled_deck(kinds);
-    d.update = Some(Update {
+    d.hub.update = Some(Update {
         snapshot: Snapshot {
             at: dock_now(),
             sessions: vec![],

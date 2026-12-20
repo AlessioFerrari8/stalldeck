@@ -6,7 +6,8 @@ use crossterm::event::{
     MouseButton, MouseEventKind,
 };
 use crossterm::execute;
-use stalldeck::app::{Action, Deck, LogLevel, Prefix, clean_name};
+use stalldeck::app::{Action, Deck, Prefix};
+use stalldeck::hub::{LogLevel, clean_name};
 use stalldeck::layout::{self, Layout};
 use stalldeck::limits::launch::TapSetup;
 use stalldeck::platform::{self, Tty, TtyWatch};
@@ -144,7 +145,7 @@ fn restore_plan(l: &Layout, resume: bool) -> Vec<(Kind, PathBuf, Option<String>,
 fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
     for (i, p) in l.panes.iter().enumerate() {
         if Kind::parse(&p.kind).is_none() {
-            deck.alert(
+            deck.hub.alert(
                 None,
                 LogLevel::Warn,
                 format!("layout {name}"),
@@ -161,18 +162,23 @@ fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
     // The saved focus, or the nearest pane before it that did open.
     let mut focus = None;
     for ((kind, cwd, pane_name, args), (at, saved)) in restore_plan(l, resume).into_iter().zip(known) {
-        match deck.add_pane_with_args(kind, &cwd, &args) {
+        // Two panes may have been saved with one session: only the first resumes it.
+        let free = match &saved.session {
+            Some(session) if resume => deck.hub.check_resume(kind, session),
+            _ => Ok(()),
+        };
+        match free.and_then(|()| deck.add_pane_with_args(kind, &cwd, &args)) {
             Ok(()) => {
-                if let Some(p) = deck.panes.last_mut() {
+                if let Some(p) = deck.hub.panes.last_mut() {
                     p.name = pane_name;
                     // Kept even without --resume, so R can still continue it later.
                     p.last_session = saved.session.clone();
                 }
                 if at <= l.focus || focus.is_none() {
-                    focus = Some(deck.panes.len() - 1);
+                    focus = Some(deck.hub.panes.len() - 1);
                 }
             }
-            Err(e) => deck.alert(
+            Err(e) => deck.hub.alert(
                 None,
                 LogLevel::Warn,
                 format!("layout {name}"),
@@ -180,6 +186,7 @@ fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
             ),
         }
     }
+    deck.apply_events();
     deck.grid = l.grid;
     deck.sidebar = l.sidebar;
     deck.focus_index(focus.unwrap_or(0));
@@ -276,12 +283,13 @@ fn main() -> Result<()> {
     );
     let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
     deck.bell = !args.no_bell;
-    deck.history = args.history;
-    deck.layouts_dir = layouts_dir;
-    deck.tap = tap;
+    deck.hub.history = args.history;
+    deck.hub.layouts_dir = layouts_dir;
+    deck.hub.tap = tap;
     for note in notes {
-        deck.limits_note(note);
+        deck.hub.limits_note(note);
     }
+    deck.apply_events();
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
@@ -323,7 +331,7 @@ fn main() -> Result<()> {
     for (kind, dir, name) in specs {
         match deck.add_pane(kind, &dir) {
             Ok(()) => {
-                if let Some(p) = deck.panes.last_mut() {
+                if let Some(p) = deck.hub.panes.last_mut() {
                     p.name = name;
                 }
             }
@@ -344,7 +352,7 @@ fn main() -> Result<()> {
     }
     // What the run cost, once the screen is back: also after a signal, which ends `run` too.
     // `writeln!`, not `println!`: with the terminal gone the write fails, and that is fine.
-    let summary = deck.summary();
+    let summary = deck.hub.summary();
     if !summary.is_empty() {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "stalldeck · cost by session (API-equivalent)");
@@ -355,7 +363,7 @@ fn main() -> Result<()> {
     // What was open, for `--last`. Only after a normal end (a signal is one too: `run` returns
     // for it), never from the signal handler itself, and never an empty deck over a real one.
     if result.is_ok()
-        && !deck.panes.is_empty()
+        && !deck.hub.panes.is_empty()
         && let Err(e) = deck.save_layout(layout::LAST)
     {
         // Not `eprintln!`: after a hang-up stderr is the terminal that went away.
@@ -381,7 +389,8 @@ fn run(
         }
         deck.poll_stats();
         // Limit messages on the agents' screens (spec §6.5.7): never waits for a pane.
-        deck.scan_screens(Instant::now(), Utc::now(), Local::now().offset().fix());
+        deck.hub
+            .scan_screens(Instant::now(), Utc::now(), Local::now().offset().fix());
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
         if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
             if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
@@ -569,14 +578,43 @@ mod tests {
         };
         let mut d = deck();
         restore(&mut d, "work", &l, false);
-        let names: Vec<_> = d.panes.iter().map(|p| p.name.clone().unwrap()).collect();
+        let names: Vec<_> = d.hub.panes.iter().map(|p| p.name.clone().unwrap()).collect();
         assert_eq!(names, ["a", "d"]);
         assert_eq!(d.focus, 0, "the focused pane is gone: the one before it");
         assert!(d.grid && !d.sidebar);
-        assert_eq!(d.panes[1].last_session.as_deref(), Some("s1"));
-        assert_eq!(d.log.len(), 2, "one entry per skipped pane");
-        assert!(d.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
-        assert!(d.log.iter().any(|e| e.body.contains("/definitely/not/here")));
+        assert_eq!(d.hub.panes[1].last_session.as_deref(), Some("s1"));
+        assert_eq!(d.hub.log.len(), 2, "one entry per skipped pane");
+        assert!(d.hub.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
+        assert!(d.hub.log.iter().any(|e| e.body.contains("/definitely/not/here")));
+    }
+
+    #[test]
+    fn a_session_is_resumed_by_one_pane() {
+        // Its folder is none: whatever happens here, nothing starts the real program.
+        let l = Layout {
+            version: layout::VERSION,
+            panes: vec![layout::SavedPane {
+                kind: "claude".into(),
+                cwd: "/definitely/not/here".into(),
+                name: None,
+                session: Some("abc".into()),
+            }],
+            focus: 0,
+            grid: false,
+            sidebar: true,
+        };
+        let mut d = deck();
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        // A shell stands in for a Claude that has the session open.
+        d.hub.panes[0].kind = Kind::Claude;
+        d.hub.panes[0].last_session = Some("abc".into());
+        restore(&mut d, "work", &l, true);
+        assert_eq!(d.hub.panes.len(), 1);
+        let said = |d: &Deck| d.hub.log_entry(0).unwrap().body.clone();
+        assert_eq!(said(&d), "claude skipped: its session is open in pane 1");
+        restore(&mut d, "work", &l, false);
+        let fresh = said(&d);
+        assert!(fresh.ends_with("is not a directory"), "it asks for no session: {fresh}");
     }
 
     #[test]

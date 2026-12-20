@@ -3,7 +3,8 @@
 
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
-use crate::app::{Deck, LogLevel, Mode};
+use crate::app::{Deck, Mode};
+use crate::hub::LogLevel;
 use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
 use crate::pty::Kind;
@@ -193,7 +194,9 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Rename { input } => {
-            let Some(pane) = deck.panes.get(deck.focus) else { return };
+            let Some(pane) = deck.hub.panes.get(deck.focus) else {
+                return;
+            };
             let accent = theme::accent(pane.kind);
             let project = crate::model::project_name(&pane.cwd);
             let w = 44.min(area.width.saturating_sub(8)).max(26);
@@ -218,7 +221,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         Mode::SaveLayout { input } => {
             let w = 52.min(area.width.saturating_sub(8)).max(26);
             let home = platform::home_dir(&platform::process_env);
-            let place = match &deck.layouts_dir {
+            let place = match &deck.hub.layouts_dir {
                 // The end of a long path says more than its start.
                 Some(d) => format!("in {}", clip_start(&super::tilde(d, home.as_deref()), w as usize - 3)),
                 None => format!("nowhere: {}", platform::config_dir_missing()),
@@ -250,12 +253,12 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             }
         }
         Mode::ConfirmQuit => {
-            let running = deck.panes.iter().filter(|p| !p.exited()).count();
+            let running = deck.hub.panes.iter().filter(|p| !p.exited()).count();
             let mut lines = vec![Line::from(Span::styled(
                 format!("{running} still running. Quit and stop them?"),
                 theme::bold(),
             ))];
-            if deck.layouts_dir.is_some() {
+            if deck.hub.layouts_dir.is_some() {
                 lines.push(Line::from(Span::styled(
                     "the layout is kept · reopen it with --last",
                     theme::faint(),
@@ -329,7 +332,7 @@ fn input_line(label: &'static str, input: &str, w: u16, caret: Color) -> Line<'s
 /// included, then the total.
 fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
-    let entries = deck.ledger_rows();
+    let entries = deck.hub.ledger_rows();
     let mut lines = Vec::new();
     if entries.is_empty() {
         lines.push(Line::from(Span::styled("No agent session linked yet.", theme::muted())));
@@ -340,7 +343,7 @@ fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
             .max()
             .unwrap_or(0)
             .max(5);
-        let (cost, tokens) = deck.totals();
+        let (cost, tokens) = deck.hub.totals();
         let tok = |n: u64| format!("{} tok", fmt::tokens(n));
         let tok_w = entries
             .iter()
@@ -443,14 +446,14 @@ fn log(f: &mut Frame, area: Rect, deck: &Deck, sel: usize) {
     let w = 90.min(area.width.saturating_sub(4)).saturating_sub(4).max(20) as usize;
     let h = 20.min(area.height.saturating_sub(4)).saturating_sub(4).max(3) as usize;
     // The list grows with the log up to the room there is, under it a gap and the keys.
-    let rows = (h - 2).min(deck.log.len().max(1));
+    let rows = (h - 2).min(deck.hub.log.len().max(1));
     let mut lines = Vec::new();
-    if deck.log.is_empty() {
+    if deck.hub.log.is_empty() {
         lines.push(Line::from(Span::styled("nothing yet", theme::muted())));
     }
     let first = sel.saturating_sub(rows - 1);
-    for i in first..deck.log.len().min(first + rows) {
-        let Some(e) = deck.log_entry(i) else { break };
+    for i in first..deck.hub.log.len().min(first + rows) {
+        let Some(e) = deck.hub.log_entry(i) else { break };
         let head = format!("{} ", e.at.format("%H:%M:%S"));
         let room = w.saturating_sub(head.chars().count() + 2);
         let title = clip(&e.title, room);
@@ -485,7 +488,7 @@ fn log(f: &mut Frame, area: Rect, deck: &Deck, sel: usize) {
         key("Esc"),
         Span::styled(" close", theme::muted()),
     ]));
-    let title = format!("alerts · {}", deck.log.len());
+    let title = format!("alerts · {}", deck.hub.log.len());
     let inner = dialog(f, area, w as u16, lines.len() as u16, t.warn, &title);
     f.render_widget(Paragraph::new(lines), inner);
 }

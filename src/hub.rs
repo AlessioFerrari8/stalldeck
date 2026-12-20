@@ -1,0 +1,1860 @@
+//! The daemon's state (spec §4.1): every pane, what the stats thread last found, the ledger, the
+//! alert log, the context warnings and the limits. Nothing here knows of a terminal or of what a
+//! client shows. What a client has to react to comes out as a [`HubEvent`], and a pane is named by
+//! its id: an index is stale as soon as somebody else closes a pane.
+//!
+//! **Locking.** The daemon's threads share one `Mutex<Hub>`. Three rules keep a panic or a slow
+//! program in one pane from stopping all the others:
+//! 1. Every lock goes through [`lock_hub`], which recovers a poisoned one.
+//! 2. The order is the `Hub`, then a pane's emulator. A pane's reader thread never takes the `Hub`.
+//! 3. Nothing slow runs under the lock. A pane starts in three steps, of which only the first and
+//!    the last need it: [`Hub::prepare`] (or [`Hub::prepare_restart`]), [`Launch::spawn`],
+//!    [`Hub::insert`]. A pane that goes is handed out, since ending its program takes a while, and
+//!    so is a layout to save ([`Hub::snapshot`]).
+//!
+//! A guard made in the middle of a statement lives until the end of it, so
+//! `drop(lock_hub(&hub).close(id))` still drops the pane under the lock. Take the pane out with a
+//! `let` and drop it in the next statement.
+
+use crate::context;
+use crate::layout::{self, Layout, SavedPane};
+use crate::limits::launch::{self, Plan, TapSetup};
+use crate::limits::{LimitsView, Reading, Window, banner};
+use crate::model::{self as fmt, Agent, PaneState, Session};
+use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
+use crate::stats::{PaneInfo, Stats, Update};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, FixedOffset, Local, Utc};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The longest name a pane can be given.
+pub const NAME_MAX: usize = 24;
+/// How many alerts the log keeps; the oldest go first.
+pub const LOG_CAP: usize = 100;
+/// How many recent directories the new pane dialog offers.
+pub const RECENT_MAX: usize = 8;
+/// A pane's screen is scanned for limit messages at most this often (spec §6.5.7).
+const SCAN_EVERY: Duration = Duration::from_secs(1);
+/// The history rows a scan reads besides the screen.
+const SCAN_ROWS: usize = 200;
+/// The screen readings kept per agent kind.
+const SCREEN_CAP: usize = 8;
+/// The resets remembered per pane, to know an old message read again (`stale_repeat`).
+const SEEN_CAP: usize = 32;
+/// How many days later an old message's time can resolve to: a reset is never read further
+/// ahead than a week and an hour.
+const REPEAT_DAYS: i64 = 8;
+
+/// How serious a log entry is; it picks the colour of its dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Bad,
+}
+
+/// One alert, as the log keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    pub at: DateTime<Local>,
+    /// The id of the pane it is about, if any. The pane may be gone since.
+    pub pane: Option<u64>,
+    pub level: LogLevel,
+    pub title: String,
+    pub body: String,
+}
+
+/// What a session cost, as last seen. Kept after its pane is closed, so the deck can say what
+/// the whole run cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerEntry {
+    pub kind: Kind,
+    pub project: String,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    /// API-equivalent; `None` when a model has no known price.
+    pub cost: Option<f64>,
+    pub tokens: u64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+impl LedgerEntry {
+    /// The pane's name with the project in brackets, or the project alone.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) if *n != self.project => format!("{n} ({})", self.project),
+            _ => self.project.clone(),
+        }
+    }
+}
+
+/// What a client has to react to, in the order it happened. The rest of the Hub is state, which it
+/// can read at any time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HubEvent {
+    /// An alert went into the log.
+    Alert(LogEntry),
+    /// The terminal's bell is due, for the alert before this.
+    Bell,
+    /// A pane was added, closed, restarted or renamed, or has another session to resume.
+    PanesChanged,
+}
+
+/// The part of a client's view that a layout keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    /// The id of the focused pane.
+    pub focus: Option<u64>,
+    pub grid: bool,
+    pub sidebar: bool,
+}
+
+/// A program about to start in a pane: all it takes, copied out of the Hub.
+pub struct Launch {
+    /// The name the pane gets. Set it before `spawn`, so that the pane has it from the start.
+    pub name: Option<String>,
+    /// The session a later resume asks for, until the pane is linked to one. As `name`.
+    pub last_session: Option<String>,
+    id: u64,
+    kind: Kind,
+    program: String,
+    cwd: PathBuf,
+    args: Vec<String>,
+    size: (u16, u16),
+    history: usize,
+    tap: TapSetup,
+    dirty: Arc<AtomicBool>,
+    /// The pane whose place it takes, for a restart.
+    replaces: Option<u64>,
+}
+
+/// What came of a [`Launch`], for [`Hub::insert`].
+pub struct Started {
+    pane: Result<Pane>,
+    /// Why the limits tap was left out, to be told whether or not the program started.
+    note: Option<String>,
+    replaces: Option<u64>,
+}
+
+impl Launch {
+    /// Starts the program. Takes a while, and reads and writes files: not for a thread that holds
+    /// the Hub's lock.
+    pub fn spawn(self) -> Started {
+        let replaces = self.replaces;
+        // Without this the program would start in the user's home instead.
+        if !self.cwd.is_dir() {
+            return Started {
+                pane: Err(anyhow!("{} is not a directory", self.cwd.display())),
+                note: None,
+                replaces,
+            };
+        }
+        let Plan { args, note } = self.plan();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let pane = Pane::spawn_command(
+            self.id,
+            self.kind,
+            self.program,
+            &args,
+            &self.cwd,
+            self.size,
+            self.history,
+            self.dirty,
+        );
+        let pane = pane.map(|mut pane| {
+            pane.name = self.name;
+            pane.last_session = self.last_session;
+            pane
+        });
+        Started { pane, note, replaces }
+    }
+
+    /// The arguments the program starts with: a Claude pane gets the limits tap first (spec
+    /// §6.5.5), or a reason why not.
+    fn plan(&self) -> Plan {
+        launch::plan(&self.tap, self.kind, &self.cwd, &self.args)
+    }
+}
+
+/// Takes the Hub's lock. After a thread panicked while it held the lock, the state is taken as that
+/// thread left it, since the panes in it still run, and the recovery is counted once in
+/// [`Hub::recoveries`].
+pub fn lock_hub(hub: &Mutex<Hub>) -> MutexGuard<'_, Hub> {
+    hub.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        hub.clear_poison();
+        guard.recoveries += 1;
+        guard
+    })
+}
+
+/// What an operation on a pane that is not there any more answers.
+const GONE: &str = "that pane is closed";
+
+pub struct Hub {
+    /// In the order they are shown.
+    pub panes: Vec<Pane>,
+    pub update: Option<Update>,
+    /// Every session linked to a pane so far, by `Session::key()`, with its latest numbers.
+    pub ledger: BTreeMap<String, LedgerEntry>,
+    /// The alerts so far, oldest first, at most `LOG_CAP`.
+    pub log: VecDeque<LogEntry>,
+    /// Lines of scrollback every pane started from now on keeps (`--history`): new panes,
+    /// panes of a restored layout, restarts and resumes all go through `Launch::spawn`.
+    pub history: usize,
+    /// The context warning level of each session, by `Session::key()` (see `context::level`).
+    pub ctx_levels: HashMap<String, u8>,
+    /// Where layouts are saved (see `layout::dir`); `None` when there is no home to keep them
+    /// in, and then nothing is saved.
+    pub layouts_dir: Option<PathBuf>,
+    /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
+    pub tap: TapSetup,
+    /// How many times `lock_hub` found the lock poisoned, for the daemon's log.
+    pub recoveries: usize,
+    /// What happened since `take_events` was last called.
+    events: Vec<HubEvent>,
+    /// The limits notes raised so far, each raised once.
+    limits_notes: HashSet<String>,
+    /// Limit messages found on the agents' screens (spec §6.5.7), at most `SCREEN_CAP` per
+    /// agent kind; kept after the message goes, until its window is over.
+    screen: Vec<Reading>,
+    /// Per pane id, the `Pane::rev` last scanned and when.
+    scans: HashMap<u64, (u64, Instant)>,
+    /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
+    /// the reset passes, at most `SEEN_CAP`: a message still on screen read again later.
+    seen: HashMap<u64, Vec<(Agent, Window, DateTime<Utc>)>>,
+    /// How many times a pane's text was scanned.
+    #[cfg(test)]
+    scans_done: usize,
+    stats: Stats,
+    dirty: Arc<AtomicBool>,
+    next_id: u64,
+}
+
+impl Hub {
+    /// A Hub without panes. `dirty` is raised whenever a pane's screen changes.
+    pub fn new(stats: Stats, dirty: Arc<AtomicBool>) -> Self {
+        Self {
+            panes: Vec::new(),
+            update: None,
+            ledger: BTreeMap::new(),
+            log: VecDeque::new(),
+            history: DEFAULT_HISTORY,
+            ctx_levels: HashMap::new(),
+            layouts_dir: None,
+            tap: TapSetup::off(),
+            recoveries: 0,
+            events: Vec::new(),
+            limits_notes: HashSet::new(),
+            screen: Vec::new(),
+            scans: HashMap::new(),
+            seen: HashMap::new(),
+            #[cfg(test)]
+            scans_done: 0,
+            stats,
+            dirty,
+            next_id: 1,
+        }
+    }
+
+    /// What happened since the last call. Whoever changes the Hub takes them afterwards: nothing
+    /// else empties the list.
+    pub fn take_events(&mut self) -> Vec<HubEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn pane(&self, id: u64) -> Option<&Pane> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        self.panes.iter().position(|p| p.id == id)
+    }
+
+    /// Every pane as it is now, in the order they are shown. Also reaps the programs that ended.
+    /// It reads each pane's emulator, so it waits for one that is busy with a burst of output.
+    pub fn pane_states(&mut self) -> Vec<PaneState> {
+        self.panes.iter_mut().map(Pane::state).collect()
+    }
+
+    /// Records an alert in the log; the oldest goes past `LOG_CAP`.
+    pub fn alert(&mut self, pane: Option<u64>, level: LogLevel, title: String, body: String) {
+        if self.log.len() == LOG_CAP {
+            self.log.pop_front();
+        }
+        let entry = LogEntry {
+            at: Local::now(),
+            pane,
+            level,
+            title,
+            body,
+        };
+        self.log.push_back(entry.clone());
+        self.events.push(HubEvent::Alert(entry));
+    }
+
+    /// The log entry `sel` places from the newest, as the log dialog lists them.
+    pub fn log_entry(&self, sel: usize) -> Option<&LogEntry> {
+        self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
+    }
+
+    /// Raises `note` (`limits: ...`) as an alert titled `limits`, once per Hub.
+    pub fn limits_note(&mut self, note: String) {
+        if self.limits_notes.insert(note.clone()) {
+            let body = note.strip_prefix("limits: ").unwrap_or(&note).to_string();
+            self.alert(None, LogLevel::Warn, "limits".into(), body);
+        }
+    }
+
+    /// The first step of a new pane, which starts `kind`'s program with `args` (like
+    /// `Kind::resume_args`) in `cwd`. The folder has to be absolute: a relative one would be taken
+    /// from the daemon's own, which means nothing to a client.
+    pub fn prepare(&mut self, kind: Kind, cwd: &Path, args: &[String], size: (u16, u16)) -> Result<Launch> {
+        if !cwd.is_absolute() {
+            bail!("{} is not an absolute path", cwd.display());
+        }
+        Ok(self.launch(kind, cwd.to_path_buf(), args.to_vec(), size))
+    }
+
+    /// The first step of starting the program of pane `id` again in the same slot, kind and
+    /// directory, under a new id; its name and last session stay. With `resume` the agent is
+    /// asked to continue that session. Only a pane whose program has exited restarts: ending one
+    /// that runs is `close`, never a side effect.
+    pub fn prepare_restart(&mut self, id: u64, resume: bool, size: (u16, u16)) -> Result<Launch> {
+        let old = self.pane(id).context(GONE)?;
+        if !old.exited() {
+            bail!("that pane is still running");
+        }
+        let (kind, cwd, name, last_session) = (old.kind, old.cwd.clone(), old.name.clone(), old.last_session.clone());
+        let args = if resume {
+            if let Some(session) = &last_session {
+                self.check_resume(kind, session)?;
+            }
+            kind.resume_args(last_session.as_deref())
+        } else {
+            Vec::new()
+        };
+        Ok(Launch {
+            name,
+            last_session,
+            replaces: Some(id),
+            ..self.launch(kind, cwd, args, size)
+        })
+    }
+
+    fn launch(&mut self, kind: Kind, cwd: PathBuf, args: Vec<String>, size: (u16, u16)) -> Launch {
+        let id = self.next_id;
+        self.next_id += 1;
+        Launch {
+            name: None,
+            last_session: None,
+            id,
+            kind,
+            program: kind.program(),
+            cwd,
+            args,
+            size,
+            history: self.history,
+            tap: self.tap.clone(),
+            dirty: self.dirty.clone(),
+            replaces: None,
+        }
+    }
+
+    /// Refuses a session that a running pane of `kind` already has: it is never resumed a second
+    /// time (spec §4.1). A shell has no session.
+    pub fn check_resume(&self, kind: Kind, session: &str) -> Result<()> {
+        let has = |p: &Pane| p.kind == kind && !p.exited() && p.last_session.as_deref() == Some(session);
+        match self.panes.iter().position(has) {
+            Some(i) if kind.agent().is_some() => bail!("its session is open in pane {}", i + 1),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last step of a new or restarted pane: its id, or why there is none, and the pane this
+    /// leaves over, for the caller to drop without the lock. That is the one restarted, or the new
+    /// one when the old was closed meanwhile.
+    #[must_use = "the pane left over is to be dropped without the lock"]
+    pub fn insert(&mut self, started: Started) -> (Result<u64>, Option<Pane>) {
+        if let Some(note) = started.note {
+            self.limits_note(note);
+        }
+        let pane = match started.pane {
+            Ok(pane) => pane,
+            Err(e) => return (Err(e), None),
+        };
+        let id = pane.id;
+        let out = match started.replaces.map(|old| self.position(old)) {
+            None => {
+                self.panes.push(pane);
+                None
+            }
+            Some(Some(i)) => Some(std::mem::replace(&mut self.panes[i], pane)),
+            Some(None) => return (Err(anyhow!(GONE)), Some(pane)),
+        };
+        self.panes_changed();
+        (Ok(id), out)
+    }
+
+    /// Takes pane `id` out, for the caller to drop without the lock: that ends its program.
+    #[must_use = "the pane is to be dropped without the lock"]
+    pub fn close(&mut self, id: u64) -> Option<Pane> {
+        let pane = self.panes.remove(self.position(id)?);
+        self.panes_changed();
+        Some(pane)
+    }
+
+    /// Starts a new pane in one go and gives its id. Only for a Hub that no other thread waits
+    /// for; see `prepare`.
+    pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String], size: (u16, u16)) -> Result<u64> {
+        let started = self.prepare(kind, cwd, args, size)?.spawn();
+        self.insert(started).0
+    }
+
+    /// Restarts pane `id` in one go and gives its new id. Only for a Hub that no other thread
+    /// waits for; see `prepare_restart`.
+    pub fn respawn(&mut self, id: u64, resume: bool, size: (u16, u16)) -> Result<u64> {
+        let started = self.prepare_restart(id, resume, size)?.spawn();
+        self.insert(started).0
+    }
+
+    /// Names pane `id` after what the user typed (see `clean_name`); `None` takes the name away.
+    pub fn rename(&mut self, id: u64, name: Option<&str>) -> Result<()> {
+        let i = self.position(id).context(GONE)?;
+        self.panes[i].name = name.and_then(clean_name);
+        self.events.push(HubEvent::PanesChanged);
+        Ok(())
+    }
+
+    fn panes_changed(&mut self) {
+        self.publish_panes();
+        self.events.push(HubEvent::PanesChanged);
+    }
+
+    fn publish_panes(&self) {
+        let keys: Vec<PaneInfo> = self
+            .panes
+            .iter()
+            .map(|p| PaneInfo {
+                id: p.id,
+                agent: p.kind.agent(),
+                pid: p.pid,
+                cwd: p.cwd.clone(),
+                spawned_at: p.spawned_at,
+            })
+            .collect();
+        if let Ok(mut shared) = self.stats.panes.lock() {
+            *shared = keys;
+        }
+    }
+
+    /// Whether the stats source can tie a pane to its session; when it cannot, no card ever
+    /// gets session data and the sidebar says so.
+    pub fn has_process_data(&self) -> bool {
+        self.stats.process_data
+    }
+
+    /// Takes the newest poll, if any. Returns true when something changed.
+    pub fn poll_stats(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(update) = self.stats.rx.try_recv() {
+            self.absorb(update);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reads the limit messages on the agents' screens (spec §6.5.7). A pane of an agent is
+    /// scanned when its output changed and at least `SCAN_EVERY` after its last scan; its text
+    /// is copied out without waiting for its lock (a busy or exited pane waits for the next
+    /// round) and matched after the lock is gone. `now` paces the scans, `utc` dates the
+    /// readings, and a time without a zone is in `local`. Readings whose window is over go.
+    pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
+        self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        let mut found = Vec::new();
+        for pane in &self.panes {
+            let Some(agent) = pane.kind.agent() else { continue };
+            let rev = pane.rev();
+            if let Some(&(last, at)) = self.scans.get(&pane.id)
+                && (last == rev || now.saturating_duration_since(at) < SCAN_EVERY)
+            {
+                continue;
+            }
+            let Some(text) = pane.try_scan_text(SCAN_ROWS) else {
+                continue;
+            };
+            self.scans.insert(pane.id, (rev, now));
+            #[cfg(test)]
+            {
+                self.scans_done += 1;
+            }
+            let seen = self.seen.entry(pane.id).or_default();
+            for reading in banner::scan(agent, &text, utc, local) {
+                let Some(reset) = reading.resets_at else { continue };
+                if stale_repeat(seen, &reading, reset) {
+                    continue;
+                }
+                if !seen.contains(&(agent, reading.window, reset)) {
+                    if seen.len() == SEEN_CAP {
+                        seen.remove(0);
+                    }
+                    seen.push((agent, reading.window, reset));
+                }
+                found.push(reading);
+            }
+        }
+        for reading in found {
+            self.keep_screen(reading);
+        }
+        self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
+    }
+
+    /// Keeps a reading found on a screen. The same one found again keeps its first
+    /// `observed_at`; past `SCREEN_CAP` of one agent kind, the oldest seen goes.
+    fn keep_screen(&mut self, reading: Reading) {
+        let same = |r: &Reading| {
+            Reading {
+                observed_at: reading.observed_at,
+                ..*r
+            } == reading
+        };
+        if self.screen.iter().any(same) {
+            return;
+        }
+        self.screen.push(reading);
+        let of_kind = |r: &&Reading| r.agent == reading.agent;
+        if self.screen.iter().filter(of_kind).count() > SCREEN_CAP
+            && let Some(oldest) = self
+                .screen
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.agent == reading.agent)
+                .min_by_key(|(_, r)| r.observed_at)
+                .map(|(i, _)| i)
+        {
+            self.screen.remove(oldest);
+        }
+    }
+
+    /// The dock's figures at `now`: the last poll's readings merged with the screen's, for each
+    /// agent kind that has a pane open, in the order Claude, Codex, Gemini.
+    pub fn limits_view(&self, now: DateTime<Utc>) -> LimitsView {
+        let mut present: Vec<Agent> = self.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        present.sort();
+        present.dedup();
+        let polled = self.update.as_ref().map_or(&[][..], |u| u.limits.as_slice());
+        let readings: Vec<Reading> = polled.iter().chain(&self.screen).copied().collect();
+        crate::limits::view(&readings, &present, now)
+    }
+
+    /// Takes one poll: its alerts go to the log, every linked pane remembers its session, the
+    /// ledger gets the latest numbers of each linked session, and a context that crossed a warning
+    /// level raises an alert of its own. A ledger entry is replaced, never added to, since a
+    /// session's numbers already count everything it did.
+    pub fn absorb(&mut self, mut update: Update) {
+        for a in std::mem::take(&mut update.alerts) {
+            self.alert(a.pane, a.level, a.title, a.body);
+        }
+        let at = update.snapshot.at;
+        self.update = Some(update);
+        // `session` borrows `self.update`: collect first, then write.
+        let linked: Vec<(usize, Session)> = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| self.session(p).map(|s| (i, s.clone())))
+            .collect();
+        for (i, s) in &linked {
+            self.check_context(*i, s);
+        }
+        let mut relinked = false;
+        for (i, s) in linked {
+            let pane = &mut self.panes[i];
+            relinked |= pane.last_session.as_ref() != Some(&s.id);
+            pane.last_session = Some(s.id.clone());
+            let first_seen = self.ledger.get(&s.key).map_or(at, |e| e.first_seen);
+            self.ledger.insert(
+                s.key.clone(),
+                LedgerEntry {
+                    kind: pane.kind,
+                    project: s.project.clone(),
+                    name: pane.name.clone(),
+                    model: s.model.clone(),
+                    cost: s.cost_usd,
+                    tokens: s.tokens.total(),
+                    first_seen,
+                    last_seen: at,
+                },
+            );
+        }
+        if relinked {
+            self.events.push(HubEvent::PanesChanged);
+        }
+    }
+
+    /// Compares pane `i`'s context with the level its session had: a climb (85 %, then 95 %)
+    /// is an alert and rings the bell; the new level is always kept, so a context that fell
+    /// below the re-arm line warns again the next time it fills up.
+    fn check_context(&mut self, i: usize, s: &Session) {
+        let pane = &self.panes[i];
+        let Some(frac) = context::fraction(pane.kind, s) else {
+            return;
+        };
+        let key = s.key.clone();
+        let prev = self.ctx_levels.get(&key).copied().unwrap_or(0);
+        let new = context::level(prev, frac);
+        self.ctx_levels.insert(key, new);
+        if new <= prev {
+            return;
+        }
+        let name = pane.name.clone().unwrap_or_else(|| s.project.clone());
+        let title = format!("{} {} · {name}", i + 1, pane.kind.label());
+        let body = format!("context about {:.0}% — consider /compact", frac * 100.0);
+        let level = if new >= 2 { LogLevel::Bad } else { LogLevel::Warn };
+        self.alert(Some(pane.id), level, title, body);
+        // stalltop's alerts ring from the stats thread already; this one is stalldeck's own.
+        self.events.push(HubEvent::Bell);
+    }
+
+    /// The context warning level of `s` as of the last poll (0, 1 or 2).
+    pub fn ctx_level(&self, s: &Session) -> u8 {
+        self.ctx_levels.get(&s.key).copied().unwrap_or(0)
+    }
+
+    /// The panes as a layout (each one's kind, directory, name and last session) with the `view`
+    /// of a client. `layout::save` writes it, without the lock.
+    pub fn snapshot(&self, view: View) -> Layout {
+        Layout {
+            version: layout::VERSION,
+            panes: self
+                .panes
+                .iter()
+                .map(|p| SavedPane {
+                    kind: p.kind.label().to_string(),
+                    cwd: p.cwd.clone(),
+                    name: p.name.clone(),
+                    session: p.last_session.clone(),
+                })
+                .collect(),
+            focus: view.focus.and_then(|id| self.position(id)).unwrap_or(0),
+            grid: view.grid,
+            sidebar: view.sidebar,
+        }
+    }
+
+    /// Directories worth offering for a new pane: those of the open panes and of every session
+    /// seen in the last poll, the most recently active first, each once. A pane counts from its
+    /// session's last activity, or from its start before it has one. Some may be gone by now:
+    /// `existing_dirs` picks the ones to show.
+    pub fn recent_dirs(&self) -> Vec<PathBuf> {
+        let mut seen: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
+        let mut note = |dir: &Path, at: DateTime<Utc>| match seen.iter_mut().find(|(d, _)| d == dir) {
+            Some(e) => e.1 = e.1.max(at),
+            None => seen.push((dir.to_path_buf(), at)),
+        };
+        for p in &self.panes {
+            let at = self.session(p).map_or(p.spawned_at, |s| s.last_activity);
+            note(&p.cwd, at);
+        }
+        if let Some(u) = &self.update {
+            for s in &u.snapshot.sessions {
+                note(&s.cwd, s.last_activity);
+            }
+        }
+        // Stable: equal times keep the order above, panes first.
+        seen.sort_by_key(|e| std::cmp::Reverse(e.1));
+        seen.into_iter().map(|(d, _)| d).collect()
+    }
+
+    /// The ledger's entries in the order their sessions were first seen.
+    pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
+        let mut rows: Vec<&LedgerEntry> = self.ledger.values().collect();
+        rows.sort_by_key(|e| e.first_seen);
+        rows
+    }
+
+    /// The ledger as text, one aligned line per session (agent, project, model, tokens, cost)
+    /// and a total line; empty when no session was ever linked. Printed when the deck ends.
+    pub fn summary(&self) -> Vec<String> {
+        let rows = self.ledger_rows();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut table: Vec<[String; 5]> = rows
+            .iter()
+            .map(|e| {
+                [
+                    e.kind.label().to_string(),
+                    e.label(),
+                    fmt::model(e.model.as_deref()),
+                    format!("{} tok", fmt::tokens(e.tokens)),
+                    fmt::cost(e.cost),
+                ]
+            })
+            .collect();
+        let (cost, tokens) = self.totals();
+        let sessions = if rows.len() == 1 { "session" } else { "sessions" };
+        table.push([
+            "total".into(),
+            format!("{} {sessions}", rows.len()),
+            String::new(),
+            format!("{} tok", fmt::tokens(tokens)),
+            fmt::cost(Some(cost)),
+        ]);
+        let width = |c: usize| table.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+        let w: Vec<usize> = (0..5).map(width).collect();
+        table
+            .iter()
+            .map(|r| {
+                format!(
+                    "{:<a$}  {:<b$}  {:<c$}  {:>d$}  {:>e$}",
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    a = w[0],
+                    b = w[1],
+                    c = w[2],
+                    d = w[3],
+                    e = w[4]
+                )
+                .trim_end()
+                .to_string()
+            })
+            .collect()
+    }
+
+    pub fn session(&self, pane: &Pane) -> Option<&Session> {
+        let u = self.update.as_ref()?;
+        u.links.get(&pane.id).and_then(|&i| u.snapshot.sessions.get(i))
+    }
+
+    /// Cost and tokens of every session this deck has run, closed panes included. The cost
+    /// leaves out sessions whose model has no known price.
+    pub fn totals(&self) -> (f64, u64) {
+        self.ledger.values().fold((0.0, 0), |(cost, tokens), e| {
+            (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
+        })
+    }
+}
+
+/// The first `RECENT_MAX` of `dirs` that are still there. It asks the file system, where a folder
+/// on a network that is down can take long to answer: not for a thread that holds the Hub's lock.
+pub fn existing_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter().filter(|d| d.is_dir()).take(RECENT_MAX).collect()
+}
+
+/// A message read again after its reset: a time without a date means its next occurrence, so
+/// the same words now give the same clock time one or more days later. A false hit is worse
+/// than a missed one, so a reset whole days after one this pane already gave, for the same agent
+/// and window (within the 2 minutes messages are rounded to), is that old message.
+fn stale_repeat(seen: &[(Agent, Window, DateTime<Utc>)], reading: &Reading, reset: DateTime<Utc>) -> bool {
+    let slack = chrono::TimeDelta::minutes(2);
+    seen.iter()
+        .filter(|&&(agent, window, _)| agent == reading.agent && window == reading.window)
+        .any(|&(_, _, before)| {
+            (1..=REPEAT_DAYS).any(|days| (reset - (before + chrono::TimeDelta::days(days))).abs() <= slack)
+        })
+}
+
+/// A pane name as typed: trimmed and cut to `NAME_MAX` characters; `None` when empty, which
+/// shows the project again.
+pub fn clean_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string())
+}
+
+/// What the tests of the Hub and those of the deck on top of it share.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::model::Status;
+    use crate::stats::{Options, start};
+
+    /// A stats thread that finds nothing: an empty home, polled once an hour.
+    pub(crate) fn stats(dirty: &Arc<AtomicBool>) -> Stats {
+        start(
+            Options {
+                home: Some(PathBuf::from("/nonexistent")),
+                desktop: false,
+                bell: false,
+                interval: Duration::from_secs(3600),
+                limits_dir: None,
+            },
+            dirty.clone(),
+        )
+    }
+
+    /// A shell pane runs the user's interactive `$SHELL`, whose rc files can take seconds to
+    /// start on a loaded machine. The limit is generous since a passing wait ends at once.
+    pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn needs_you_update(pane_id: u64, since: DateTime<Utc>) -> Update {
+        use crate::model::{Agent, Snapshot};
+        let status = Status::NeedsYou {
+            what: "Bash: ls".into(),
+            since,
+        };
+        let s = Session::new(Agent::Claude, "abc", Path::new("/tmp"), since, status);
+        Update {
+            snapshot: Snapshot {
+                at: since,
+                sessions: vec![s],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+            limits: vec![],
+        }
+    }
+
+    /// A poll in which pane `pane_id`'s Claude session has `context` tokens in its prompt.
+    pub(crate) fn context_update(pane_id: u64, context: u64) -> Update {
+        use crate::model::{Agent, Snapshot, TokenUsage};
+        let now = Utc::now();
+        // One message priced at $0.10, just now.
+        let status = Status::Working { quiet_secs: 0 };
+        let mut s = Session::new(Agent::Claude, "ctx", Path::new("/tmp/api"), now, status);
+        s.tokens = TokenUsage {
+            input: context,
+            output: 100,
+            ..Default::default()
+        };
+        s.cost_usd = Some(0.1);
+        s.context_tokens = context;
+        s.tokens_per_minute[59] = context + 100;
+        Update {
+            snapshot: Snapshot {
+                at: now,
+                sessions: vec![s],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+            limits: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{context_update, needs_you_update, stats, wait_until};
+    use super::*;
+    use crate::limits::Source;
+    use crate::model::Status;
+    use crate::platform::testing::{self, TempDir};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// The size the panes of these tests start with.
+    const SIZE: (u16, u16) = (24, 80);
+
+    fn hub() -> Hub {
+        let dirty = Arc::new(AtomicBool::new(false));
+        Hub::new(stats(&dirty), dirty)
+    }
+
+    /// One more shell, in `cwd`. Gives its id.
+    fn add(h: &mut Hub, cwd: &Path) -> u64 {
+        h.add_pane_with_args(Kind::Shell, cwd, &[], SIZE).unwrap()
+    }
+
+    /// The pane ids the stats thread is matching.
+    fn published_ids(h: &Hub) -> Vec<u64> {
+        h.stats.panes.lock().unwrap().iter().map(|p| p.id).collect()
+    }
+
+    /// The message of a refusal.
+    fn error<T>(r: Result<T>) -> String {
+        r.err().expect("an error").to_string()
+    }
+
+    /// Has the drop of `pane` take 300 ms, or until it is told to go on. The receiver hears when
+    /// it begins.
+    fn slow_drop(pane: &mut Pane) -> (Receiver<()>, Sender<()>) {
+        let (begins, began) = channel();
+        let (go_on, told) = channel();
+        pane.on_drop = Some(Box::new(move || {
+            let _ = begins.send(());
+            let _ = told.recv_timeout(Duration::from_millis(300));
+        }));
+        (began, go_on)
+    }
+
+    /// Takes the lock while the pane of `slow_drop` is being dropped by another thread: at once.
+    fn lock_during_the_drop(hub: &Mutex<Hub>, (began, go_on): (Receiver<()>, Sender<()>)) {
+        began.recv_timeout(Duration::from_secs(15)).expect("the drop begins");
+        let asked = Instant::now();
+        let guard = lock_hub(hub);
+        let waited = asked.elapsed();
+        drop(guard);
+        let _ = go_on.send(());
+        assert!(waited < Duration::from_millis(50), "the lock took {waited:?}");
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_recovered() {
+        let hub = Arc::new(Mutex::new(hub()));
+        lock_hub(&hub).alert(None, LogLevel::Info, "before".into(), String::new());
+        let shared = hub.clone();
+        let serving = std::thread::spawn(move || {
+            let _guard = lock_hub(&shared);
+            panic!("while serving a client");
+        });
+        assert!(serving.join().is_err());
+        assert!(hub.is_poisoned());
+        let guard = lock_hub(&hub);
+        assert_eq!(guard.log_entry(0).map(|e| e.title.as_str()), Some("before"));
+        assert_eq!(guard.recoveries, 1);
+        drop(guard);
+        assert_eq!(lock_hub(&hub).recoveries, 1, "one panic is reported once");
+    }
+
+    #[test]
+    fn closing_a_pane_drops_it_outside_the_lock() {
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        let dropping = slow_drop(&mut h.panes[0]);
+        let hub = Arc::new(Mutex::new(h));
+        let shared = hub.clone();
+        let closing = std::thread::spawn(move || {
+            let gone = lock_hub(&shared).close(id);
+            drop(gone);
+        });
+        lock_during_the_drop(&hub, dropping);
+        closing.join().unwrap();
+        assert!(lock_hub(&hub).panes.is_empty());
+    }
+
+    #[test]
+    fn a_restart_drops_the_old_pane_outside_the_lock() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        let old = h.panes[0].id;
+        let dropping = slow_drop(&mut h.panes[0]);
+        let hub = Arc::new(Mutex::new(h));
+        let shared = hub.clone();
+        let restarting = std::thread::spawn(move || {
+            let launch = lock_hub(&shared).prepare_restart(old, false, SIZE).unwrap();
+            let started = launch.spawn();
+            let (id, out) = lock_hub(&shared).insert(started);
+            assert_eq!(out.as_ref().map(|p| p.id), Some(old), "the old pane comes back");
+            drop(out);
+            id.unwrap()
+        });
+        lock_during_the_drop(&hub, dropping);
+        let id = restarting.join().unwrap();
+        assert_eq!(lock_hub(&hub).panes[0].id, id);
+    }
+
+    #[test]
+    fn bad_directory_is_refused() {
+        let mut h = hub();
+        let nowhere = Path::new("/definitely/not/here");
+        assert!(h.add_pane_with_args(Kind::Shell, nowhere, &[], SIZE).is_err());
+        assert!(h.panes.is_empty());
+    }
+
+    #[test]
+    fn a_relative_folder_is_refused() {
+        let refused = error(hub().prepare(Kind::Shell, Path::new("sub"), &[], SIZE));
+        assert_eq!(refused, "sub is not an absolute path");
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_is_an_error() {
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        drop(h.close(id));
+        h.take_events();
+        assert!(h.close(id).is_none());
+        assert_eq!(error(h.rename(id, Some("x"))), "that pane is closed");
+        assert_eq!(error(h.prepare_restart(id, false, SIZE)), "that pane is closed");
+        assert!(h.pane(id).is_none());
+        assert_eq!(h.take_events(), [], "nothing changed");
+    }
+
+    #[test]
+    fn a_new_pane_can_have_a_name_and_a_session() {
+        let mut h = hub();
+        let mut launch = h.prepare(Kind::Shell, &std::env::temp_dir(), &[], SIZE).unwrap();
+        launch.name = Some("logs".into());
+        launch.last_session = Some("abc".into());
+        h.insert(launch.spawn()).0.unwrap();
+        assert_eq!(h.panes[0].name.as_deref(), Some("logs"));
+        assert_eq!(h.panes[0].last_session.as_deref(), Some("abc"));
+    }
+
+    /// Two shells, the second one in `other`; the first one exits with code 3.
+    fn hub_with_an_exited_shell(other: &TempDir) -> Hub {
+        let mut h = hub();
+        add(&mut h, &std::env::temp_dir());
+        add(&mut h, other.path());
+        h.panes[0].write(b"exit 3\r");
+        wait_until("the shell to exit", || h.panes[0].exited());
+        h
+    }
+
+    #[test]
+    fn restart_keeps_the_slot() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        h.panes[0].name = Some("logs".into());
+        let old = h.panes[0].id;
+        let new = h.respawn(old, false, SIZE).unwrap();
+        assert_eq!(h.panes.len(), 2);
+        assert_ne!(h.panes[0].id, old, "a new program gets a new id");
+        assert_eq!(h.panes[0].id, new);
+        assert_eq!(h.panes[0].cwd, std::env::temp_dir());
+        assert!(!h.panes[0].exited());
+        assert_eq!(h.panes[0].name.as_deref(), Some("logs"), "the name stays");
+        assert_eq!(h.panes[1].cwd, other.path(), "the other pane is untouched");
+    }
+
+    #[test]
+    fn resume_on_a_shell_is_a_restart() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        h.panes[0].last_session = Some("abc".into());
+        // Whatever the other one has: a shell has no session to share.
+        h.panes[1].last_session = Some("abc".into());
+        let old = h.panes[0].id;
+        h.respawn(old, true, SIZE).unwrap();
+        assert_ne!(h.panes[0].id, old);
+        assert!(!h.panes[0].exited());
+        assert_eq!(h.panes[0].last_session.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn a_restarted_pane_is_published() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        let old = h.panes[0].id;
+        h.respawn(old, false, SIZE).unwrap();
+        let ids = published_ids(&h);
+        assert!(ids.contains(&h.panes[0].id), "{ids:?}");
+        assert!(!ids.contains(&old), "{ids:?}");
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn a_running_pane_is_not_restarted() {
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        assert_eq!(error(h.respawn(id, false, SIZE)), "that pane is still running");
+        assert_eq!(h.panes[0].id, id);
+        assert!(!h.panes[0].exited());
+    }
+
+    #[test]
+    fn a_restart_in_a_folder_that_is_gone_is_refused() {
+        let gone = TempDir::new("gone");
+        let mut h = hub();
+        let id = add(&mut h, gone.path());
+        h.panes[0].write(b"exit\r");
+        wait_until("the shell to exit", || h.panes[0].exited());
+        std::fs::remove_dir_all(gone.path()).unwrap();
+        // Started there anyway, the program would run in the user's home instead.
+        assert!(error(h.respawn(id, false, SIZE)).ends_with("is not a directory"));
+        assert_eq!(h.panes[0].id, id, "the old pane keeps its last screen");
+    }
+
+    #[test]
+    fn a_pane_closed_while_it_restarts_stays_closed() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        let old = h.panes[0].id;
+        let started = h.prepare_restart(old, false, SIZE).unwrap().spawn();
+        drop(h.close(old));
+        let (id, out) = h.insert(started);
+        assert_eq!(error(id), "that pane is closed");
+        assert!(out.is_some_and(|p| p.id != old), "the new one is the caller's to drop");
+        assert_eq!(h.panes.len(), 1);
+        assert_eq!(h.panes[0].cwd, other.path());
+    }
+
+    #[test]
+    fn a_session_a_live_pane_has_is_never_resumed_twice() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        // Shells stand in for Claude: nothing here starts the real program.
+        for pane in &mut h.panes {
+            pane.kind = Kind::Claude;
+            pane.last_session = Some("abc".into());
+        }
+        let id = h.panes[0].id;
+        assert_eq!(
+            error(h.prepare_restart(id, true, SIZE)),
+            "its session is open in pane 2"
+        );
+        assert!(
+            h.prepare_restart(id, false, SIZE).is_ok(),
+            "a fresh start asks for none"
+        );
+        h.panes[1].last_session = Some("def".into());
+        assert!(h.prepare_restart(id, true, SIZE).is_ok(), "another session");
+        h.panes[1].last_session = Some("abc".into());
+        stop(&mut h);
+        assert!(
+            h.prepare_restart(id, true, SIZE).is_ok(),
+            "a pane that ended has none open"
+        );
+    }
+
+    #[test]
+    fn names_are_trimmed_and_cut() {
+        assert_eq!(clean_name("  api  "), Some("api".into()));
+        assert_eq!(clean_name("   "), None);
+        assert_eq!(clean_name(&"a".repeat(40)).map(|n| n.chars().count()), Some(NAME_MAX));
+    }
+
+    #[test]
+    fn rename_cleans_the_name_and_takes_it_away() {
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        h.rename(id, Some("  api  ")).unwrap();
+        assert_eq!(h.panes[0].name.as_deref(), Some("api"));
+        h.rename(id, Some(" ")).unwrap();
+        assert_eq!(h.panes[0].name, None, "empty goes back to the project");
+        h.rename(id, Some("web")).unwrap();
+        h.rename(id, None).unwrap();
+        assert_eq!(h.panes[0].name, None);
+    }
+
+    #[test]
+    fn a_change_of_the_panes_is_an_event() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        assert_eq!(h.take_events(), [HubEvent::PanesChanged, HubEvent::PanesChanged]);
+        assert_eq!(h.take_events(), [], "each is handed out once");
+        let id = h.respawn(h.panes[0].id, false, SIZE).unwrap();
+        assert_eq!(h.take_events(), [HubEvent::PanesChanged], "a restart");
+        h.rename(id, Some("api")).unwrap();
+        assert_eq!(h.take_events(), [HubEvent::PanesChanged], "a name");
+        h.absorb(costed_update(id, 1.0));
+        assert_eq!(h.take_events(), [HubEvent::PanesChanged], "a session to resume");
+        h.absorb(costed_update(id, 2.0));
+        assert_eq!(h.take_events(), [], "the same session again");
+        drop(h.close(id));
+        assert_eq!(h.take_events(), [HubEvent::PanesChanged], "a close");
+    }
+
+    #[test]
+    fn pane_states_describe_every_pane() {
+        let Some((_, args)) = testing::script("printf '\\033]2;work\\007'; exit 4", None) else {
+            return;
+        };
+        let mut h = hub();
+        let id = h
+            .add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args, SIZE)
+            .unwrap();
+        h.rename(id, Some("logs")).unwrap();
+        h.panes[0].last_session = Some("abc".into());
+        let mut states = Vec::new();
+        wait_until("the exit code", || {
+            states = h.pane_states();
+            states[0].exit_code.is_some()
+        });
+        let pane = &h.panes[0];
+        let expected = PaneState {
+            id,
+            kind: Kind::Shell,
+            cwd: std::env::temp_dir(),
+            name: Some("logs".into()),
+            title: "work".into(),
+            pid: pane.pid,
+            exited: true,
+            exit_code: Some(4),
+            size: SIZE,
+            history: 0,
+            last_session: Some("abc".into()),
+            spawned_at: pane.spawned_at,
+            workspace: None,
+        };
+        assert_eq!(states, [expected]);
+    }
+
+    fn costed_update(pane_id: u64, cost: f64) -> Update {
+        use crate::model::{Agent, Snapshot, TokenUsage};
+        let now = Utc::now();
+        // One message priced at `cost`, just now.
+        let mut s = Session::new(Agent::Claude, "sess-1", Path::new("/tmp/api"), now, Status::Idle);
+        s.model = Some("claude-opus-5-5".into());
+        s.tokens = TokenUsage {
+            input: 1_000,
+            output: 500,
+            ..Default::default()
+        };
+        s.cost_usd = Some(cost);
+        s.context_tokens = 1_000;
+        s.tokens_per_minute[59] = 1_500;
+        Update {
+            snapshot: Snapshot {
+                at: now,
+                sessions: vec![s],
+            },
+            links: std::collections::HashMap::from([(pane_id, 0)]),
+            alerts: vec![],
+            limits: vec![],
+        }
+    }
+
+    #[test]
+    fn the_ledger_keeps_the_latest_cost_of_each_session() {
+        let mut h = hub();
+        assert!(h.summary().is_empty());
+        add(&mut h, &std::env::temp_dir());
+        let a = h.panes[0].id;
+        h.absorb(costed_update(a, 1.25));
+        assert_eq!(h.totals().0, 1.25);
+        h.absorb(costed_update(a, 2.0));
+        assert_eq!(h.totals().0, 2.0, "the same session is replaced, not added");
+        assert_eq!(h.ledger.len(), 1);
+        drop(h.close(a));
+        assert_eq!(h.totals().0, 2.0, "a closed pane still counts");
+        let summary = h.summary();
+        assert!(summary.iter().any(|l| l.contains("$2.00")), "{summary:?}");
+        assert!(summary.last().is_some_and(|l| l.starts_with("total")), "{summary:?}");
+    }
+
+    #[test]
+    fn absorbing_a_poll_remembers_the_session() {
+        let mut h = hub();
+        add(&mut h, &std::env::temp_dir());
+        add(&mut h, &std::env::temp_dir());
+        h.panes[0].name = Some("review".into());
+        h.absorb(costed_update(h.panes[0].id, 1.0));
+        assert_eq!(h.panes[0].last_session.as_deref(), Some("sess-1"));
+        assert_eq!(h.panes[1].last_session, None);
+        let entry = h.ledger.values().next().unwrap();
+        assert_eq!((entry.project.as_str(), entry.name.as_deref()), ("api", Some("review")));
+        assert_eq!(entry.label(), "review (api)");
+    }
+
+    fn alert_msg(pane: Option<u64>, title: &str) -> crate::stats::AlertMsg {
+        crate::stats::AlertMsg {
+            pane,
+            level: LogLevel::Warn,
+            title: title.into(),
+            body: "Bash: ls".into(),
+        }
+    }
+
+    fn empty_update(alerts: Vec<crate::stats::AlertMsg>) -> Update {
+        use crate::model::Snapshot;
+        Update {
+            snapshot: Snapshot {
+                at: Utc::now(),
+                sessions: vec![],
+            },
+            links: std::collections::HashMap::new(),
+            alerts,
+            limits: vec![],
+        }
+    }
+
+    #[test]
+    fn every_alert_of_a_poll_goes_to_the_log() {
+        let mut h = hub();
+        h.absorb(empty_update(vec![
+            alert_msg(None, "api needs you"),
+            alert_msg(None, "web needs you"),
+        ]));
+        assert_eq!(h.log.len(), 2);
+        assert_eq!(h.log_entry(0).map(|e| e.title.as_str()), Some("web needs you"));
+        // One event each, in order, and no `Bell`: stalltop rings for its own alerts.
+        let alerts = h.log.clone().into_iter().map(HubEvent::Alert);
+        assert_eq!(h.take_events(), alerts.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_log_keeps_the_last_hundred() {
+        let mut h = hub();
+        for i in 0..150 {
+            h.alert(None, LogLevel::Info, format!("alert {i}"), String::new());
+        }
+        assert_eq!(h.log.len(), LOG_CAP);
+        assert_eq!(h.log.front().map(|e| e.title.as_str()), Some("alert 50"));
+    }
+
+    /// Whether a bell became due since the last time.
+    fn rang(h: &mut Hub) -> bool {
+        h.take_events().contains(&HubEvent::Bell)
+    }
+
+    #[test]
+    fn a_filling_context_warns_once_per_level_and_rearms() {
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        h.panes[0].kind = Kind::Claude;
+
+        h.absorb(context_update(id, 175_000));
+        assert_eq!(h.log.len(), 1);
+        let e = h.log_entry(0).unwrap();
+        assert_eq!((e.level, e.pane), (LogLevel::Warn, Some(id)));
+        assert_eq!(e.title, "1 claude · api");
+        assert!(e.body.contains("88%") && e.body.contains("/compact"), "{}", e.body);
+        assert!(rang(&mut h));
+
+        h.absorb(context_update(id, 175_000));
+        assert_eq!(h.log.len(), 1, "the same level does not warn twice");
+        assert!(!rang(&mut h));
+
+        h.absorb(context_update(id, 195_000));
+        assert_eq!(h.log.len(), 2);
+        assert_eq!(h.log_entry(0).unwrap().level, LogLevel::Bad);
+
+        h.absorb(context_update(id, 140_000));
+        assert_eq!(h.log.len(), 2, "falling is not news");
+        h.absorb(context_update(id, 175_000));
+        assert_eq!(h.log.len(), 3, "below 75 % the warning re-arms");
+        assert_eq!(h.log_entry(0).unwrap().level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn recent_directories_are_listed_once() {
+        let mut h = hub();
+        add(&mut h, &std::env::temp_dir());
+        add(&mut h, &std::env::temp_dir());
+        assert_eq!(h.recent_dirs(), [std::env::temp_dir()]);
+        let mut update = needs_you_update(999, Utc::now());
+        update.snapshot.sessions[0].cwd = std::env::temp_dir();
+        h.update = Some(update);
+        assert_eq!(
+            h.recent_dirs(),
+            [std::env::temp_dir()],
+            "a session in the same place too"
+        );
+    }
+
+    #[test]
+    fn folders_that_are_gone_are_not_offered() {
+        let base = TempDir::new("offered");
+        let folder = |n: usize| base.path().join(n.to_string());
+        for n in 1..=RECENT_MAX + 1 {
+            std::fs::create_dir(folder(n)).unwrap();
+        }
+        let known = (0..=RECENT_MAX + 1).map(folder).collect();
+        let offered: Vec<PathBuf> = (1..=RECENT_MAX).map(folder).collect();
+        assert_eq!(existing_dirs(known), offered, "the first ones that are there, in order");
+    }
+
+    #[test]
+    fn a_snapshot_keeps_names_sessions_and_the_view() {
+        let other = TempDir::new("other");
+        let mut h = hub();
+        add(&mut h, &std::env::temp_dir());
+        add(&mut h, other.path());
+        h.panes[0].name = Some("logs".into());
+        h.panes[1].last_session = Some("abc".into());
+        let view = View {
+            focus: Some(h.panes[1].id),
+            grid: true,
+            sidebar: true,
+        };
+        let l = h.snapshot(view);
+        assert_eq!(l.version, layout::VERSION);
+        assert_eq!(l.panes.len(), 2);
+        assert_eq!(l.panes[0].name.as_deref(), Some("logs"));
+        assert_eq!(l.panes[0].kind, "shell");
+        assert_eq!(l.panes[1].cwd, other.path());
+        assert_eq!(l.panes[1].session.as_deref(), Some("abc"));
+        assert!(l.grid && l.sidebar);
+        assert_eq!(l.focus, 1);
+        let gone = View {
+            focus: Some(999),
+            ..view
+        };
+        assert_eq!(h.snapshot(gone).focus, 0, "a pane that is gone");
+    }
+
+    #[test]
+    fn new_and_restarted_panes_keep_the_history_size() {
+        let lines = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done";
+        let Some((_, args)) = testing::script(lines, None) else {
+            return;
+        };
+        let mut h = hub();
+        h.history = 100;
+        h.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args, SIZE)
+            .unwrap();
+        wait_until("the shell to exit", || h.panes[0].exited());
+        assert_eq!(h.panes[0].history(), 100);
+
+        h.respawn(h.panes[0].id, false, SIZE).unwrap();
+        assert!(!h.panes[0].exited());
+        h.panes[0].write(format!("{lines}; exit\r").as_bytes());
+        wait_until("the restarted shell to exit", || h.panes[0].exited());
+        assert_eq!(h.panes[0].history(), 100, "a restart keeps the size");
+    }
+
+    #[test]
+    fn a_pane_can_start_with_arguments() {
+        let Some((_, args)) = testing::script("exit 4", Some("exit 4")) else {
+            return;
+        };
+        let mut h = hub();
+        h.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args, SIZE)
+            .unwrap();
+        wait_until("the shell to exit", || h.panes[0].exited());
+        assert_eq!(h.panes[0].exit_code(), Some(4));
+    }
+
+    /// A tap on `base`: limits in `base/limits`, the Claude root in `base/root`.
+    fn tap_on(base: &TempDir) -> TapSetup {
+        std::fs::create_dir_all(base.path().join("root")).unwrap();
+        TapSetup {
+            enabled: true,
+            exe: PathBuf::from("/opt/stalldeck/bin/stalldeck"),
+            limits_dir: base.path().join("limits"),
+            mode: launch::TapMode::Auto,
+            claude_root: base.path().join("root"),
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn launch_args_puts_the_settings_first() {
+        let base = TempDir::new("deck-launch");
+        let mut h = hub();
+        h.tap = tap_on(&base);
+        let file = base.path().join("limits").join(launch::SETTINGS);
+        let launch = h.prepare(Kind::Claude, base.path(), &strings(&["--resume", "abc"]), SIZE);
+        let args = launch.unwrap().plan().args;
+        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
+        expected.extend(strings(&["--resume", "abc"]));
+        assert_eq!(args, expected);
+        assert!(file.is_file());
+        let shell = h.prepare(Kind::Shell, base.path(), &[], SIZE).unwrap();
+        assert_eq!(shell.plan().args, Vec::<String>::new());
+        assert!(h.log.is_empty());
+    }
+
+    #[test]
+    fn launch_args_raises_a_note_once() {
+        let base = TempDir::new("deck-launch-note");
+        let mut h = hub();
+        h.tap = tap_on(&base);
+        std::fs::write(
+            base.path().join("root/settings.json"),
+            r#"{"statusLine":{"type":"command","command":"mine"}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let args = strings(&["--continue"]);
+            let mut launch = h.prepare(Kind::Claude, base.path(), &args, SIZE).unwrap();
+            assert_eq!(launch.plan().args, args, "untapped");
+            // The test shell stands in for Claude: nothing here starts the real program.
+            launch.program = testing::shell().into();
+            h.insert(launch.spawn()).0.unwrap();
+        }
+        assert_eq!(h.log.len(), 1, "{:?}", h.log);
+        let entry = &h.log[0];
+        assert_eq!(entry.title, "limits");
+        let shown = format!("{}: {}", entry.title, entry.body);
+        assert_eq!(shown, launch::STATUS_LINE_SET);
+
+        // The reason is told too when the program does not start.
+        h.limits_notes.clear();
+        let mut launch = h.prepare(Kind::Claude, base.path(), &[], SIZE).unwrap();
+        launch.program = "/no/such/program".into();
+        assert!(h.insert(launch.spawn()).0.is_err());
+        assert_eq!((h.panes.len(), h.log.len()), (2, 2));
+    }
+
+    #[test]
+    fn respawn_goes_through_the_same_helper() {
+        let base = TempDir::new("deck-respawn");
+        let Some((_, args)) = testing::script("exit 0", Some("exit 0")) else {
+            return;
+        };
+        let mut h = hub();
+        // A shell stands in for Claude: nothing here starts the real program.
+        let id = h.add_pane_with_args(Kind::Shell, base.path(), &args, SIZE).unwrap();
+        wait_until("the shell to exit", || h.panes[0].exited());
+        h.panes[0].kind = Kind::Claude;
+        h.panes[0].last_session = Some("abc".into());
+        h.tap = tap_on(&base);
+        let file = base.path().join("limits").join(launch::SETTINGS);
+        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
+        expected.extend(strings(&["--resume", "abc"]));
+        let mut args = |resume| h.prepare_restart(id, resume, SIZE).unwrap().plan().args;
+        assert_eq!(args(true), expected);
+        assert_eq!(args(false), expected[..2].to_vec());
+    }
+
+    // The screen scan (spec §6.5.7). Every pane runs `/bin/sh -c <script>` and is given an
+    // agent's kind afterwards: nothing here starts a real agent.
+
+    /// A pane of `kind` running `script` by the test shell; None where there is no such shell.
+    fn scripted(h: &mut Hub, kind: Kind, script: &str) -> Option<usize> {
+        let (program, args) = testing::script(script, None)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let pane = Pane::spawn_command(
+            h.next_id,
+            Kind::Shell,
+            program,
+            &args,
+            &std::env::temp_dir(),
+            SIZE,
+            DEFAULT_HISTORY,
+            h.dirty.clone(),
+        )
+        .expect("spawn");
+        h.next_id += 1;
+        h.panes.push(pane);
+        let i = h.panes.len() - 1;
+        h.panes[i].kind = kind;
+        Some(i)
+    }
+
+    /// Waits until pane `i`'s text holds `needle`.
+    fn shows(h: &Hub, i: usize, needle: &str) {
+        let pane = &h.panes[i];
+        wait_until(needle, || pane.try_scan_text(0).is_some_and(|t| t.contains(needle)));
+    }
+
+    /// Kills every pane's program and waits for it.
+    fn stop(h: &mut Hub) {
+        for pane in &mut h.panes {
+            pane.kill();
+        }
+        for pane in &mut h.panes {
+            wait_until("the program to end", || pane.exited());
+            wait_until("the program to be reaped", || pane.exit_code().is_some());
+        }
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// UTC+1, as in Rome in December.
+    fn rome() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(3600).unwrap()
+    }
+
+    const GEMINI_HIT: &str = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 3:42 PM PST.\\n'";
+
+    fn reading(
+        agent: Agent,
+        window: Window,
+        pct: f64,
+        resets: DateTime<Utc>,
+        source: Source,
+        seen: DateTime<Utc>,
+    ) -> Reading {
+        Reading::new(agent, window, pct, Some(resets), source, seen).unwrap()
+    }
+
+    #[test]
+    fn scan_screens_runs_at_most_once_a_second_per_pane() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, "echo one; sleep 0.5; echo two; sleep 30") else {
+            return;
+        };
+        shows(&h, i, "one");
+        // A scan can miss a round while the reader holds the screen: retry until one is made.
+        let (t0, utc) = (Instant::now(), Utc::now());
+        wait_until("a first scan", || {
+            h.scan_screens(t0, utc, rome());
+            h.scans_done == 1
+        });
+        shows(&h, i, "two");
+        h.scan_screens(t0 + Duration::from_millis(500), utc, rome());
+        h.scan_screens(t0 + Duration::from_millis(999), utc, rome());
+        assert_eq!(h.scans_done, 1, "changed, but within the second");
+        h.scan_screens(t0 + Duration::from_secs(1), utc, rome());
+        assert_eq!(h.scans_done, 2);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_busy_pane_records_nothing_and_is_retried() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Codex, "echo busy; sleep 30") else {
+            return;
+        };
+        shows(&h, i, "busy");
+        let emu = h.panes[i].emu_for_test();
+        let guard = emu.lock().unwrap();
+        let t0 = Instant::now();
+        h.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(h.scans_done, 0);
+        assert!(h.scans.is_empty(), "nothing recorded for a missed round");
+        drop(guard);
+        // At once, not a second later: the missed round did not start the throttle.
+        h.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(h.scans_done, 1);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_closed_pane_is_forgotten() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let id = h.panes[i].id;
+        h.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
+        assert!(h.scans.contains_key(&id) && h.seen.contains_key(&id));
+        stop(&mut h);
+        h.panes.clear();
+        h.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
+        assert!(!h.scans.contains_key(&id) && !h.seen.contains_key(&id));
+    }
+
+    #[test]
+    fn a_stale_hit_does_not_come_back_for_the_next_day() {
+        let mut h = hub();
+        let script = format!("{GEMINI_HIT}; sleep 1; echo more; sleep 1; echo again; sleep 30");
+        let Some(i) = scripted(&mut h, Kind::Gemini, &script) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let t0 = Instant::now();
+        h.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
+        assert_eq!(h.screen[0].resets_at, Some(at("2026-12-10T14:42:00Z")));
+        // After the reset the dialog is still in the scanned rows: read again, its time now
+        // means tomorrow's 3:42 PM, which is the same message, not a new hit.
+        shows(&h, i, "more");
+        h.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
+        assert_eq!(h.scans_done, 2);
+        assert!(h.screen.is_empty(), "no new reading: {:?}", h.screen);
+        // Days later still not.
+        shows(&h, i, "again");
+        h.scan_screens(t0 + Duration::from_secs(4), at("2026-12-12T15:00:00Z"), rome());
+        assert_eq!(h.scans_done, 3);
+        assert!(h.screen.is_empty(), "no new reading: {:?}", h.screen);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_new_hit_after_a_stale_one_counts() {
+        let mut h = hub();
+        let later = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 5:10 PM PST.\\n'";
+        let script = format!("{GEMINI_HIT}; sleep 1; {later}; sleep 30");
+        let Some(i) = scripted(&mut h, Kind::Gemini, &script) else {
+            return;
+        };
+        shows(&h, i, "3:42 PM");
+        let t0 = Instant::now();
+        h.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        assert_eq!(h.screen.len(), 1);
+        shows(&h, i, "5:10 PM");
+        h.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
+        assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
+        assert_eq!(h.screen[0].resets_at, Some(at("2026-12-10T16:10:00Z")));
+        assert_eq!(h.screen[0].observed_at, at("2026-12-10T15:00:00Z"));
+        stop(&mut h);
+    }
+
+    #[test]
+    fn shell_panes_are_never_scanned() {
+        let mut h = hub();
+        let Some(i) = scripted(
+            &mut h,
+            Kind::Shell,
+            &format!("{GEMINI_HIT}; while :; do echo tick; sleep 0.1; done"),
+        ) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let t0 = Instant::now();
+        for n in 0..3 {
+            h.scan_screens(t0 + Duration::from_secs(2 * n), at("2026-12-10T10:00:00Z"), rome());
+        }
+        assert_eq!(h.scans_done, 0);
+        assert!(h.screen.is_empty());
+        stop(&mut h);
+    }
+
+    #[test]
+    fn an_unchanged_pane_is_not_rescanned() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Codex, "echo still; sleep 30") else {
+            return;
+        };
+        shows(&h, i, "still");
+        // The program prints nothing more: let its output settle.
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        h.scan_screens(t0, Utc::now(), rome());
+        assert_eq!(h.scans_done, 1);
+        h.scan_screens(t0 + Duration::from_secs(2), Utc::now(), rome());
+        h.scan_screens(t0 + Duration::from_secs(4), Utc::now(), rome());
+        assert_eq!(h.scans_done, 1, "nothing new on the pane");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_hit_on_screen_becomes_a_reading() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let utc = at("2026-12-10T10:00:00Z");
+        h.scan_screens(Instant::now(), utc, rome());
+        assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
+        let r = h.screen[0];
+        assert_eq!(
+            (r.agent, r.window, r.source),
+            (Agent::Gemini, Window::Quota, Source::Screen)
+        );
+        assert_eq!(r.used_pct, 100.0);
+        assert_eq!(r.resets_at, Some(at("2026-12-10T14:42:00Z")));
+        assert_eq!(r.observed_at, utc);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn the_same_hit_keeps_its_first_observed_at() {
+        let mut h = hub();
+        let Some(i) = scripted(
+            &mut h,
+            Kind::Gemini,
+            &format!("{GEMINI_HIT}; sleep 1; echo more; sleep 30"),
+        ) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
+        h.scan_screens(t0, first, rome());
+        shows(&h, i, "more");
+        h.scan_screens(
+            t0 + Duration::from_secs(2),
+            first + chrono::TimeDelta::minutes(1),
+            rome(),
+        );
+        assert_eq!(h.scans_done, 2);
+        assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
+        assert_eq!(h.screen[0].observed_at, first);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn at_most_eight_screen_readings_per_agent_kind() {
+        let mut h = hub();
+        let now = at("2026-12-10T10:00:00Z");
+        for n in 0..10 {
+            let seen = now + chrono::TimeDelta::minutes(n);
+            let resets = now + chrono::TimeDelta::hours(1 + n);
+            h.keep_screen(reading(
+                Agent::Gemini,
+                Window::Quota,
+                100.0,
+                resets,
+                Source::Screen,
+                seen,
+            ));
+        }
+        let codex = reading(
+            Agent::Codex,
+            Window::Quota,
+            100.0,
+            now + chrono::TimeDelta::hours(2),
+            Source::Screen,
+            now,
+        );
+        h.keep_screen(codex);
+        let gemini: Vec<&Reading> = h.screen.iter().filter(|r| r.agent == Agent::Gemini).collect();
+        assert_eq!(gemini.len(), 8);
+        assert!(
+            gemini
+                .iter()
+                .all(|r| r.observed_at >= now + chrono::TimeDelta::minutes(2)),
+            "the two oldest went: {gemini:?}"
+        );
+        assert!(h.screen.contains(&codex), "another kind keeps its own");
+    }
+
+    #[test]
+    fn expired_screen_readings_are_pruned() {
+        let mut h = hub();
+        let now = at("2026-12-10T10:00:00Z");
+        let gone = reading(
+            Agent::Gemini,
+            Window::Quota,
+            100.0,
+            now,
+            Source::Screen,
+            now - chrono::TimeDelta::hours(1),
+        );
+        let live = reading(
+            Agent::Codex,
+            Window::Quota,
+            100.0,
+            now + chrono::TimeDelta::minutes(1),
+            Source::Screen,
+            now,
+        );
+        h.keep_screen(gone);
+        h.keep_screen(live);
+        h.scan_screens(Instant::now(), now, rome());
+        assert_eq!(h.screen, vec![live]);
+    }
+
+    #[test]
+    fn limits_view_combines_the_update_and_the_screen() {
+        let mut h = hub();
+        let (Some(_), Some(_)) = (
+            scripted(&mut h, Kind::Gemini, "sleep 30"),
+            scripted(&mut h, Kind::Claude, "sleep 30"),
+        ) else {
+            return;
+        };
+        let now = Utc::now();
+        let five = now + chrono::TimeDelta::hours(1);
+        let mut update = empty_update(vec![]);
+        update.limits = vec![reading(
+            Agent::Claude,
+            Window::FiveHour,
+            95.0,
+            five,
+            Source::StatusLine,
+            now,
+        )];
+        h.absorb(update);
+        h.keep_screen(reading(
+            Agent::Claude,
+            Window::FiveHour,
+            100.0,
+            five,
+            Source::Screen,
+            now,
+        ));
+        let quota = now + chrono::TimeDelta::hours(2);
+        h.keep_screen(reading(Agent::Gemini, Window::Quota, 100.0, quota, Source::Screen, now));
+        let view = h.limits_view(now);
+        let agents: Vec<Agent> = view.agents.iter().map(|a| a.agent).collect();
+        assert_eq!(
+            agents,
+            [Agent::Claude, Agent::Gemini],
+            "the kinds open, in the dock's order"
+        );
+        let claude = view.agents[0].five_hour.expect("the tap's figure");
+        assert_eq!(
+            (claude.source, claude.used_pct),
+            (Source::StatusLine, 100.0),
+            "lifted by the screen"
+        );
+        assert_eq!(view.agents[1].quota.map(|q| q.resets_at), Some(Some(quota)));
+        stop(&mut h);
+    }
+}

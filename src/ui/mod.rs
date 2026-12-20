@@ -212,7 +212,7 @@ fn tab_strip(area: Rect, right: usize, tabs: &[TabInfo]) -> (Vec<(usize, Placed)
 /// The right end of the header: `! N` while some alerts are unread, `▲ N` while some agents
 /// need you, then cost, tokens and the time.
 fn header_right(deck: &Deck, clock: &str) -> Vec<Span<'static>> {
-    let (cost, tokens) = deck.totals();
+    let (cost, tokens) = deck.hub.totals();
     let needs = deck.needs_you();
     let mut spans = Vec::new();
     if deck.unread > 0 {
@@ -259,9 +259,9 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         (None, middle)
     };
 
-    let n = deck.panes.len();
+    let n = deck.hub.panes.len();
     let (stack, note) = match sidebar {
-        Some(s) if !deck.has_process_data() && s.height > 1 => {
+        Some(s) if !deck.hub.has_process_data() && s.height > 1 => {
             let stack = Rect {
                 height: s.height - 1,
                 ..s
@@ -276,13 +276,13 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         other => (other, None),
     };
     let cards = match stack {
-        Some(s) => cards(s, &deck.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
+        Some(s) => cards(s, &deck.hub.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
         None => Vec::new(),
     };
     // The cards are laid out first; the dock gets the rows under the last one, and none at all
     // when some cards did not fit and the `+N more` line is drawn.
     let dock = stack.and_then(|s| {
-        let agents: Vec<_> = deck.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        let agents: Vec<_> = deck.hub.panes.iter().filter_map(|p| p.kind.agent()).collect();
         let end = cards.last().map_or(s.y, |(_, r, _)| r.y + r.height);
         let free = if cards.len() < n { 0 } else { s.y + s.height - end };
         sidebar::dock_rect(s, free, &agents)
@@ -297,6 +297,7 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
     };
     // Every mark is one cell, so placeholders give the same widths as the real ones.
     let tab_infos: Vec<TabInfo> = deck
+        .hub
         .panes
         .iter()
         .enumerate()
@@ -415,11 +416,13 @@ impl Info {
 pub fn infos(deck: &mut Deck) -> Vec<Info> {
     let home = platform::home_dir(&platform::process_env);
     let codes: Vec<Option<u32>> = deck
+        .hub
         .panes
         .iter_mut()
         .map(|p| if p.exited() { p.exit_code() } else { None })
         .collect();
-    deck.panes
+    deck.hub
+        .panes
         .iter()
         .zip(codes)
         .enumerate()
@@ -434,8 +437,8 @@ pub fn infos(deck: &mut Deck) -> Vec<Info> {
             exited: p.exited(),
             exit_code,
             pid: p.pid,
-            session: deck.session(p).cloned(),
-            ctx_level: deck.session(p).map_or(0, |s| deck.ctx_level(s)),
+            session: deck.hub.session(p).cloned(),
+            ctx_level: deck.hub.session(p).map_or(0, |s| deck.hub.ctx_level(s)),
         })
         .collect()
 }
@@ -460,7 +463,7 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     // Panes follow their rect: the program inside sees the real size.
     for (i, r) in &frames.panes {
         let inner = inner(*r);
-        deck.panes[*i].resize(inner.height, inner.width);
+        deck.hub.panes[*i].resize(inner.height, inner.width);
     }
     if let Some((_, r)) = frames.panes.first() {
         let inner = inner(*r);
@@ -471,15 +474,15 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
 
     header(f, frames.header, deck, &infos, now, tick);
     if let Some(s) = frames.sidebar {
-        sidebar::render(f, s, &frames, &infos, &deck.limits_view(now), now, zone, tick);
+        sidebar::render(f, s, &frames, &infos, &deck.hub.limits_view(now), now, zone, tick);
     }
-    if deck.panes.is_empty() {
+    if deck.hub.panes.is_empty() {
         overlay::welcome(f, frames.body, deck);
     }
     let mut cursor = None;
     for (i, r) in &frames.panes {
         let showing_cursor = matches!(deck.mode, Mode::Normal | Mode::Prefix) && *i == deck.focus;
-        if let Some(c) = pane::render(f, *r, &mut deck.panes[*i], &infos[*i], showing_cursor, tick) {
+        if let Some(c) = pane::render(f, *r, &mut deck.hub.panes[*i], &infos[*i], showing_cursor, tick) {
             cursor = Some(c);
         }
     }
@@ -729,11 +732,15 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         Mode::Prefix => (" PREFIX ", theme::label(t.warn), HINTS_PREFIX),
         Mode::Scroll => (" SCROLL ", theme::label(t.good), HINTS_SCROLL),
         _ if deck.zoom && deck.grid => {
-            let accent = deck.panes.get(deck.focus).map_or(t.brand, |p| theme::accent(p.kind));
+            let accent = deck
+                .hub
+                .panes
+                .get(deck.focus)
+                .map_or(t.brand, |p| theme::accent(p.kind));
             (" ZOOM ", theme::label(accent), HINTS_ZOOM)
         }
-        _ if deck.panes.get(deck.focus).is_some_and(|p| p.exited()) => {
-            let shell = deck.panes.get(deck.focus).is_some_and(|p| p.kind == Kind::Shell);
+        _ if deck.hub.panes.get(deck.focus).is_some_and(|p| p.exited()) => {
+            let shell = deck.hub.panes.get(deck.focus).is_some_and(|p| p.kind == Kind::Shell);
             let hints = if shell { HINTS_EXITED_SHELL } else { HINTS_EXITED };
             (" EXITED ", theme::label(t.bad), hints)
         }

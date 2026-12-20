@@ -1,7 +1,7 @@
 //! Background polling of the agents' transcripts and pane matching, through a
 //! [`StatsSource`]: stalltop's where it is built and can see processes, else [`NullStats`].
 
-use crate::app::LogLevel;
+use crate::hub::LogLevel;
 use crate::limits::Reading;
 use crate::limits::collect::Collector;
 use crate::model;
@@ -150,7 +150,7 @@ pub fn start_with(mut source: Box<dyn StatsSource>, opts: Options, dirty: Arc<At
 #[cfg(stalltop)]
 mod from_stalltop {
     use super::{AlertMsg, Options, PaneInfo, StatsSource, Update};
-    use crate::app::LogLevel;
+    use crate::hub::LogLevel;
     use crate::link::assign;
     use crate::{model, platform};
     use chrono::Utc;

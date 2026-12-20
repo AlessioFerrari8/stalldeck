@@ -2,7 +2,7 @@
 
 use crate::emu::Emulator;
 use crate::frame::Frame;
-use crate::model::Agent;
+use crate::model::{Agent, PaneState};
 use crate::platform;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -114,6 +114,9 @@ pub struct Pane {
     /// Exit code, kept once the program has been reaped.
     exit: Option<u32>,
     size: (u16, u16),
+    /// Runs when the pane is dropped, for a test of what a slow drop holds up.
+    #[cfg(test)]
+    pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Pane {
@@ -188,6 +191,8 @@ impl Pane {
             rev,
             exit: None,
             size: (rows, cols),
+            #[cfg(test)]
+            on_drop: None,
         };
 
         std::thread::Builder::new()
@@ -259,6 +264,27 @@ impl Pane {
         self.emu.lock().map(|e| e.title().to_string()).unwrap_or_default()
     }
 
+    /// The pane without its screen and its program. Asks for the exit code, as `exit_code` does,
+    /// once the program is gone.
+    pub fn state(&mut self) -> PaneState {
+        let exited = self.exited();
+        PaneState {
+            id: self.id,
+            kind: self.kind,
+            cwd: self.cwd.clone(),
+            name: self.name.clone(),
+            title: self.title(),
+            pid: self.pid,
+            exited,
+            exit_code: if exited { self.exit_code() } else { None },
+            size: self.size,
+            history: u32::try_from(self.history()).unwrap_or(u32::MAX),
+            last_session: self.last_session.clone(),
+            spawned_at: self.spawned_at,
+            workspace: None,
+        }
+    }
+
     /// The screen as it shows `self.scroll` lines back. A view scrolled back first moves up by
     /// the rows the program pushed into the history since the last frame, the one the user was
     /// reading, so it keeps showing the same text; then it is clamped to the history there is.
@@ -321,6 +347,10 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
         let _ = self.child.kill();
     }
 }

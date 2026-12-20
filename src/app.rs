@@ -1,18 +1,15 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
-use crate::context;
+use crate::hub::{self, Hub, HubEvent, View};
 use crate::keys;
-use crate::layout::{self, Layout, SavedPane};
-use crate::limits::launch::{self, TapSetup};
-use crate::limits::{LimitsView, Reading, Window, banner};
-use crate::model::{self as fmt, Agent, Session, Status};
+use crate::layout;
+use crate::model::Status;
 use crate::platform;
-use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
-use crate::stats::{PaneInfo, Stats, Update};
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use crate::pty::Kind;
+use crate::stats::Stats;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -20,23 +17,6 @@ use std::time::{Duration, Instant};
 
 /// How long an alert or error stays in the footer.
 const FLASH_FOR: Duration = Duration::from_secs(8);
-/// The longest name a pane can be given.
-pub const NAME_MAX: usize = 24;
-/// How many alerts the log keeps; the oldest go first.
-pub const LOG_CAP: usize = 100;
-/// How many recent directories the new pane dialog offers.
-pub const RECENT_MAX: usize = 8;
-/// A pane's screen is scanned for limit messages at most this often (spec §6.5.7).
-const SCAN_EVERY: Duration = Duration::from_secs(1);
-/// The history rows a scan reads besides the screen.
-const SCAN_ROWS: usize = 200;
-/// The screen readings kept per agent kind.
-const SCREEN_CAP: usize = 8;
-/// The resets remembered per pane, to know an old message read again (`stale_repeat`).
-const SEEN_CAP: usize = 32;
-/// How many days later an old message's time can resolve to: a reset is never read further
-/// ahead than a week and an hour.
-const REPEAT_DAYS: i64 = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -75,50 +55,6 @@ pub enum Mode {
     Inspect,
     ConfirmQuit,
     Help,
-}
-
-/// How serious a log entry is; it picks the colour of its dot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Info,
-    Warn,
-    Bad,
-}
-
-/// One alert, as the log keeps it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LogEntry {
-    pub at: DateTime<Local>,
-    /// The id of the pane it is about, if any. The pane may be gone since.
-    pub pane: Option<u64>,
-    pub level: LogLevel,
-    pub title: String,
-    pub body: String,
-}
-
-/// What a session cost, as last seen. Kept after its pane is closed, so the deck can say what
-/// the whole run cost.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LedgerEntry {
-    pub kind: Kind,
-    pub project: String,
-    pub name: Option<String>,
-    pub model: Option<String>,
-    /// API-equivalent; `None` when a model has no known price.
-    pub cost: Option<f64>,
-    pub tokens: u64,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
-}
-
-impl LedgerEntry {
-    /// The pane's name with the project in brackets, or the project alone.
-    pub fn label(&self) -> String {
-        match &self.name {
-            Some(n) if *n != self.project => format!("{n} ({})", self.project),
-            _ => self.project.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,8 +110,11 @@ impl Prefix {
     }
 }
 
+/// What one person at one terminal sees and does, on top of the [`Hub`], which has the panes and
+/// what is known about them.
 pub struct Deck {
-    pub panes: Vec<Pane>,
+    pub hub: Hub,
+    /// The place of the focused pane among the Hub's.
     pub focus: usize,
     /// All panes tiled, instead of only the focused one.
     pub grid: bool,
@@ -184,7 +123,6 @@ pub struct Deck {
     pub sidebar: bool,
     pub mode: Mode,
     pub prefix: Prefix,
-    pub update: Option<Update>,
     pub flash: Option<(String, Instant)>,
     pub launch_cwd: PathBuf,
     /// Inner size (rows, cols) a new pane starts with; refreshed on every draw.
@@ -192,43 +130,12 @@ pub struct Deck {
     /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
     /// start; a shell is always available.
     pub available: [bool; 4],
-    /// Every session linked to a pane so far, by `Session::key()`, with its latest numbers.
-    pub ledger: BTreeMap<String, LedgerEntry>,
-    /// The alerts so far, oldest first, at most `LOG_CAP`.
-    pub log: VecDeque<LogEntry>,
     /// Alerts that arrived since the log was last opened.
     pub unread: usize,
-    /// Lines of scrollback every pane started from now on keeps (`--history`): new panes,
-    /// panes of a restored layout, restarts and resumes all go through `Pane::spawn_command`
-    /// here.
-    pub history: usize,
     /// Whether a context warning rings the terminal bell (`--no-bell` turns it off).
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
     pub pending_bell: bool,
-    /// The context warning level of each session, by `Session::key()` (see `context::level`).
-    pub ctx_levels: HashMap<String, u8>,
-    /// Where layouts are saved (see `layout::dir`); `None` when there is no home to keep them
-    /// in, and then nothing is saved.
-    pub layouts_dir: Option<PathBuf>,
-    /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
-    pub tap: TapSetup,
-    /// The limits notes raised so far, each raised once.
-    limits_notes: HashSet<String>,
-    /// Limit messages found on the agents' screens (spec §6.5.7), at most `SCREEN_CAP` per
-    /// agent kind; kept after the message goes, until its window is over.
-    screen: Vec<Reading>,
-    /// Per pane id, the `Pane::rev` last scanned and when.
-    scans: HashMap<u64, (u64, Instant)>,
-    /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
-    /// the reset passes, at most `SEEN_CAP`: a message still on screen read again later.
-    seen: HashMap<u64, Vec<(Agent, Window, DateTime<Utc>)>>,
-    /// How many times a pane's text was scanned.
-    #[cfg(test)]
-    scans_done: usize,
-    stats: Stats,
-    dirty: Arc<AtomicBool>,
-    next_id: u64,
 }
 
 impl Deck {
@@ -236,36 +143,20 @@ impl Deck {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let available = Kind::ALL.map(|k| k == Kind::Shell || platform::on_path(&k.program(), &path));
         Self {
-            panes: Vec::new(),
+            hub: Hub::new(stats, dirty),
             focus: 0,
             grid: false,
             zoom: false,
             sidebar: true,
             mode: Mode::Normal,
             prefix,
-            update: None,
             flash: None,
             launch_cwd,
             pane_size: (24, 80),
             available,
-            ledger: BTreeMap::new(),
-            log: VecDeque::new(),
             unread: 0,
-            history: DEFAULT_HISTORY,
             bell: false,
             pending_bell: false,
-            ctx_levels: HashMap::new(),
-            layouts_dir: None,
-            tap: TapSetup::off(),
-            limits_notes: HashSet::new(),
-            screen: Vec::new(),
-            scans: HashMap::new(),
-            seen: HashMap::new(),
-            #[cfg(test)]
-            scans_done: 0,
-            stats,
-            dirty,
-            next_id: 1,
         }
     }
 
@@ -281,31 +172,26 @@ impl Deck {
         self.flash = Some((text.into(), Instant::now()));
     }
 
-    /// Records an alert: into the log (the oldest goes past `LOG_CAP`), counted as unread
-    /// unless the log is open, and shown in the footer as `title: body`. With the log open the
-    /// selection moves down with the entry it was on, since it counts from the newest; when
-    /// that entry was the oldest and fell off, it stays on the oldest.
-    pub fn alert(&mut self, pane: Option<u64>, level: LogLevel, title: String, body: String) {
-        self.flash(format!("{title}: {body}"));
-        if self.log.len() == LOG_CAP {
-            self.log.pop_front();
+    /// Takes what happened in the Hub since the last time; every change made to it is followed by
+    /// this. An alert is shown in the footer as `title: body` and counted as unread unless the log
+    /// is open. With the log open the selection moves down with the entry it was on, since it
+    /// counts from the newest; when that entry was the oldest and fell off, it stays on the oldest.
+    pub fn apply_events(&mut self) {
+        for event in self.hub.take_events() {
+            match event {
+                HubEvent::Alert(entry) => {
+                    self.flash(format!("{}: {}", entry.title, entry.body));
+                    match &mut self.mode {
+                        Mode::Log { sel } => *sel = (*sel + 1).min(self.hub.log.len().saturating_sub(1)),
+                        _ => self.unread += 1,
+                    }
+                }
+                HubEvent::Bell => self.pending_bell |= self.bell,
+                HubEvent::PanesChanged => {
+                    self.focus = self.focus.min(self.hub.panes.len().saturating_sub(1));
+                }
+            }
         }
-        self.log.push_back(LogEntry {
-            at: Local::now(),
-            pane,
-            level,
-            title,
-            body,
-        });
-        match &mut self.mode {
-            Mode::Log { sel } => *sel = (*sel + 1).min(self.log.len() - 1),
-            _ => self.unread += 1,
-        }
-    }
-
-    /// The log entry `sel` places from the newest, as the log dialog lists them.
-    pub fn log_entry(&self, sel: usize) -> Option<&LogEntry> {
-        self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
     }
 
     pub fn current_flash(&self) -> Option<&str> {
@@ -313,25 +199,6 @@ impl Deck {
             .as_ref()
             .filter(|(_, at)| at.elapsed() < FLASH_FOR)
             .map(|(t, _)| t.as_str())
-    }
-
-    /// The arguments `kind`'s program starts with in `cwd`, given `args`: what the deck's two
-    /// spawn sites, a new pane and a restart, both pass to `Pane::spawn_command`. A Claude pane
-    /// gets the limits tap first (spec §6.5.5); a reason not to is raised once as an alert.
-    pub fn launch_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Vec<String> {
-        let plan = launch::plan(&self.tap, kind, cwd, args);
-        if let Some(note) = plan.note {
-            self.limits_note(note);
-        }
-        plan.args
-    }
-
-    /// Raises `note` (`limits: ...`) as an alert titled `limits`, once per deck.
-    pub fn limits_note(&mut self, note: String) {
-        if self.limits_notes.insert(note.clone()) {
-            let body = note.strip_prefix("limits: ").unwrap_or(&note).to_string();
-            self.alert(None, LogLevel::Warn, "limits".into(), body);
-        }
     }
 
     /// Starts `kind` in `cwd` and focuses it.
@@ -345,80 +212,23 @@ impl Deck {
     pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Result<()> {
         let joined = self.launch_cwd.join(cwd);
         let cwd = std::path::absolute(&joined).unwrap_or(joined);
-        let cwd = cwd.as_path();
-        if !cwd.is_dir() {
-            bail!("{} is not a directory", cwd.display());
-        }
-        let args = self.launch_args(kind, cwd, args);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let pane = Pane::spawn_command(
-            self.next_id,
-            kind,
-            kind.program(),
-            &args,
-            cwd,
-            self.pane_size,
-            self.history,
-            self.dirty.clone(),
-        )?;
-        self.next_id += 1;
-        self.panes.push(pane);
-        self.focus = self.panes.len() - 1;
-        self.publish_panes();
+        let added = self.hub.add_pane_with_args(kind, &cwd, args, self.pane_size);
+        self.apply_events();
+        self.focus_pane(added?);
         Ok(())
     }
 
     pub fn close_focused(&mut self) {
-        if self.focus < self.panes.len() {
-            self.panes.remove(self.focus);
-            self.focus = self.focus.min(self.panes.len().saturating_sub(1));
-            self.publish_panes();
+        if let Some(id) = self.focused() {
+            drop(self.hub.close(id));
+            self.apply_events();
         }
-    }
-
-    /// Starts pane `i`'s program again in the same slot, kind and directory, under a new id.
-    /// With `resume` the agent is asked to continue its last session. The old pane is
-    /// dropped, which kills what is left of its program; its name and last session stay.
-    fn respawn(&mut self, i: usize, resume: bool) -> Result<()> {
-        let args = self.respawn_args(i, resume)?;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let old = &self.panes[i];
-        let kind = old.kind;
-        let mut pane = Pane::spawn_command(
-            self.next_id,
-            kind,
-            kind.program(),
-            &args,
-            &old.cwd,
-            self.pane_size,
-            self.history,
-            self.dirty.clone(),
-        )?;
-        pane.name = old.name.clone();
-        pane.last_session = old.last_session.clone();
-        self.next_id += 1;
-        self.panes[i] = pane;
-        self.focus = i;
-        self.publish_panes();
-        Ok(())
-    }
-
-    /// The arguments pane `i`'s program starts again with: the resume ones with `resume`.
-    fn respawn_args(&mut self, i: usize, resume: bool) -> Result<Vec<String>> {
-        let old = self.panes.get(i).context("no pane to restart")?;
-        let (kind, cwd) = (old.kind, old.cwd.clone());
-        let args = if resume {
-            kind.resume_args(old.last_session.as_deref())
-        } else {
-            Vec::new()
-        };
-        Ok(self.launch_args(kind, &cwd, &args))
     }
 
     /// `r` and `R`: restarts the focused pane once its program has exited. A pane that still
     /// runs is left alone: closing it is `x`, never a side effect.
     fn restart_focused(&mut self, resume: bool) {
-        let Some(pane) = self.panes.get(self.focus) else {
+        let Some(pane) = self.hub.panes.get(self.focus) else {
             self.flash("no pane to restart");
             return;
         };
@@ -426,228 +236,49 @@ impl Deck {
             self.flash(format!("still running · {} x closes it", self.prefix.label()));
             return;
         }
-        let resume = resume && pane.kind != Kind::Shell;
-        if let Err(e) = self.respawn(self.focus, resume) {
+        let restarted = self.hub.respawn(pane.id, resume, self.pane_size);
+        self.apply_events();
+        if let Err(e) = restarted {
             self.flash(format!("{e:#}"));
         }
     }
 
+    /// The id of the focused pane.
+    fn focused(&self) -> Option<u64> {
+        self.hub.panes.get(self.focus).map(|p| p.id)
+    }
+
+    /// Focuses pane `id`, when it is still open. Returns whether it is.
+    fn focus_pane(&mut self, id: u64) -> bool {
+        let place = self.hub.panes.iter().position(|p| p.id == id);
+        self.focus = place.unwrap_or(self.focus);
+        place.is_some()
+    }
+
     pub fn focus_index(&mut self, i: usize) {
-        if i < self.panes.len() {
+        if i < self.hub.panes.len() {
             self.focus = i;
         }
     }
 
     pub fn focus_next(&mut self, step: isize) {
-        let n = self.panes.len() as isize;
+        let n = self.hub.panes.len() as isize;
         if n > 0 {
             self.focus = (self.focus as isize + step).rem_euclid(n) as usize;
         }
     }
 
-    fn publish_panes(&self) {
-        let keys: Vec<PaneInfo> = self
-            .panes
-            .iter()
-            .map(|p| PaneInfo {
-                id: p.id,
-                agent: p.kind.agent(),
-                pid: p.pid,
-                cwd: p.cwd.clone(),
-                spawned_at: p.spawned_at,
-            })
-            .collect();
-        if let Ok(mut shared) = self.stats.panes.lock() {
-            *shared = keys;
-        }
-    }
-
-    /// Whether the stats source can tie a pane to its session; when it cannot, no card ever
-    /// gets session data and the sidebar says so.
-    pub fn has_process_data(&self) -> bool {
-        self.stats.process_data
-    }
-
     /// Takes the newest poll, if any. Returns true when something changed.
     pub fn poll_stats(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(update) = self.stats.rx.try_recv() {
-            self.absorb(update);
-            changed = true;
-        }
+        let changed = self.hub.poll_stats();
+        self.apply_events();
         changed
     }
 
-    /// Reads the limit messages on the agents' screens (spec §6.5.7). A pane of an agent is
-    /// scanned when its output changed and at least `SCAN_EVERY` after its last scan; its text
-    /// is copied out without waiting for its lock (a busy or exited pane waits for the next
-    /// round) and matched after the lock is gone. `now` paces the scans, `utc` dates the
-    /// readings, and a time without a zone is in `local`. Readings whose window is over go.
-    pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
-        self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
-        self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
-        let mut found = Vec::new();
-        for pane in &self.panes {
-            let Some(agent) = pane.kind.agent() else { continue };
-            let rev = pane.rev();
-            if let Some(&(last, at)) = self.scans.get(&pane.id)
-                && (last == rev || now.saturating_duration_since(at) < SCAN_EVERY)
-            {
-                continue;
-            }
-            let Some(text) = pane.try_scan_text(SCAN_ROWS) else {
-                continue;
-            };
-            self.scans.insert(pane.id, (rev, now));
-            #[cfg(test)]
-            {
-                self.scans_done += 1;
-            }
-            let seen = self.seen.entry(pane.id).or_default();
-            for reading in banner::scan(agent, &text, utc, local) {
-                let Some(reset) = reading.resets_at else { continue };
-                if stale_repeat(seen, &reading, reset) {
-                    continue;
-                }
-                if !seen.contains(&(agent, reading.window, reset)) {
-                    if seen.len() == SEEN_CAP {
-                        seen.remove(0);
-                    }
-                    seen.push((agent, reading.window, reset));
-                }
-                found.push(reading);
-            }
-        }
-        for reading in found {
-            self.keep_screen(reading);
-        }
-        self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
-    }
-
-    /// Keeps a reading found on a screen. The same one found again keeps its first
-    /// `observed_at`; past `SCREEN_CAP` of one agent kind, the oldest seen goes.
-    fn keep_screen(&mut self, reading: Reading) {
-        let same = |r: &Reading| {
-            Reading {
-                observed_at: reading.observed_at,
-                ..*r
-            } == reading
-        };
-        if self.screen.iter().any(same) {
-            return;
-        }
-        self.screen.push(reading);
-        let of_kind = |r: &&Reading| r.agent == reading.agent;
-        if self.screen.iter().filter(of_kind).count() > SCREEN_CAP
-            && let Some(oldest) = self
-                .screen
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.agent == reading.agent)
-                .min_by_key(|(_, r)| r.observed_at)
-                .map(|(i, _)| i)
-        {
-            self.screen.remove(oldest);
-        }
-    }
-
-    /// The dock's figures at `now`: the last poll's readings merged with the screen's, for each
-    /// agent kind that has a pane open, in the order Claude, Codex, Gemini.
-    pub fn limits_view(&self, now: DateTime<Utc>) -> LimitsView {
-        let mut present: Vec<Agent> = self.panes.iter().filter_map(|p| p.kind.agent()).collect();
-        present.sort();
-        present.dedup();
-        let polled = self.update.as_ref().map_or(&[][..], |u| u.limits.as_slice());
-        let readings: Vec<Reading> = polled.iter().chain(&self.screen).copied().collect();
-        crate::limits::view(&readings, &present, now)
-    }
-
-    /// Takes one poll: its alerts go to the log (the last one stays in the footer), every
-    /// linked pane remembers its session, the ledger gets the latest numbers of each linked
-    /// session, and a context that crossed a warning level raises an alert of its own. A ledger
-    /// entry is replaced, never added to, since a session's numbers already count everything
-    /// it did.
-    pub fn absorb(&mut self, mut update: Update) {
-        for a in std::mem::take(&mut update.alerts) {
-            self.alert(a.pane, a.level, a.title, a.body);
-        }
-        let at = update.snapshot.at;
-        self.update = Some(update);
-        // `session` borrows `self.update`: collect first, then write.
-        let linked: Vec<(usize, Session)> = self
-            .panes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| self.session(p).map(|s| (i, s.clone())))
-            .collect();
-        for (i, s) in &linked {
-            self.check_context(*i, s);
-        }
-        for (i, s) in linked {
-            let pane = &mut self.panes[i];
-            pane.last_session = Some(s.id.clone());
-            let first_seen = self.ledger.get(&s.key).map_or(at, |e| e.first_seen);
-            self.ledger.insert(
-                s.key.clone(),
-                LedgerEntry {
-                    kind: pane.kind,
-                    project: s.project.clone(),
-                    name: pane.name.clone(),
-                    model: s.model.clone(),
-                    cost: s.cost_usd,
-                    tokens: s.tokens.total(),
-                    first_seen,
-                    last_seen: at,
-                },
-            );
-        }
-    }
-
-    /// Compares pane `i`'s context with the level its session had: a climb (85 %, then 95 %)
-    /// is an alert and rings the bell; the new level is always kept, so a context that fell
-    /// below the re-arm line warns again the next time it fills up.
-    fn check_context(&mut self, i: usize, s: &Session) {
-        let pane = &self.panes[i];
-        let Some(frac) = context::fraction(pane.kind, s) else {
-            return;
-        };
-        let key = s.key.clone();
-        let prev = self.ctx_levels.get(&key).copied().unwrap_or(0);
-        let new = context::level(prev, frac);
-        self.ctx_levels.insert(key, new);
-        if new <= prev {
-            return;
-        }
-        let name = pane.name.clone().unwrap_or_else(|| s.project.clone());
-        let title = format!("{} {} · {name}", i + 1, pane.kind.label());
-        let body = format!("context about {:.0}% — consider /compact", frac * 100.0);
-        let level = if new >= 2 { LogLevel::Bad } else { LogLevel::Warn };
-        self.alert(Some(pane.id), level, title, body);
-        // stalltop's alerts ring from the stats thread already; this one is the deck's own.
-        self.pending_bell |= self.bell;
-    }
-
-    /// The context warning level of `s` as of the last poll (0, 1 or 2).
-    pub fn ctx_level(&self, s: &Session) -> u8 {
-        self.ctx_levels.get(&s.key).copied().unwrap_or(0)
-    }
-
-    /// The deck as a layout: each pane's kind, directory, name and last session, plus the
-    /// focus and the view.
-    pub fn snapshot(&self) -> Layout {
-        Layout {
-            version: layout::VERSION,
-            panes: self
-                .panes
-                .iter()
-                .map(|p| SavedPane {
-                    kind: p.kind.label().to_string(),
-                    cwd: p.cwd.clone(),
-                    name: p.name.clone(),
-                    session: p.last_session.clone(),
-                })
-                .collect(),
-            focus: self.focus,
+    /// The view a saved layout keeps.
+    fn view(&self) -> View {
+        View {
+            focus: self.focused(),
             grid: self.grid,
             sidebar: self.sidebar,
         }
@@ -656,118 +287,25 @@ impl Deck {
     /// Saves the deck's layout as `name`. Returns where it went.
     pub fn save_layout(&self, name: &str) -> Result<PathBuf> {
         let dir = self
+            .hub
             .layouts_dir
             .as_deref()
             .with_context(|| format!("no place to save layouts: {}", platform::config_dir_missing()))?;
-        layout::save(dir, name, &self.snapshot())
+        layout::save(dir, name, &self.hub.snapshot(self.view()))
     }
 
-    /// Directories worth offering for a new pane: those of the open panes and of every session
-    /// seen in the last poll, the most recently active first, each once, at most `RECENT_MAX`.
-    /// A pane counts from its session's last activity, or from its start before it has one.
+    /// The directories the new pane dialog offers.
     pub fn recent_dirs(&self) -> Vec<PathBuf> {
-        let mut seen: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
-        let mut note = |dir: &Path, at: DateTime<Utc>| match seen.iter_mut().find(|(d, _)| d == dir) {
-            Some(e) => e.1 = e.1.max(at),
-            None => seen.push((dir.to_path_buf(), at)),
-        };
-        for p in &self.panes {
-            let at = self.session(p).map_or(p.spawned_at, |s| s.last_activity);
-            note(&p.cwd, at);
-        }
-        if let Some(u) = &self.update {
-            for s in &u.snapshot.sessions {
-                note(&s.cwd, s.last_activity);
-            }
-        }
-        // Stable: equal times keep the order above, panes first.
-        seen.sort_by_key(|e| std::cmp::Reverse(e.1));
-        seen.into_iter()
-            .map(|(d, _)| d)
-            .filter(|d| d.is_dir())
-            .take(RECENT_MAX)
-            .collect()
-    }
-
-    /// The ledger's entries in the order their sessions were first seen.
-    pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
-        let mut rows: Vec<&LedgerEntry> = self.ledger.values().collect();
-        rows.sort_by_key(|e| e.first_seen);
-        rows
-    }
-
-    /// The ledger as text, one aligned line per session (agent, project, model, tokens, cost)
-    /// and a total line; empty when no session was ever linked. Printed when the deck ends.
-    pub fn summary(&self) -> Vec<String> {
-        let rows = self.ledger_rows();
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        let mut table: Vec<[String; 5]> = rows
-            .iter()
-            .map(|e| {
-                [
-                    e.kind.label().to_string(),
-                    e.label(),
-                    fmt::model(e.model.as_deref()),
-                    format!("{} tok", fmt::tokens(e.tokens)),
-                    fmt::cost(e.cost),
-                ]
-            })
-            .collect();
-        let (cost, tokens) = self.totals();
-        let sessions = if rows.len() == 1 { "session" } else { "sessions" };
-        table.push([
-            "total".into(),
-            format!("{} {sessions}", rows.len()),
-            String::new(),
-            format!("{} tok", fmt::tokens(tokens)),
-            fmt::cost(Some(cost)),
-        ]);
-        let width = |c: usize| table.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
-        let w: Vec<usize> = (0..5).map(width).collect();
-        table
-            .iter()
-            .map(|r| {
-                format!(
-                    "{:<a$}  {:<b$}  {:<c$}  {:>d$}  {:>e$}",
-                    r[0],
-                    r[1],
-                    r[2],
-                    r[3],
-                    r[4],
-                    a = w[0],
-                    b = w[1],
-                    c = w[2],
-                    d = w[3],
-                    e = w[4]
-                )
-                .trim_end()
-                .to_string()
-            })
-            .collect()
-    }
-
-    /// The pane ids the stats thread is matching.
-    #[cfg(test)]
-    pub(crate) fn published_ids(&self) -> Vec<u64> {
-        self.stats
-            .panes
-            .lock()
-            .map(|k| k.iter().map(|p| p.id).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn session(&self, pane: &Pane) -> Option<&Session> {
-        let u = self.update.as_ref()?;
-        u.links.get(&pane.id).and_then(|&i| u.snapshot.sessions.get(i))
+        hub::existing_dirs(self.hub.recent_dirs())
     }
 
     pub fn needs_you(&self) -> usize {
-        self.panes
+        self.hub
+            .panes
             .iter()
             .filter(|p| {
-                self.session(p)
+                self.hub
+                    .session(p)
                     .is_some_and(|s| matches!(s.status, Status::NeedsYou { .. }))
             })
             .count()
@@ -776,11 +314,12 @@ impl Deck {
     /// Panes whose agent waits: (pane index, status rank, since when). Rank 0 needs you,
     /// rank 1 hit a usage limit.
     pub fn waiting(&self) -> Vec<(usize, u8, Option<DateTime<Utc>>)> {
-        self.panes
+        self.hub
+            .panes
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let s = self.session(p)?;
+                let s = self.hub.session(p)?;
                 let rank = s.status.rank();
                 let since = match &s.status {
                     Status::NeedsYou { since, .. } => Some(*since),
@@ -798,14 +337,6 @@ impl Deck {
             Some(i) => self.focus_index(i),
             None => self.flash("nobody is waiting"),
         }
-    }
-
-    /// Cost and tokens of every session this deck has run, closed panes included. The cost
-    /// leaves out sessions whose model has no known price.
-    pub fn totals(&self) -> (f64, u64) {
-        self.ledger.values().fold((0.0, 0), |(cost, tokens), e| {
-            (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
-        })
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
@@ -839,6 +370,7 @@ impl Deck {
                         return Action::None;
                     }
                     let dir = self
+                        .hub
                         .panes
                         .get(self.focus)
                         .map(|p| p.cwd.clone())
@@ -893,8 +425,12 @@ impl Deck {
                     KeyCode::Esc => self.mode = Mode::Normal,
                     KeyCode::Enter => {
                         self.mode = Mode::Normal;
-                        if let Some(p) = self.panes.get_mut(self.focus) {
-                            p.name = clean_name(&input);
+                        if let Some(id) = self.focused() {
+                            let renamed = self.hub.rename(id, Some(&input));
+                            self.apply_events();
+                            if let Err(e) = renamed {
+                                self.flash(format!("{e:#}"));
+                            }
                         }
                     }
                     KeyCode::Backspace => {
@@ -1014,7 +550,7 @@ impl Deck {
     /// The log dialog: move with ↑↓ (or k j), Enter goes to the pane of the entry if it is
     /// still open, Esc or q closes.
     fn on_log_key(&mut self, key: KeyEvent, sel: usize) {
-        let last = self.log.len().saturating_sub(1);
+        let last = self.hub.log.len().saturating_sub(1);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Log {
@@ -1027,14 +563,10 @@ impl Deck {
                 }
             }
             KeyCode::Enter => {
-                let target = self
-                    .log_entry(sel)
-                    .and_then(|e| e.pane)
-                    .and_then(|id| self.panes.iter().position(|p| p.id == id));
-                match target {
-                    Some(i) => self.focus_index(i),
-                    None if self.log_entry(sel).is_some() => self.flash("that pane is closed"),
-                    None => {}
+                if let Some(pane) = self.hub.log_entry(sel).map(|e| e.pane)
+                    && !pane.is_some_and(|id| self.focus_pane(id))
+                {
+                    self.flash("that pane is closed");
                 }
                 self.mode = Mode::Normal;
             }
@@ -1063,7 +595,7 @@ impl Deck {
             KeyCode::Char('r') => self.restart_focused(false),
             KeyCode::Char('R') => self.restart_focused(true),
             KeyCode::Char(',') => {
-                if let Some(p) = self.panes.get(self.focus) {
+                if let Some(p) = self.hub.panes.get(self.focus) {
                     self.mode = Mode::Rename {
                         input: p.name.clone().unwrap_or_default(),
                     };
@@ -1080,7 +612,7 @@ impl Deck {
                 self.mode = Mode::Log { sel: 0 };
             }
             KeyCode::Char('i') => {
-                if self.panes.is_empty() {
+                if self.hub.panes.is_empty() {
                     self.flash("no pane to inspect");
                 } else {
                     self.mode = Mode::Inspect;
@@ -1100,13 +632,13 @@ impl Deck {
             }
             KeyCode::Char('s') => self.sidebar = !self.sidebar,
             KeyCode::Char('[') | KeyCode::PageUp => {
-                if !self.panes.is_empty() {
+                if !self.hub.panes.is_empty() {
                     self.mode = Mode::Scroll;
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('q') => {
-                return if self.panes.iter().any(|p| !p.exited()) {
+                return if self.hub.panes.iter().any(|p| !p.exited()) {
                     self.mode = Mode::ConfirmQuit;
                     Action::None
                 } else {
@@ -1120,7 +652,7 @@ impl Deck {
 
     fn on_scroll_key(&mut self, key: KeyEvent) {
         let page = self.pane_size.0.saturating_sub(1).max(1) as usize;
-        let Some(pane) = self.panes.get_mut(self.focus) else {
+        let Some(pane) = self.hub.panes.get_mut(self.focus) else {
             self.mode = Mode::Normal;
             return;
         };
@@ -1145,7 +677,7 @@ impl Deck {
     /// Mouse wheel over a pane: scroll its history.
     pub fn scroll_pane(&mut self, index: usize, up: bool) {
         self.focus_index(index);
-        if let Some(p) = self.panes.get_mut(index) {
+        if let Some(p) = self.hub.panes.get_mut(index) {
             p.scroll = if up {
                 (p.scroll + 3).min(p.history())
             } else {
@@ -1155,7 +687,7 @@ impl Deck {
     }
 
     fn send_key(&mut self, key: KeyEvent) {
-        let Some(pane) = self.panes.get_mut(self.focus) else {
+        let Some(pane) = self.hub.panes.get_mut(self.focus) else {
             return;
         };
         let bytes = keys::encode(key, pane.application_cursor());
@@ -1164,7 +696,7 @@ impl Deck {
     }
 
     fn write_focused(&mut self, bytes: &[u8]) {
-        if let Some(p) = self.panes.get_mut(self.focus) {
+        if let Some(p) = self.hub.panes.get_mut(self.focus) {
             p.scroll = 0;
             p.write(bytes);
         }
@@ -1186,7 +718,7 @@ impl Deck {
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
-                if let Some(p) = self.panes.get_mut(self.focus) {
+                if let Some(p) = self.hub.panes.get_mut(self.focus) {
                     let bytes = keys::paste(text, p.bracketed_paste());
                     p.scroll = 0;
                     p.write(&bytes);
@@ -1201,19 +733,6 @@ impl Deck {
 /// (rate-limited) count. They are visited by rank, then oldest first, then by index: from
 /// the focused one to the one after it, round again at the end; from anywhere else, to the
 /// first.
-/// A message read again after its reset: a time without a date means its next occurrence, so
-/// the same words now give the same clock time one or more days later. A false hit is worse
-/// than a missed one, so a reset whole days after one this pane already gave, for the same agent
-/// and window (within the 2 minutes messages are rounded to), is that old message.
-fn stale_repeat(seen: &[(Agent, Window, DateTime<Utc>)], reading: &Reading, reset: DateTime<Utc>) -> bool {
-    let slack = chrono::TimeDelta::minutes(2);
-    seen.iter()
-        .filter(|&&(agent, window, _)| agent == reading.agent && window == reading.window)
-        .any(|&(_, _, before)| {
-            (1..=REPEAT_DAYS).any(|days| (reset - (before + chrono::TimeDelta::days(days))).abs() <= slack)
-        })
-}
-
 pub fn next_waiting(cands: &[(usize, u8, Option<DateTime<Utc>>)], focus: usize) -> Option<usize> {
     let mut order: Vec<_> = cands.iter().filter(|c| c.1 <= 1).collect();
     order.sort_by_key(|&&(i, rank, since)| (rank, since, i));
@@ -1222,13 +741,6 @@ pub fn next_waiting(cands: &[(usize, u8, Option<DateTime<Utc>>)], focus: usize) 
         None => order.first(),
     };
     next.map(|c| c.0)
-}
-
-/// A pane name as typed: trimmed and cut to `NAME_MAX` characters; `None` when empty, which
-/// shows the project again.
-pub fn clean_name(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string())
 }
 
 /// `/a/b/c` without its last segment: `/a/b/`. A trailing `/` does not count as a segment,
@@ -1301,24 +813,15 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::{Source, Window};
-    use crate::model::Agent;
+    use crate::hub::testing::{context_update, needs_you_update, stats, wait_until};
+    use crate::hub::{LOG_CAP, LogLevel};
     use crate::platform::testing::{self, TempDir};
-    use crate::stats::{Options, start};
+    use crate::stats::AlertMsg;
+    use std::sync::mpsc::channel;
 
     fn deck() -> Deck {
         let dirty = Arc::new(AtomicBool::new(false));
-        let stats = start(
-            Options {
-                home: Some(PathBuf::from("/nonexistent")),
-                desktop: false,
-                bell: false,
-                interval: Duration::from_secs(3600),
-                limits_dir: None,
-            },
-            dirty.clone(),
-        );
-        Deck::new(Prefix('b'), stats, dirty, PathBuf::from("/tmp"))
+        Deck::new(Prefix('b'), stats(&dirty), dirty, PathBuf::from("/tmp"))
     }
 
     fn key(c: char) -> KeyEvent {
@@ -1368,14 +871,14 @@ mod tests {
         let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.add_pane(Kind::Shell, other.path()).unwrap();
-        assert_eq!((d.panes.len(), d.focus), (2, 1));
+        assert_eq!((d.hub.panes.len(), d.focus), (2, 1));
         d.on_key(ctrl('b'));
         d.on_key(key('1'));
         assert_eq!(d.focus, 0);
         d.on_key(ctrl('b'));
         d.on_key(key('x'));
-        assert_eq!((d.panes.len(), d.focus), (1, 0));
-        assert_eq!(d.panes[0].cwd, other.path());
+        assert_eq!((d.hub.panes.len(), d.focus), (1, 0));
+        assert_eq!(d.hub.panes[0].cwd, other.path());
     }
 
     #[test]
@@ -1387,9 +890,13 @@ mod tests {
         d.launch_cwd = base.path().to_path_buf();
         d.add_pane(Kind::Shell, Path::new("sub")).unwrap();
         d.add_pane(Kind::Shell, Path::new("./sub")).unwrap();
-        assert_eq!(d.panes[0].cwd, folder);
-        assert_eq!(d.panes[1].cwd, folder);
-        assert_eq!(d.snapshot().panes[0].cwd, folder, "the layout saves it absolute");
+        assert_eq!(d.hub.panes[0].cwd, folder);
+        assert_eq!(d.hub.panes[1].cwd, folder);
+        assert_eq!(
+            d.hub.snapshot(d.view()).panes[0].cwd,
+            folder,
+            "the layout saves it absolute"
+        );
         assert!(d.add_pane(Kind::Shell, Path::new("no-such-folder")).is_err());
     }
 
@@ -1406,13 +913,6 @@ mod tests {
     }
 
     #[test]
-    fn bad_directory_is_refused() {
-        let mut d = deck();
-        assert!(d.add_pane(Kind::Shell, Path::new("/definitely/not/here")).is_err());
-        assert!(d.panes.is_empty());
-    }
-
-    #[test]
     fn quitting_asks_only_while_something_runs() {
         let mut d = deck();
         d.on_key(ctrl('b'));
@@ -1426,24 +926,6 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('q'));
         assert_eq!(d.on_key(key('y')), Action::Quit);
-    }
-
-    fn needs_you_update(pane_id: u64, since: DateTime<Utc>) -> Update {
-        use crate::model::{Agent, Snapshot};
-        let status = Status::NeedsYou {
-            what: "Bash: ls".into(),
-            since,
-        };
-        let s = Session::new(Agent::Claude, "abc", Path::new("/tmp"), since, status);
-        Update {
-            snapshot: Snapshot {
-                at: since,
-                sessions: vec![s],
-            },
-            links: std::collections::HashMap::from([(pane_id, 0)]),
-            alerts: vec![],
-            limits: vec![],
-        }
     }
 
     #[test]
@@ -1478,7 +960,7 @@ mod tests {
         for _ in 0..3 {
             d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         }
-        d.update = Some(needs_you_update(d.panes[1].id, Utc::now()));
+        d.hub.update = Some(needs_you_update(d.hub.panes[1].id, Utc::now()));
         assert_eq!(d.focus, 2);
         d.on_key(ctrl('b'));
         d.on_key(key(' '));
@@ -1525,81 +1007,60 @@ mod tests {
         assert!(d.current_flash().is_some_and(|f| f.contains("codex is not on PATH")));
     }
 
-    /// A shell pane runs the user's interactive `$SHELL`, whose rc files can take seconds to
-    /// start on a loaded machine. The limit is generous since a passing wait ends at once.
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(15);
-        while !done() {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     /// Two shells, the second one in `other`; the first one exits with code 3 and is focused.
     fn deck_with_an_exited_shell(other: &TempDir) -> Deck {
         let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.add_pane(Kind::Shell, other.path()).unwrap();
         d.focus_index(0);
-        d.panes[0].write(b"exit 3\r");
-        wait_until("the shell to exit", || d.panes[0].exited());
+        d.hub.panes[0].write(b"exit 3\r");
+        wait_until("the shell to exit", || d.hub.panes[0].exited());
         d
     }
 
     #[test]
-    fn restart_keeps_the_slot() {
+    fn r_and_shift_r_restart_the_focused_pane() {
+        let other = TempDir::new("other");
+        for c in ['r', 'R'] {
+            let mut d = deck_with_an_exited_shell(&other);
+            let (old, neighbour) = (d.hub.panes[0].id, d.hub.panes[1].id);
+            d.on_key(ctrl('b'));
+            d.on_key(key(c));
+            assert_ne!(d.hub.panes[0].id, old, "{c}");
+            assert!(!d.hub.panes[0].exited());
+            assert_eq!(d.hub.panes[1].id, neighbour);
+            assert_eq!(d.focus, 0);
+            assert!(d.current_flash().is_none(), "{:?}", d.current_flash());
+        }
+    }
+
+    #[test]
+    fn resuming_a_session_that_is_open_says_so() {
         let other = TempDir::new("other");
         let mut d = deck_with_an_exited_shell(&other);
-        d.panes[0].name = Some("logs".into());
-        let old = d.panes[0].id;
+        // Shells stand in for Claude, and the folder is none: nothing starts the real program.
+        for pane in &mut d.hub.panes {
+            pane.kind = Kind::Claude;
+            pane.last_session = Some("abc".into());
+            pane.cwd = "/definitely/not/here".into();
+        }
+        let old = d.hub.panes[0].id;
         d.on_key(ctrl('b'));
-        d.on_key(key('r'));
-        assert_eq!(d.panes.len(), 2);
-        assert_ne!(d.panes[0].id, old, "a new program gets a new id");
-        assert_eq!(d.panes[0].cwd, std::env::temp_dir());
-        assert!(!d.panes[0].exited());
-        assert_eq!(d.focus, 0);
-        assert_eq!(d.panes[0].name.as_deref(), Some("logs"), "the name stays");
-        assert_eq!(d.panes[1].cwd, other.path(), "the other pane is untouched");
+        d.on_key(key('R'));
+        assert_eq!(d.current_flash(), Some("its session is open in pane 2"));
+        assert_eq!(d.hub.panes[0].id, old);
     }
 
     #[test]
     fn restart_leaves_a_running_pane_alone() {
         let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        let id = d.panes[0].id;
+        let id = d.hub.panes[0].id;
         d.on_key(ctrl('b'));
         d.on_key(key('r'));
-        assert_eq!(d.panes[0].id, id);
-        assert!(!d.panes[0].exited());
+        assert_eq!(d.hub.panes[0].id, id);
+        assert!(!d.hub.panes[0].exited());
         assert!(d.current_flash().is_some_and(|f| f.contains("still running")));
-    }
-
-    #[test]
-    fn resume_on_a_shell_is_a_restart() {
-        let other = TempDir::new("other");
-        let mut d = deck_with_an_exited_shell(&other);
-        d.panes[0].last_session = Some("abc".into());
-        let old = d.panes[0].id;
-        d.on_key(ctrl('b'));
-        d.on_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
-        assert_ne!(d.panes[0].id, old);
-        assert!(!d.panes[0].exited());
-        assert_eq!(d.panes[0].last_session.as_deref(), Some("abc"));
-        assert!(d.current_flash().is_none(), "{:?}", d.current_flash());
-    }
-
-    #[test]
-    fn a_restarted_pane_is_published() {
-        let other = TempDir::new("other");
-        let mut d = deck_with_an_exited_shell(&other);
-        let old = d.panes[0].id;
-        d.on_key(ctrl('b'));
-        d.on_key(key('r'));
-        let ids = d.published_ids();
-        assert!(ids.contains(&d.panes[0].id), "{ids:?}");
-        assert!(!ids.contains(&old), "{ids:?}");
-        assert_eq!(ids.len(), 2);
     }
 
     #[test]
@@ -1614,14 +1075,14 @@ mod tests {
             d.on_key(key(c));
         }
         d.on_key(enter);
-        assert_eq!(d.panes[0].name.as_deref(), Some("rvw"));
+        assert_eq!(d.hub.panes[0].name.as_deref(), Some("rvw"));
 
         d.on_key(ctrl('b'));
         d.on_key(key(','));
         assert_eq!(d.mode, Mode::Rename { input: "rvw".into() }, "it starts from the name");
         d.on_key(key('x'));
         d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(d.panes[0].name.as_deref(), Some("rvw"), "Esc keeps the name");
+        assert_eq!(d.hub.panes[0].name.as_deref(), Some("rvw"), "Esc keeps the name");
 
         d.on_key(ctrl('b'));
         d.on_key(key(','));
@@ -1629,80 +1090,15 @@ mod tests {
             d.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         }
         d.on_key(enter);
-        assert_eq!(d.panes[0].name, None, "empty goes back to the project");
+        assert_eq!(d.hub.panes[0].name, None, "empty goes back to the project");
     }
 
     #[test]
-    fn names_are_trimmed_and_cut() {
-        assert_eq!(clean_name("  api  "), Some("api".into()));
-        assert_eq!(clean_name("   "), None);
-        assert_eq!(clean_name(&"a".repeat(40)).map(|n| n.chars().count()), Some(NAME_MAX));
+    fn a_paste_into_the_name_has_no_line_breaks() {
         let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.mode = Mode::Rename { input: "a".into() };
         d.on_paste("b\nc");
-        assert_eq!(
-            d.mode,
-            Mode::Rename { input: "abc".into() },
-            "a paste has no line breaks"
-        );
-    }
-
-    fn costed_update(pane_id: u64, cost: f64) -> Update {
-        use crate::model::{Agent, Snapshot, TokenUsage};
-        let now = Utc::now();
-        // One message priced at `cost`, just now.
-        let mut s = Session::new(Agent::Claude, "sess-1", Path::new("/tmp/api"), now, Status::Idle);
-        s.model = Some("claude-opus-5-5".into());
-        s.tokens = TokenUsage {
-            input: 1_000,
-            output: 500,
-            ..Default::default()
-        };
-        s.cost_usd = Some(cost);
-        s.context_tokens = 1_000;
-        s.tokens_per_minute[59] = 1_500;
-        Update {
-            snapshot: Snapshot {
-                at: now,
-                sessions: vec![s],
-            },
-            links: std::collections::HashMap::from([(pane_id, 0)]),
-            alerts: vec![],
-            limits: vec![],
-        }
-    }
-
-    #[test]
-    fn the_ledger_keeps_the_latest_cost_of_each_session() {
-        let mut d = deck();
-        assert!(d.summary().is_empty());
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        let a = d.panes[0].id;
-        d.absorb(costed_update(a, 1.25));
-        assert_eq!(d.totals().0, 1.25);
-        d.absorb(costed_update(a, 2.0));
-        assert_eq!(d.totals().0, 2.0, "the same session is replaced, not added");
-        assert_eq!(d.ledger.len(), 1);
-        d.close_focused();
-        assert_eq!(d.totals().0, 2.0, "a closed pane still counts");
-        let summary = d.summary();
-        assert!(summary.iter().any(|l| l.contains("$2.00")), "{summary:?}");
-        assert!(summary.last().is_some_and(|l| l.starts_with("total")), "{summary:?}");
-    }
-
-    #[test]
-    fn absorbing_a_poll_remembers_the_session() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.panes[0].name = Some("review".into());
-        d.absorb(costed_update(d.panes[0].id, 1.0));
-        assert_eq!(d.panes[0].last_session.as_deref(), Some("sess-1"));
-        assert_eq!(d.panes[1].last_session, None);
-        let entry = d.ledger.values().next().unwrap();
-        assert_eq!((entry.project.as_str(), entry.name.as_deref()), ("api", Some("review")));
-        assert_eq!(entry.label(), "review (api)");
+        assert_eq!(d.mode, Mode::Rename { input: "abc".into() });
     }
 
     #[test]
@@ -1715,117 +1111,59 @@ mod tests {
         assert_eq!(d.mode, Mode::Normal);
     }
 
-    fn alert_msg(pane: Option<u64>, title: &str) -> crate::stats::AlertMsg {
-        crate::stats::AlertMsg {
-            pane,
-            level: LogLevel::Warn,
-            title: title.into(),
-            body: "Bash: ls".into(),
-        }
-    }
-
-    fn empty_update(alerts: Vec<crate::stats::AlertMsg>) -> Update {
-        use crate::model::Snapshot;
-        Update {
-            snapshot: Snapshot {
-                at: Utc::now(),
-                sessions: vec![],
-            },
-            links: std::collections::HashMap::new(),
-            alerts,
-            limits: vec![],
-        }
-    }
-
     #[test]
-    fn every_alert_of_a_poll_goes_to_the_log() {
-        let mut d = deck();
-        d.absorb(empty_update(vec![
-            alert_msg(None, "api needs you"),
-            alert_msg(None, "web needs you"),
-        ]));
-        assert_eq!((d.log.len(), d.unread), (2, 2));
+    fn every_alert_of_a_poll_is_unread_and_the_last_one_shows() {
+        let (tx, rx) = channel();
+        let stats = Stats {
+            rx,
+            panes: Arc::default(),
+            process_data: true,
+        };
+        let mut d = Deck::new(Prefix('b'), stats, Arc::default(), PathBuf::from("/tmp"));
+        d.bell = true;
+        assert!(!d.poll_stats(), "no poll yet");
+        let mut update = needs_you_update(999, Utc::now());
+        update.alerts = ["api needs you", "web needs you"]
+            .map(|title| AlertMsg {
+                pane: None,
+                level: LogLevel::Warn,
+                title: title.into(),
+                body: "Bash: ls".into(),
+            })
+            .into();
+        tx.send(update).unwrap();
+        assert!(d.poll_stats());
+        assert_eq!((d.hub.log.len(), d.unread), (2, 2));
         assert_eq!(d.current_flash(), Some("web needs you: Bash: ls"), "the last one shows");
-        assert_eq!(d.log_entry(0).map(|e| e.title.as_str()), Some("web needs you"));
         assert!(!d.pending_bell, "stalltop rings for its own alerts");
     }
 
     #[test]
-    fn the_log_keeps_the_last_hundred() {
-        let mut d = deck();
-        for i in 0..150 {
-            d.alert(None, LogLevel::Info, format!("alert {i}"), String::new());
-        }
-        assert_eq!(d.log.len(), LOG_CAP);
-        assert_eq!(d.log.front().map(|e| e.title.as_str()), Some("alert 50"));
-    }
-
-    /// A poll in which pane `pane_id`'s Claude session has `context` tokens in its prompt.
-    fn context_update(pane_id: u64, context: u64) -> Update {
-        use crate::model::{Agent, Snapshot, TokenUsage};
-        let now = Utc::now();
-        // One message priced at $0.10, just now.
-        let status = Status::Working { quiet_secs: 0 };
-        let mut s = Session::new(Agent::Claude, "ctx", Path::new("/tmp/api"), now, status);
-        s.tokens = TokenUsage {
-            input: context,
-            output: 100,
-            ..Default::default()
-        };
-        s.cost_usd = Some(0.1);
-        s.context_tokens = context;
-        s.tokens_per_minute[59] = context + 100;
-        Update {
-            snapshot: Snapshot {
-                at: now,
-                sessions: vec![s],
-            },
-            links: std::collections::HashMap::from([(pane_id, 0)]),
-            alerts: vec![],
-            limits: vec![],
-        }
-    }
-
-    #[test]
-    fn a_filling_context_warns_once_per_level_and_rearms() {
+    fn a_context_warning_rings_the_bell() {
         let mut d = deck();
         d.bell = true;
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.panes[0].kind = Kind::Claude;
-        let id = d.panes[0].id;
-
-        d.absorb(context_update(id, 175_000));
-        assert_eq!(d.log.len(), 1);
-        let e = d.log_entry(0).unwrap();
-        assert_eq!((e.level, e.pane), (LogLevel::Warn, Some(id)));
-        assert_eq!(e.title, "1 claude · api");
-        assert!(e.body.contains("88%") && e.body.contains("/compact"), "{}", e.body);
+        d.hub.panes[0].kind = Kind::Claude;
+        d.hub.absorb(context_update(d.hub.panes[0].id, 190_000));
+        d.apply_events();
         assert!(d.pending_bell);
-
-        d.pending_bell = false;
-        d.absorb(context_update(id, 175_000));
-        assert_eq!(d.log.len(), 1, "the same level does not warn twice");
-        assert!(!d.pending_bell);
-
-        d.absorb(context_update(id, 195_000));
-        assert_eq!(d.log.len(), 2);
-        assert_eq!(d.log_entry(0).unwrap().level, LogLevel::Bad);
-
-        d.absorb(context_update(id, 140_000));
-        assert_eq!(d.log.len(), 2, "falling is not news");
-        d.absorb(context_update(id, 175_000));
-        assert_eq!(d.log.len(), 3, "below 75 % the warning re-arms");
-        assert_eq!(d.log_entry(0).unwrap().level, LogLevel::Warn);
     }
 
     #[test]
     fn without_a_bell_a_context_warning_stays_quiet() {
         let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.panes[0].kind = Kind::Claude;
-        d.absorb(context_update(d.panes[0].id, 190_000));
-        assert_eq!(d.log.len(), 1);
+        d.hub.panes[0].kind = Kind::Claude;
+        d.hub.absorb(context_update(d.hub.panes[0].id, 190_000));
+        d.apply_events();
+        assert_eq!(d.hub.log.len(), 1);
         assert!(!d.pending_bell);
+    }
+
+    /// An alert about `pane`, as it reaches the deck.
+    fn alert(d: &mut Deck, pane: Option<u64>, level: LogLevel, title: &str, body: &str) {
+        d.hub.alert(pane, level, title.into(), body.into());
+        d.apply_events();
     }
 
     #[test]
@@ -1834,8 +1172,9 @@ mod tests {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.focus_index(0);
-        d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
-        d.alert(None, LogLevel::Info, "other".into(), "y".into());
+        let pane = d.hub.panes[1].id;
+        alert(&mut d, Some(pane), LogLevel::Warn, "2 claude", "x");
+        alert(&mut d, None, LogLevel::Info, "other", "y");
         assert_eq!(d.unread, 2);
         d.on_key(ctrl('b'));
         d.on_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT));
@@ -1857,23 +1196,27 @@ mod tests {
     fn an_alert_while_the_log_is_open_keeps_the_selected_entry() {
         let mut d = deck();
         for t in ["a", "b", "c"] {
-            d.alert(None, LogLevel::Info, t.into(), String::new());
+            alert(&mut d, None, LogLevel::Info, t, "");
         }
         d.mode = Mode::Log { sel: 2 };
-        assert_eq!(d.log_entry(2).unwrap().title, "a");
-        d.alert(None, LogLevel::Bad, "d".into(), String::new());
+        assert_eq!(d.hub.log_entry(2).unwrap().title, "a");
+        alert(&mut d, None, LogLevel::Bad, "d", "");
         assert_eq!(d.mode, Mode::Log { sel: 3 });
-        assert_eq!(d.log_entry(3).unwrap().title, "a", "still the entry the user picked");
+        assert_eq!(
+            d.hub.log_entry(3).unwrap().title,
+            "a",
+            "still the entry the user picked"
+        );
         assert_eq!(d.unread, 3, "the open log reads the new one");
 
         // A full log drops its oldest: a selection on it stays on the new oldest.
-        while d.log.len() < LOG_CAP {
-            d.alert(None, LogLevel::Info, "x".into(), String::new());
+        while d.hub.log.len() < LOG_CAP {
+            alert(&mut d, None, LogLevel::Info, "x", "");
         }
         d.mode = Mode::Log { sel: LOG_CAP - 1 };
-        d.alert(None, LogLevel::Info, "y".into(), String::new());
+        alert(&mut d, None, LogLevel::Info, "y", "");
         assert_eq!(d.mode, Mode::Log { sel: LOG_CAP - 1 });
-        assert!(d.log_entry(LOG_CAP - 1).is_some());
+        assert!(d.hub.log_entry(LOG_CAP - 1).is_some());
     }
 
     #[test]
@@ -1881,13 +1224,15 @@ mod tests {
         let mut d = deck();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.alert(Some(d.panes[1].id), LogLevel::Warn, "2 claude".into(), "x".into());
+        let pane = d.hub.panes[1].id;
+        alert(&mut d, Some(pane), LogLevel::Warn, "2 claude", "x");
         d.close_focused();
         d.mode = Mode::Log { sel: 0 };
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 0));
+        assert_eq!(d.current_flash(), Some("that pane is closed"));
         // An empty log does not mind either.
-        d.log.clear();
+        d.hub.log.clear();
         d.mode = Mode::Log { sel: 0 };
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(d.mode, Mode::Normal);
@@ -1905,7 +1250,7 @@ mod tests {
         assert_eq!(d.mode, Mode::Inspect);
         d.on_key(key('x'));
         assert_eq!(d.mode, Mode::Normal, "any key closes it");
-        assert_eq!(d.panes.len(), 1, "and does nothing else");
+        assert_eq!(d.hub.panes.len(), 1, "and does nothing else");
     }
 
     #[test]
@@ -2028,48 +1373,12 @@ mod tests {
     }
 
     #[test]
-    fn recent_directories_are_listed_once() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        assert_eq!(d.recent_dirs(), [std::env::temp_dir()]);
-        let mut update = needs_you_update(999, Utc::now());
-        update.snapshot.sessions[0].cwd = std::env::temp_dir();
-        d.update = Some(update);
-        assert_eq!(
-            d.recent_dirs(),
-            [std::env::temp_dir()],
-            "a session in the same place too"
-        );
-    }
-
-    #[test]
-    fn a_snapshot_keeps_names_sessions_and_the_view() {
-        let other = TempDir::new("other");
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, other.path()).unwrap();
-        d.panes[0].name = Some("logs".into());
-        d.panes[1].last_session = Some("abc".into());
-        d.grid = true;
-        let l = d.snapshot();
-        assert_eq!(l.version, layout::VERSION);
-        assert_eq!(l.panes.len(), 2);
-        assert_eq!(l.panes[0].name.as_deref(), Some("logs"));
-        assert_eq!(l.panes[0].kind, "shell");
-        assert_eq!(l.panes[1].cwd, other.path());
-        assert_eq!(l.panes[1].session.as_deref(), Some("abc"));
-        assert!(l.grid && l.sidebar);
-        assert_eq!(l.focus, 1);
-    }
-
-    #[test]
     fn w_saves_the_layout_under_a_valid_name() {
         let tmp = TempDir::new("save");
         let dir = tmp.path().join("layouts");
         std::fs::create_dir(&dir).unwrap();
         let mut d = deck();
-        d.layouts_dir = Some(dir.clone());
+        d.hub.layouts_dir = Some(dir.clone());
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         d.on_key(ctrl('b'));
@@ -2126,6 +1435,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_saved_layout_has_the_view() {
+        let tmp = TempDir::new("view");
+        let mut d = deck();
+        d.hub.layouts_dir = Some(tmp.path().to_path_buf());
+        for _ in 0..3 {
+            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        }
+        d.focus_index(1);
+        d.grid = true;
+        d.sidebar = false;
+        d.save_layout("work").unwrap();
+        let l = layout::load(tmp.path(), "work").unwrap();
+        assert_eq!((l.panes.len(), l.focus, l.grid, l.sidebar), (3, 1, true, false));
+    }
+
     /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
     fn deck_with_history() -> Option<Deck> {
         let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
@@ -2133,7 +1458,7 @@ mod tests {
         let mut d = deck();
         d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
         wait_until("the last line", || {
-            d.panes[0].frame().is_some_and(|f| {
+            d.hub.panes[0].frame().is_some_and(|f| {
                 f.lines.iter().any(|r| {
                     r.runs
                         .iter()
@@ -2151,65 +1476,34 @@ mod tests {
         let Some(mut d) = deck_with_history() else {
             return;
         };
-        let h = d.panes[0].history();
+        let h = d.hub.panes[0].history();
         assert!(h > 100, "{h}");
         let code = |c| KeyEvent::new(c, KeyModifiers::NONE);
         d.on_key(ctrl('b'));
         d.on_key(key('['));
         assert_eq!(d.mode, Mode::Scroll);
         d.on_key(key('g'));
-        assert_eq!(d.panes[0].scroll, h, "g goes to the oldest row");
+        assert_eq!(d.hub.panes[0].scroll, h, "g goes to the oldest row");
         d.on_key(key('k'));
         d.on_key(code(KeyCode::PageUp));
-        assert_eq!(d.panes[0].scroll, h, "no further than the history");
+        assert_eq!(d.hub.panes[0].scroll, h, "no further than the history");
         d.on_key(key('j'));
-        assert_eq!(d.panes[0].scroll, h - 1);
+        assert_eq!(d.hub.panes[0].scroll, h - 1);
         d.on_key(key('G'));
-        assert_eq!(d.panes[0].scroll, 0);
+        assert_eq!(d.hub.panes[0].scroll, 0);
         d.on_key(key('k'));
-        assert_eq!(d.panes[0].scroll, 1);
+        assert_eq!(d.hub.panes[0].scroll, 1);
         d.on_key(code(KeyCode::Esc));
-        assert_eq!((d.mode.clone(), d.panes[0].scroll), (Mode::Normal, 0));
+        assert_eq!((d.mode.clone(), d.hub.panes[0].scroll), (Mode::Normal, 0));
 
         d.scroll_pane(0, true);
-        assert_eq!(d.panes[0].scroll, 3);
+        assert_eq!(d.hub.panes[0].scroll, 3);
         for _ in 0..200 {
             d.scroll_pane(0, true);
         }
-        assert_eq!(d.panes[0].scroll, h, "the wheel stops at the oldest row too");
+        assert_eq!(d.hub.panes[0].scroll, h, "the wheel stops at the oldest row too");
         d.on_key(key('x'));
-        assert_eq!(d.panes[0].scroll, 0, "typing goes back to the live screen");
-    }
-
-    #[test]
-    fn new_and_restarted_panes_keep_the_history_size() {
-        let lines = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done";
-        let Some((_, args)) = testing::script(lines, None) else {
-            return;
-        };
-        let mut d = deck();
-        d.history = 100;
-        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
-        wait_until("the shell to exit", || d.panes[0].exited());
-        assert_eq!(d.panes[0].history(), 100);
-
-        d.on_key(ctrl('b'));
-        d.on_key(key('r'));
-        assert!(!d.panes[0].exited());
-        d.panes[0].write(format!("{lines}; exit\r").as_bytes());
-        wait_until("the restarted shell to exit", || d.panes[0].exited());
-        assert_eq!(d.panes[0].history(), 100, "a restart keeps the size");
-    }
-
-    #[test]
-    fn a_pane_can_start_with_arguments() {
-        let Some((_, args)) = testing::script("exit 4", Some("exit 4")) else {
-            return;
-        };
-        let mut d = deck();
-        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
-        wait_until("the shell to exit", || d.panes[0].exited());
-        assert_eq!(d.panes[0].exit_code(), Some(4));
+        assert_eq!(d.hub.panes[0].scroll, 0, "typing goes back to the live screen");
     }
 
     #[test]
@@ -2219,438 +1513,5 @@ mod tests {
         assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
         assert_eq!(expand_home("/a"), PathBuf::from("/a"));
         assert_eq!(expand_home("~bob"), PathBuf::from("~bob"));
-    }
-
-    /// A tap on `base`: limits in `base/limits`, the Claude root in `base/root`.
-    fn tap_on(base: &TempDir) -> TapSetup {
-        std::fs::create_dir_all(base.path().join("root")).unwrap();
-        TapSetup {
-            enabled: true,
-            exe: PathBuf::from("/opt/stalldeck/bin/stalldeck"),
-            limits_dir: base.path().join("limits"),
-            mode: launch::TapMode::Auto,
-            claude_root: base.path().join("root"),
-        }
-    }
-
-    fn strings(v: &[&str]) -> Vec<String> {
-        v.iter().map(|a| a.to_string()).collect()
-    }
-
-    #[test]
-    fn launch_args_puts_the_settings_first() {
-        let base = TempDir::new("deck-launch");
-        let mut d = deck();
-        d.tap = tap_on(&base);
-        let file = base.path().join("limits").join(launch::SETTINGS);
-        let args = d.launch_args(Kind::Claude, base.path(), &strings(&["--resume", "abc"]));
-        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
-        expected.extend(strings(&["--resume", "abc"]));
-        assert_eq!(args, expected);
-        assert!(file.is_file());
-        assert_eq!(d.launch_args(Kind::Shell, base.path(), &[]), Vec::<String>::new());
-        assert!(d.log.is_empty());
-    }
-
-    #[test]
-    fn launch_args_raises_a_note_once() {
-        let base = TempDir::new("deck-launch-note");
-        let mut d = deck();
-        d.tap = tap_on(&base);
-        std::fs::write(
-            base.path().join("root/settings.json"),
-            r#"{"statusLine":{"type":"command","command":"mine"}}"#,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            let args = d.launch_args(Kind::Claude, base.path(), &strings(&["--continue"]));
-            assert_eq!(args, strings(&["--continue"]), "untapped");
-        }
-        assert_eq!(d.log.len(), 1, "{:?}", d.log);
-        let entry = &d.log[0];
-        assert_eq!(entry.title, "limits");
-        let shown = format!("{}: {}", entry.title, entry.body);
-        assert_eq!(shown, launch::STATUS_LINE_SET);
-    }
-
-    #[test]
-    fn respawn_goes_through_the_same_helper() {
-        let base = TempDir::new("deck-respawn");
-        let Some((_, args)) = testing::script("exit 0", Some("exit 0")) else {
-            return;
-        };
-        let mut d = deck();
-        // A shell stands in for Claude: nothing here starts the real program.
-        d.add_pane_with_args(Kind::Shell, base.path(), &args).unwrap();
-        d.panes[0].kind = Kind::Claude;
-        d.panes[0].last_session = Some("abc".into());
-        d.tap = tap_on(&base);
-        let file = base.path().join("limits").join(launch::SETTINGS);
-        let mut expected = vec!["--settings".to_string(), file.to_string_lossy().into_owned()];
-        expected.extend(strings(&["--resume", "abc"]));
-        assert_eq!(d.respawn_args(0, true).unwrap(), expected);
-        assert_eq!(d.respawn_args(0, false).unwrap(), expected[..2].to_vec());
-    }
-
-    // The screen scan (spec §6.5.7). Every pane runs `/bin/sh -c <script>` and is given an
-    // agent's kind afterwards: nothing here starts a real agent.
-
-    /// A pane of `kind` running `script` by the test shell; None where there is no such shell.
-    fn scripted(d: &mut Deck, kind: Kind, script: &str) -> Option<usize> {
-        let (program, args) = testing::script(script, None)?;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let pane = Pane::spawn_command(
-            d.next_id,
-            Kind::Shell,
-            program,
-            &args,
-            &std::env::temp_dir(),
-            (24, 80),
-            DEFAULT_HISTORY,
-            d.dirty.clone(),
-        )
-        .expect("spawn");
-        d.next_id += 1;
-        d.panes.push(pane);
-        let i = d.panes.len() - 1;
-        d.panes[i].kind = kind;
-        Some(i)
-    }
-
-    /// Waits until pane `i`'s text holds `needle`.
-    fn shows(d: &Deck, i: usize, needle: &str) {
-        let pane = &d.panes[i];
-        wait_until(needle, || pane.try_scan_text(0).is_some_and(|t| t.contains(needle)));
-    }
-
-    /// Kills every pane's program and waits for it.
-    fn stop(d: &mut Deck) {
-        for pane in &mut d.panes {
-            pane.kill();
-        }
-        for pane in &mut d.panes {
-            wait_until("the program to end", || pane.exited());
-            wait_until("the program to be reaped", || pane.exit_code().is_some());
-        }
-    }
-
-    fn at(s: &str) -> DateTime<Utc> {
-        s.parse().unwrap()
-    }
-
-    /// UTC+1, as in Rome in December.
-    fn rome() -> chrono::FixedOffset {
-        chrono::FixedOffset::east_opt(3600).unwrap()
-    }
-
-    const GEMINI_HIT: &str = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 3:42 PM PST.\\n'";
-
-    fn reading(
-        agent: Agent,
-        window: Window,
-        pct: f64,
-        resets: DateTime<Utc>,
-        source: Source,
-        seen: DateTime<Utc>,
-    ) -> Reading {
-        Reading::new(agent, window, pct, Some(resets), source, seen).unwrap()
-    }
-
-    #[test]
-    fn scan_screens_runs_at_most_once_a_second_per_pane() {
-        let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Gemini, "echo one; sleep 0.5; echo two; sleep 30") else {
-            return;
-        };
-        shows(&d, i, "one");
-        // A scan can miss a round while the reader holds the screen: retry until one is made.
-        let (t0, utc) = (Instant::now(), Utc::now());
-        wait_until("a first scan", || {
-            d.scan_screens(t0, utc, rome());
-            d.scans_done == 1
-        });
-        shows(&d, i, "two");
-        d.scan_screens(t0 + Duration::from_millis(500), utc, rome());
-        d.scan_screens(t0 + Duration::from_millis(999), utc, rome());
-        assert_eq!(d.scans_done, 1, "changed, but within the second");
-        d.scan_screens(t0 + Duration::from_secs(1), utc, rome());
-        assert_eq!(d.scans_done, 2);
-        stop(&mut d);
-    }
-
-    #[test]
-    fn a_busy_pane_records_nothing_and_is_retried() {
-        let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Codex, "echo busy; sleep 30") else {
-            return;
-        };
-        shows(&d, i, "busy");
-        let emu = d.panes[i].emu_for_test();
-        let guard = emu.lock().unwrap();
-        let t0 = Instant::now();
-        d.scan_screens(t0, Utc::now(), rome());
-        assert_eq!(d.scans_done, 0);
-        assert!(d.scans.is_empty(), "nothing recorded for a missed round");
-        drop(guard);
-        // At once, not a second later: the missed round did not start the throttle.
-        d.scan_screens(t0, Utc::now(), rome());
-        assert_eq!(d.scans_done, 1);
-        stop(&mut d);
-    }
-
-    #[test]
-    fn a_closed_pane_is_forgotten() {
-        let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
-            return;
-        };
-        shows(&d, i, "Access resets");
-        let id = d.panes[i].id;
-        d.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
-        assert!(d.scans.contains_key(&id) && d.seen.contains_key(&id));
-        stop(&mut d);
-        d.panes.clear();
-        d.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
-        assert!(!d.scans.contains_key(&id) && !d.seen.contains_key(&id));
-    }
-
-    #[test]
-    fn a_stale_hit_does_not_come_back_for_the_next_day() {
-        let mut d = deck();
-        let script = format!("{GEMINI_HIT}; sleep 1; echo more; sleep 1; echo again; sleep 30");
-        let Some(i) = scripted(&mut d, Kind::Gemini, &script) else {
-            return;
-        };
-        shows(&d, i, "Access resets");
-        let t0 = Instant::now();
-        d.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
-        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
-        assert_eq!(d.screen[0].resets_at, Some(at("2026-12-10T14:42:00Z")));
-        // After the reset the dialog is still in the scanned rows: read again, its time now
-        // means tomorrow's 3:42 PM, which is the same message, not a new hit.
-        shows(&d, i, "more");
-        d.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
-        assert_eq!(d.scans_done, 2);
-        assert!(d.screen.is_empty(), "no new reading: {:?}", d.screen);
-        // Days later still not.
-        shows(&d, i, "again");
-        d.scan_screens(t0 + Duration::from_secs(4), at("2026-12-12T15:00:00Z"), rome());
-        assert_eq!(d.scans_done, 3);
-        assert!(d.screen.is_empty(), "no new reading: {:?}", d.screen);
-        stop(&mut d);
-    }
-
-    #[test]
-    fn a_new_hit_after_a_stale_one_counts() {
-        let mut d = deck();
-        let later = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 5:10 PM PST.\\n'";
-        let script = format!("{GEMINI_HIT}; sleep 1; {later}; sleep 30");
-        let Some(i) = scripted(&mut d, Kind::Gemini, &script) else {
-            return;
-        };
-        shows(&d, i, "3:42 PM");
-        let t0 = Instant::now();
-        d.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
-        assert_eq!(d.screen.len(), 1);
-        shows(&d, i, "5:10 PM");
-        d.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
-        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
-        assert_eq!(d.screen[0].resets_at, Some(at("2026-12-10T16:10:00Z")));
-        assert_eq!(d.screen[0].observed_at, at("2026-12-10T15:00:00Z"));
-        stop(&mut d);
-    }
-
-    #[test]
-    fn shell_panes_are_never_scanned() {
-        let mut d = deck();
-        let Some(i) = scripted(
-            &mut d,
-            Kind::Shell,
-            &format!("{GEMINI_HIT}; while :; do echo tick; sleep 0.1; done"),
-        ) else {
-            return;
-        };
-        shows(&d, i, "Access resets");
-        let t0 = Instant::now();
-        for n in 0..3 {
-            d.scan_screens(t0 + Duration::from_secs(2 * n), at("2026-12-10T10:00:00Z"), rome());
-        }
-        assert_eq!(d.scans_done, 0);
-        assert!(d.screen.is_empty());
-        stop(&mut d);
-    }
-
-    #[test]
-    fn an_unchanged_pane_is_not_rescanned() {
-        let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Codex, "echo still; sleep 30") else {
-            return;
-        };
-        shows(&d, i, "still");
-        // The program prints nothing more: let its output settle.
-        std::thread::sleep(Duration::from_millis(200));
-        let t0 = Instant::now();
-        d.scan_screens(t0, Utc::now(), rome());
-        assert_eq!(d.scans_done, 1);
-        d.scan_screens(t0 + Duration::from_secs(2), Utc::now(), rome());
-        d.scan_screens(t0 + Duration::from_secs(4), Utc::now(), rome());
-        assert_eq!(d.scans_done, 1, "nothing new on the pane");
-        stop(&mut d);
-    }
-
-    #[test]
-    fn a_hit_on_screen_becomes_a_reading() {
-        let mut d = deck();
-        let Some(i) = scripted(&mut d, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
-            return;
-        };
-        shows(&d, i, "Access resets");
-        let utc = at("2026-12-10T10:00:00Z");
-        d.scan_screens(Instant::now(), utc, rome());
-        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
-        let r = d.screen[0];
-        assert_eq!(
-            (r.agent, r.window, r.source),
-            (Agent::Gemini, Window::Quota, Source::Screen)
-        );
-        assert_eq!(r.used_pct, 100.0);
-        assert_eq!(r.resets_at, Some(at("2026-12-10T14:42:00Z")));
-        assert_eq!(r.observed_at, utc);
-        stop(&mut d);
-    }
-
-    #[test]
-    fn the_same_hit_keeps_its_first_observed_at() {
-        let mut d = deck();
-        let Some(i) = scripted(
-            &mut d,
-            Kind::Gemini,
-            &format!("{GEMINI_HIT}; sleep 1; echo more; sleep 30"),
-        ) else {
-            return;
-        };
-        shows(&d, i, "Access resets");
-        let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
-        d.scan_screens(t0, first, rome());
-        shows(&d, i, "more");
-        d.scan_screens(
-            t0 + Duration::from_secs(2),
-            first + chrono::TimeDelta::minutes(1),
-            rome(),
-        );
-        assert_eq!(d.scans_done, 2);
-        assert_eq!(d.screen.len(), 1, "{:?}", d.screen);
-        assert_eq!(d.screen[0].observed_at, first);
-        stop(&mut d);
-    }
-
-    #[test]
-    fn at_most_eight_screen_readings_per_agent_kind() {
-        let mut d = deck();
-        let now = at("2026-12-10T10:00:00Z");
-        for n in 0..10 {
-            let seen = now + chrono::TimeDelta::minutes(n);
-            let resets = now + chrono::TimeDelta::hours(1 + n);
-            d.keep_screen(reading(
-                Agent::Gemini,
-                Window::Quota,
-                100.0,
-                resets,
-                Source::Screen,
-                seen,
-            ));
-        }
-        let codex = reading(
-            Agent::Codex,
-            Window::Quota,
-            100.0,
-            now + chrono::TimeDelta::hours(2),
-            Source::Screen,
-            now,
-        );
-        d.keep_screen(codex);
-        let gemini: Vec<&Reading> = d.screen.iter().filter(|r| r.agent == Agent::Gemini).collect();
-        assert_eq!(gemini.len(), 8);
-        assert!(
-            gemini
-                .iter()
-                .all(|r| r.observed_at >= now + chrono::TimeDelta::minutes(2)),
-            "the two oldest went: {gemini:?}"
-        );
-        assert!(d.screen.contains(&codex), "another kind keeps its own");
-    }
-
-    #[test]
-    fn expired_screen_readings_are_pruned() {
-        let mut d = deck();
-        let now = at("2026-12-10T10:00:00Z");
-        let gone = reading(
-            Agent::Gemini,
-            Window::Quota,
-            100.0,
-            now,
-            Source::Screen,
-            now - chrono::TimeDelta::hours(1),
-        );
-        let live = reading(
-            Agent::Codex,
-            Window::Quota,
-            100.0,
-            now + chrono::TimeDelta::minutes(1),
-            Source::Screen,
-            now,
-        );
-        d.keep_screen(gone);
-        d.keep_screen(live);
-        d.scan_screens(Instant::now(), now, rome());
-        assert_eq!(d.screen, vec![live]);
-    }
-
-    #[test]
-    fn limits_view_combines_the_update_and_the_screen() {
-        let mut d = deck();
-        let (Some(_), Some(_)) = (
-            scripted(&mut d, Kind::Gemini, "sleep 30"),
-            scripted(&mut d, Kind::Claude, "sleep 30"),
-        ) else {
-            return;
-        };
-        let now = Utc::now();
-        let five = now + chrono::TimeDelta::hours(1);
-        let mut update = empty_update(vec![]);
-        update.limits = vec![reading(
-            Agent::Claude,
-            Window::FiveHour,
-            95.0,
-            five,
-            Source::StatusLine,
-            now,
-        )];
-        d.absorb(update);
-        d.keep_screen(reading(
-            Agent::Claude,
-            Window::FiveHour,
-            100.0,
-            five,
-            Source::Screen,
-            now,
-        ));
-        let quota = now + chrono::TimeDelta::hours(2);
-        d.keep_screen(reading(Agent::Gemini, Window::Quota, 100.0, quota, Source::Screen, now));
-        let view = d.limits_view(now);
-        let agents: Vec<Agent> = view.agents.iter().map(|a| a.agent).collect();
-        assert_eq!(
-            agents,
-            [Agent::Claude, Agent::Gemini],
-            "the kinds open, in the dock's order"
-        );
-        let claude = view.agents[0].five_hour.expect("the tap's figure");
-        assert_eq!(
-            (claude.source, claude.used_pct),
-            (Source::StatusLine, 100.0),
-            "lifted by the screen"
-        );
-        assert_eq!(view.agents[1].quota.map(|q| q.resets_at), Some(Some(quota)));
-        stop(&mut d);
     }
 }

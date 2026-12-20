@@ -9,7 +9,7 @@ use super::{
     AgentLimitsView, EventView, LedgerView, LimitsView, LogEntryView, PaneMeta, SessionView, ShownView, StatusView,
     TokensView, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLevel, WireSource, WireWindow,
 };
-use crate::app::{LedgerEntry, LogEntry, LogLevel};
+use crate::hub::{LedgerEntry, LogEntry, LogLevel};
 use crate::limits::{self, AgentLimits, Shown, Source, Window};
 use crate::model::{Agent, Event, EventKind, PaneState, Session, Status, TokenUsage};
 use crate::pty::Kind;
