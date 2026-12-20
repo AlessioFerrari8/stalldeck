@@ -5,6 +5,7 @@ use crate::frame::Frame;
 use crate::model::{Agent, PaneState};
 use crate::platform;
 use crate::screen::Screen;
+use crate::wake::Wake;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -125,17 +126,10 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// Starts `kind` in `cwd`, keeping `history` lines of scrollback. `dirty` is raised whenever
-    /// the screen changes.
-    pub fn spawn(
-        id: u64,
-        kind: Kind,
-        cwd: &Path,
-        size: (u16, u16),
-        history: usize,
-        dirty: Arc<AtomicBool>,
-    ) -> Result<Pane> {
-        Self::spawn_command(id, kind, kind.program(), &[], cwd, size, history, dirty)
+    /// Starts `kind` in `cwd`, keeping `history` lines of scrollback. `wake` is raised whenever
+    /// the screen changes, and when the program is gone.
+    pub fn spawn(id: u64, kind: Kind, cwd: &Path, size: (u16, u16), history: usize, wake: Arc<Wake>) -> Result<Pane> {
+        Self::spawn_command(id, kind, kind.program(), &[], cwd, size, history, wake)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -147,7 +141,7 @@ impl Pane {
         cwd: &Path,
         size: (u16, u16),
         history: usize,
-        dirty: Arc<AtomicBool>,
+        wake: Arc<Wake>,
     ) -> Result<Pane> {
         let (rows, cols) = (size.0.max(2), size.1.max(2));
         let pair = native_pty_system()
@@ -203,7 +197,7 @@ impl Pane {
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(reader, &screen, &input, &dirty, &exited, &reader_rev))
+            .spawn(move || reader_thread(reader, &screen, &input, &wake, &exited, &reader_rev))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -255,6 +249,11 @@ impl Pane {
         // A resize re-wraps and cuts rows, and one back to the old size does not undo it. Bumped
         // after the change: a look in between then costs one more look, and no change is missed.
         self.rev.fetch_add(1, Ordering::Release);
+    }
+
+    /// The rows and columns it was last given.
+    pub fn size(&self) -> (u16, u16) {
+        self.size
     }
 
     pub fn exited(&self) -> bool {
@@ -372,11 +371,11 @@ fn reader_thread(
     reader: Box<dyn Read + Send>,
     screen: &Screen,
     input: &Sender<Vec<u8>>,
-    dirty: &AtomicBool,
+    wake: &Wake,
     exited: &AtomicBool,
     rev: &AtomicU64,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, dirty, rev)));
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, wake, rev)));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
     if read.is_ok() {
@@ -384,7 +383,7 @@ fn reader_thread(
     }
     exited.store(true, Ordering::Release);
     rev.fetch_add(1, Ordering::Release);
-    dirty.store(true, Ordering::Release);
+    wake.raise();
 }
 
 /// Chunks of output read but not yet parsed. With 16 KiB reads this bounds what a slow parser
@@ -402,7 +401,7 @@ fn read_output(
     mut reader: Box<dyn Read + Send>,
     screen: &Screen,
     input: &Sender<Vec<u8>>,
-    dirty: &AtomicBool,
+    wake: &Wake,
     rev: &AtomicU64,
 ) {
     let (chunks, output) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
@@ -457,7 +456,7 @@ fn read_output(
             let _ = input.send(reply);
         }
         rev.fetch_add(1, Ordering::Release);
-        dirty.store(true, Ordering::Release);
+        wake.raise();
     }
 }
 
@@ -468,8 +467,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A 10x40 pane running `program` in the temporary directory.
-    fn spawn((program, args): (String, Vec<String>)) -> (Pane, Arc<AtomicBool>) {
-        let dirty = Arc::new(AtomicBool::new(false));
+    fn spawn((program, args): (String, Vec<String>)) -> (Pane, Arc<Wake>) {
+        let wake = Arc::new(Wake::default());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let pane = Pane::spawn_command(
             1,
@@ -479,14 +478,14 @@ mod tests {
             &std::env::temp_dir(),
             (10, 40),
             DEFAULT_HISTORY,
-            dirty.clone(),
+            wake.clone(),
         )
         .expect("spawn");
-        (pane, dirty)
+        (pane, wake)
     }
 
     /// A pane running a test's script, or `None` where the system has no form of it.
-    fn run(unix: &str, windows: Option<&str>) -> Option<(Pane, Arc<AtomicBool>)> {
+    fn run(unix: &str, windows: Option<&str>) -> Option<(Pane, Arc<Wake>)> {
         testing::script(unix, windows).map(spawn)
     }
 
@@ -538,13 +537,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let s = screen.clone();
         std::thread::spawn(move || {
-            read_output(
-                Box::new(reader),
-                &s,
-                &input,
-                &AtomicBool::new(false),
-                &AtomicU64::new(0),
-            );
+            read_output(Box::new(reader), &s, &input, &Wake::default(), &AtomicU64::new(0));
             let _ = done.send(());
         });
         feed(&mut writer, &screen);
@@ -567,12 +560,12 @@ mod tests {
         }
         let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
-        let (dirty, exited, rev) = (AtomicBool::new(false), AtomicBool::new(false), AtomicU64::new(0));
+        let (wake, exited, rev) = (Wake::default(), AtomicBool::new(false), AtomicU64::new(0));
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &dirty, &exited, &rev));
+            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &wake, &exited, &rev));
         });
         assert!(exited.load(Ordering::Acquire));
-        assert!(dirty.load(Ordering::Acquire));
+        assert!(wake.count() > 0);
     }
 
     #[test]
@@ -637,12 +630,12 @@ mod tests {
 
     #[test]
     fn output_reaches_the_screen() {
-        let Some((mut pane, dirty)) = run("echo hello-deck", Some("echo hello-deck")) else {
+        let Some((mut pane, wake)) = run("echo hello-deck", Some("echo hello-deck")) else {
             return;
         };
         let text = wait_for(&mut pane, "hello-deck");
         assert!(text.contains("hello-deck"), "screen: {text:?}");
-        assert!(dirty.load(Ordering::Acquire));
+        assert!(wake.count() > 0);
     }
 
     #[test]
@@ -854,7 +847,6 @@ mod tests {
 
     #[test]
     fn missing_program_is_an_error() {
-        let dirty = Arc::new(AtomicBool::new(false));
         let r = Pane::spawn_command(
             2,
             Kind::Claude,
@@ -863,7 +855,7 @@ mod tests {
             &std::env::temp_dir(),
             (5, 5),
             DEFAULT_HISTORY,
-            dirty,
+            Arc::default(),
         );
         assert!(r.is_err());
     }

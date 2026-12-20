@@ -6,12 +6,12 @@ use crate::model::Status;
 use crate::platform;
 use crate::pty::Kind;
 use crate::stats::Stats;
+use crate::wake::Wake;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// How long an alert or error stays in the footer.
@@ -128,18 +128,18 @@ pub struct Deck {
     pub available: [bool; 4],
     /// Alerts that arrived since the log was last opened.
     pub unread: usize,
-    /// Whether a context warning rings the terminal bell (`--no-bell` turns it off).
+    /// Whether an alert rings the terminal bell (`--no-bell` turns it off).
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
     pub pending_bell: bool,
 }
 
 impl Deck {
-    pub fn new(prefix: Prefix, stats: Stats, dirty: Arc<AtomicBool>, launch_cwd: PathBuf) -> Self {
+    pub fn new(prefix: Prefix, stats: Stats, wake: Arc<Wake>, launch_cwd: PathBuf) -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let available = Kind::ALL.map(|k| k == Kind::Shell || platform::on_path(&k.program(), &path));
         Self {
-            hub: Hub::new(stats, dirty),
+            hub: Hub::new(stats, wake),
             focus: 0,
             grid: false,
             zoom: false,
@@ -829,8 +829,8 @@ mod tests {
     use std::sync::mpsc::channel;
 
     fn deck() -> Deck {
-        let dirty = Arc::new(AtomicBool::new(false));
-        Deck::new(Prefix('b'), stats(&dirty), dirty, PathBuf::from("/tmp"))
+        let wake = Arc::new(Wake::default());
+        Deck::new(Prefix('b'), stats(&wake), wake, PathBuf::from("/tmp"))
     }
 
     fn key(c: char) -> KeyEvent {
@@ -1128,6 +1128,7 @@ mod tests {
             rx,
             panes: Arc::default(),
             process_data: true,
+            polling: None,
         };
         let mut d = Deck::new(Prefix('b'), stats, Arc::default(), PathBuf::from("/tmp"));
         d.bell = true;
@@ -1145,7 +1146,7 @@ mod tests {
         assert!(d.poll_stats());
         assert_eq!((d.hub.log.len(), d.unread), (2, 2));
         assert_eq!(d.current_flash(), Some("web needs you: Bash: ls"), "the last one shows");
-        assert!(!d.pending_bell, "stalltop rings for its own alerts");
+        assert!(d.pending_bell);
     }
 
     #[test]

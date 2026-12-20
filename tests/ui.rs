@@ -14,25 +14,24 @@ use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::pty::{Kind, Pane};
 use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, start, start_with};
 use stalldeck::ui;
+use stalldeck::wake::Wake;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 fn deck() -> Deck {
-    let dirty = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
     let stats = start(
         Options {
             home: Some(PathBuf::from("/nonexistent")),
             desktop: false,
-            bell: false,
             interval: Duration::from_secs(3600),
             limits_dir: None,
         },
-        dirty.clone(),
+        wake.clone(),
     );
-    Deck::new(Prefix(']'), stats, dirty, std::env::temp_dir())
+    Deck::new(Prefix(']'), stats, wake, std::env::temp_dir())
 }
 
 /// The project name of a pane in the temporary directory: `tmp`, `T` or `Temp` by system.
@@ -455,16 +454,15 @@ fn scrollback_note_shows_lines_up() {
 
 /// A deck on `NullStats`, as on a system without stalltop or without a process table.
 fn deck_without_process_data() -> Deck {
-    let dirty = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
     let opts = Options {
         home: Some(PathBuf::from("/nonexistent")),
         desktop: false,
-        bell: false,
         interval: Duration::from_secs(3600),
         limits_dir: None,
     };
-    let stats = start_with(Box::new(NullStats), opts, dirty.clone());
-    Deck::new(Prefix(']'), stats, dirty, std::env::temp_dir())
+    let stats = start_with(Box::new(NullStats), opts, wake.clone());
+    Deck::new(Prefix(']'), stats, wake, std::env::temp_dir())
 }
 
 /// Draws `deck` until `ready` holds for the screen, for up to 15 seconds: the user's
@@ -536,16 +534,15 @@ impl StatsSource for Linked {
 /// A deck on `Linked` whose panes are plain shells labelled as `kinds`: a test never starts a
 /// real agent.
 fn labelled_deck(kinds: &[Kind]) -> Deck {
-    let dirty = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
     let opts = Options {
         home: Some(PathBuf::from("/nonexistent")),
         desktop: false,
-        bell: false,
         interval: Duration::from_secs(3600),
         limits_dir: None,
     };
-    let stats = start_with(Box::new(Linked), opts, dirty.clone());
-    let mut d = Deck::new(Prefix(']'), stats, dirty.clone(), std::env::temp_dir());
+    let stats = start_with(Box::new(Linked), opts, wake.clone());
+    let mut d = Deck::new(Prefix(']'), stats, wake.clone(), std::env::temp_dir());
     for &kind in kinds {
         add_labelled(&mut d, kind);
     }
@@ -563,7 +560,7 @@ fn add_labelled(d: &mut Deck, kind: Kind) {
         &std::env::temp_dir(),
         (24, 80),
         100,
-        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
     )
     .expect("the test shell starts");
     d.hub.panes.push(pane);

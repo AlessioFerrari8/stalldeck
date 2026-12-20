@@ -20,3 +20,4 @@ pub mod screen;
 pub mod stats;
 pub mod transport;
 pub mod ui;
+pub mod wake;

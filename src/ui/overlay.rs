@@ -872,18 +872,17 @@ mod tests {
     }
 
     fn deck() -> Deck {
-        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = std::sync::Arc::new(crate::wake::Wake::default());
         let stats = crate::stats::start(
             crate::stats::Options {
                 home: Some("/nonexistent".into()),
                 desktop: false,
-                bell: false,
                 interval: std::time::Duration::from_secs(3600),
                 limits_dir: None,
             },
-            dirty.clone(),
+            wake.clone(),
         );
-        Deck::new(crate::app::Prefix(']'), stats, dirty, "/tmp".into())
+        Deck::new(crate::app::Prefix(']'), stats, wake, "/tmp".into())
     }
 
     fn rows(deck: &Deck, w: u16, h: u16) -> Vec<String> {

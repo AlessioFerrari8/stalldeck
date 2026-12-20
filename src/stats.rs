@@ -5,12 +5,13 @@ use crate::hub::LogLevel;
 use crate::limits::Reading;
 use crate::limits::collect::Collector;
 use crate::model;
+use crate::wake::Wake;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[cfg(stalltop)]
@@ -84,12 +85,31 @@ pub struct Stats {
     pub panes: Arc<Mutex<Vec<PaneInfo>>>,
     /// What the source answered to [`StatsSource::has_process_data`].
     pub process_data: bool,
+    /// What sends the updates; `None` where somebody else does.
+    pub polling: Option<Polling>,
+}
+
+/// The polling thread. Dropping this ends it, also in the middle of an interval, and does not wait
+/// for it.
+pub struct Polling {
+    /// Nothing is ever sent: the thread waits for its interval on the other end, which hears at
+    /// once when this one is gone.
+    stop: Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Polling {
+    /// Ends the thread. The handle is for who wants to wait for it: a poll under way is finished
+    /// first.
+    pub fn end(self) -> JoinHandle<()> {
+        drop(self.stop);
+        self.thread
+    }
 }
 
 pub struct Options {
     pub home: Option<PathBuf>,
     pub desktop: bool,
-    pub bell: bool,
     pub interval: Duration,
     /// Where the Claude tap writes its files; None: no tap to read.
     pub limits_dir: Option<PathBuf>,
@@ -107,41 +127,42 @@ pub fn default_source(_opts: &Options) -> Box<dyn StatsSource> {
     Box::new(NullStats)
 }
 
-/// Starts the polling thread on [`default_source`]. It ends when the receiver is dropped.
-pub fn start(opts: Options, dirty: Arc<AtomicBool>) -> Stats {
-    start_with(default_source(&opts), opts, dirty)
+/// Starts the polling thread on [`default_source`]; see [`start_with`].
+pub fn start(opts: Options, wake: Arc<Wake>) -> Stats {
+    start_with(default_source(&opts), opts, wake)
 }
 
 /// Starts the polling thread on `source`, one poll every `opts.interval`, each followed by the
-/// limits collector on the same thread (`opts.home`, `opts.limits_dir`). It ends when the
-/// receiver is dropped.
-pub fn start_with(mut source: Box<dyn StatsSource>, opts: Options, dirty: Arc<AtomicBool>) -> Stats {
+/// limits collector on the same thread (`opts.home`, `opts.limits_dir`) and by raising `wake`. It
+/// ends when the [`Stats`] are dropped.
+pub fn start_with(mut source: Box<dyn StatsSource>, opts: Options, wake: Arc<Wake>) -> Stats {
     let (tx, rx) = channel();
+    let (stop, stopped) = channel();
     let panes: Arc<Mutex<Vec<PaneInfo>>> = Arc::default();
     let shared = panes.clone();
     let process_data = source.has_process_data();
     let mut collector = Collector::new(opts.home.as_deref(), opts.limits_dir);
     let interval = opts.interval;
-    std::thread::Builder::new()
-        .name("stats".into())
-        .spawn(move || {
-            loop {
-                let keys = shared.lock().map(|k| k.clone()).unwrap_or_default();
-                let mut update = source.collect(&keys);
-                // A panic in the collector is caught there and costs only these readings.
-                update.limits = collector.read_guarded(&update.snapshot.sessions, Utc::now());
-                if tx.send(update).is_err() {
-                    return;
-                }
-                dirty.store(true, Ordering::Release);
-                std::thread::sleep(interval);
+    let thread = std::thread::Builder::new().name("stats".into()).spawn(move || {
+        loop {
+            let keys = shared.lock().map(|k| k.clone()).unwrap_or_default();
+            let mut update = source.collect(&keys);
+            // A panic in the collector is caught there and costs only these readings.
+            update.limits = collector.read_guarded(&update.snapshot.sessions, Utc::now());
+            if tx.send(update).is_err() {
+                return;
             }
-        })
-        .ok();
+            wake.raise();
+            if stopped.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    });
     Stats {
         rx,
         panes,
         process_data,
+        polling: thread.ok().map(|thread| Polling { stop, thread }),
     }
 }
 
@@ -190,7 +211,8 @@ mod from_stalltop {
                 alerter: Alerter::default(),
                 notifier: Notifier {
                     desktop: opts.desktop,
-                    bell: opts.bell,
+                    // The bell is a client's: the Hub says when one is due.
+                    bell: false,
                 },
             }
         }
@@ -409,7 +431,6 @@ mod from_stalltop {
             let opts = Options {
                 home: Some(PathBuf::from("/nonexistent")),
                 desktop: false,
-                bell: false,
                 interval: std::time::Duration::from_secs(3600),
                 limits_dir: None,
             };
@@ -571,7 +592,6 @@ mod tests {
         let opts = Options {
             home: Some(PathBuf::from("/nonexistent")),
             desktop: false,
-            bell: false,
             interval: Duration::from_secs(3600),
             limits_dir: None,
         };
@@ -596,7 +616,6 @@ mod tests {
         let opts = Options {
             home: Some(dir.path().join("home")),
             desktop: false,
-            bell: false,
             interval: Duration::from_secs(3600),
             limits_dir: Some(limits),
         };
@@ -606,6 +625,37 @@ mod tests {
         assert_eq!(update.limits[0].agent, model::Agent::Claude);
         assert_eq!(update.limits[0].window, Window::FiveHour);
         assert_eq!(update.limits[0].used_pct, 62.0);
+    }
+
+    #[test]
+    fn dropping_the_stats_ends_the_thread_at_once() {
+        /// Finds nothing, and says when the thread lets go of it.
+        struct Watched(std::sync::mpsc::Sender<()>);
+        impl StatsSource for Watched {
+            fn collect(&mut self, panes: &[PaneInfo]) -> Update {
+                NullStats.collect(panes)
+            }
+            fn has_process_data(&self) -> bool {
+                false
+            }
+        }
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tell, ended) = channel();
+        let opts = Options {
+            home: Some(PathBuf::from("/nonexistent")),
+            desktop: false,
+            interval: Duration::from_secs(3600),
+            limits_dir: None,
+        };
+        let stats = start_with(Box::new(Watched(tell)), opts, Arc::default());
+        stats.rx.recv_timeout(Duration::from_secs(10)).expect("a first update");
+        assert!(ended.try_recv().is_err(), "it goes on polling");
+        drop(stats);
+        ended.recv_timeout(Duration::from_secs(10)).expect("the thread ends");
     }
 
     #[test]

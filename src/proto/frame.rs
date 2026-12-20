@@ -126,7 +126,7 @@ fn read_body(mut r: impl Read, len: usize, body: &mut Vec<u8>) -> Result<(), Fra
 /// The size is counted first, which costs a walk over the message and no memory, so that a
 /// message over the limit is refused without being encoded.
 pub fn write_frame(mut w: impl Write, msg: &impl Serialize) -> Result<(), FrameError> {
-    let len = postcard::serialize_with_flavor(msg, Size::default()).map_err(FrameError::Encode)?;
+    let len = encoded_len(msg)?;
     if len > FRAME_MAX {
         return Err(FrameError::TooLarge);
     }
@@ -134,6 +134,11 @@ pub fn write_frame(mut w: impl Write, msg: &impl Serialize) -> Result<(), FrameE
     frame.extend_from_slice(&(len as u32).to_be_bytes());
     let frame = postcard::to_extend(msg, frame).map_err(FrameError::Encode)?;
     w.write_all(&frame).and_then(|()| w.flush()).map_err(FrameError::Io)
+}
+
+/// How many bytes the body of `msg` takes, whether or not that fits a frame. Nothing is encoded.
+pub fn encoded_len(msg: &impl Serialize) -> Result<usize, FrameError> {
+    postcard::serialize_with_flavor(msg, Size::default()).map_err(FrameError::Encode)
 }
 
 /// The message in a body. Bytes after it are ignored, as the protocol counts on (spec §4.4

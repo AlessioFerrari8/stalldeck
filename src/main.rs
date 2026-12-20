@@ -15,6 +15,7 @@ use stalldeck::pty::{DEFAULT_HISTORY, Kind};
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
+use stalldeck::wake::Wake;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,7 +228,7 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
 
-    let dirty = Arc::new(AtomicBool::new(true));
+    let wake = Arc::new(Wake::default());
     // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5), and the
     // stats thread reads what the tap writes.
     let (tap, notes) = TapSetup::from_env(args.home.as_deref());
@@ -235,13 +236,12 @@ fn main() -> Result<()> {
         Options {
             home: args.home.clone(),
             desktop: !args.no_notify,
-            bell: !args.no_bell,
             interval: Duration::from_millis(args.interval),
             limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
         },
-        dirty.clone(),
+        wake.clone(),
     );
-    let mut deck = Deck::new(prefix, stats, dirty.clone(), cwd);
+    let mut deck = Deck::new(prefix, stats, wake.clone(), cwd);
     deck.bell = !args.no_bell;
     deck.hub.history = args.history;
     deck.hub.layouts_dir = layouts_dir;
@@ -301,7 +301,7 @@ fn main() -> Result<()> {
     deck.focus_index(if saved.is_some() { focus } else { 0 });
 
     let tty = TtyWatch::open();
-    let result = run(&mut terminal, &mut deck, &dirty, &stop, tty.as_ref());
+    let result = run(&mut terminal, &mut deck, &wake, &stop, tty.as_ref());
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
@@ -337,12 +337,14 @@ fn main() -> Result<()> {
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     deck: &mut Deck,
-    dirty: &AtomicBool,
+    wake: &Wake,
     stop: &AtomicBool,
     tty: Option<&TtyWatch>,
 ) -> Result<()> {
     let gone = || tty.is_some_and(|tty| platform::tty_state(tty, Duration::ZERO).is_ok_and(|t| t == Tty::Gone));
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    // How often `wake` had been raised when the last frame was begun.
+    let mut drawn = 0;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -352,7 +354,9 @@ fn run(
         deck.hub
             .scan_screens(Instant::now(), Utc::now(), Local::now().offset().fix());
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
-        if dirty.swap(false, Ordering::AcqRel) || last_draw.elapsed() >= Duration::from_millis(140) {
+        let raised = wake.count();
+        if raised != drawn || last_draw.elapsed() >= Duration::from_millis(140) {
+            drawn = raised;
             if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
                 // A terminal that hung up mid-frame is an end, not an error.
                 return if gone() { Ok(()) } else { Err(e.into()) };
@@ -400,7 +404,7 @@ fn run(
                 Event::Mouse(m) => on_mouse(terminal, deck, m)?,
                 _ => {}
             }
-            dirty.store(true, Ordering::Release);
+            wake.raise();
             if gone() || !crossterm::event::poll(Duration::ZERO)? {
                 break;
             }
@@ -476,18 +480,17 @@ mod tests {
     }
 
     fn deck() -> Deck {
-        let dirty = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::default());
         let stats = stats::start(
             Options {
                 home: Some(PathBuf::from("/nonexistent")),
                 desktop: false,
-                bell: false,
                 interval: Duration::from_secs(3600),
                 limits_dir: None,
             },
-            dirty.clone(),
+            wake.clone(),
         );
-        Deck::new(Prefix(']'), stats, dirty, PathBuf::from("/tmp"))
+        Deck::new(Prefix(']'), stats, wake, PathBuf::from("/tmp"))
     }
 
     #[test]

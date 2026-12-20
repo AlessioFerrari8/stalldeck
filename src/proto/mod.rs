@@ -28,7 +28,7 @@ mod convert;
 mod frame;
 mod handshake;
 
-pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, read_frame, write_frame};
+pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
     Depth, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, TermCaps, check_hello, decode_hello_prefix,
 };

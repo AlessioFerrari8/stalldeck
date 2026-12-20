@@ -25,14 +25,15 @@ use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
-use crate::stats::{PaneInfo, Stats, Update};
+use crate::stats::{PaneInfo, Polling, Stats, Update};
+use crate::wake::Wake;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use crossterm::event::KeyEvent;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The longest name a pane can be given.
@@ -144,7 +145,7 @@ pub struct Launch {
     size: (u16, u16),
     history: usize,
     tap: TapSetup,
-    dirty: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     alert: Option<StartAlert>,
 }
 
@@ -187,7 +188,7 @@ impl Launch {
             &self.cwd,
             self.size,
             self.history,
-            self.dirty,
+            self.wake,
         );
         let pane = pane.map(|mut pane| {
             pane.name = self.name;
@@ -223,7 +224,7 @@ pub fn lock_hub(hub: &Mutex<Hub>) -> MutexGuard<'_, Hub> {
 }
 
 /// What an operation on a pane that is not there any more answers.
-const GONE: &str = "that pane is closed";
+pub(crate) const GONE: &str = "that pane is closed";
 
 pub struct Hub {
     /// In the order they are shown.
@@ -243,7 +244,7 @@ pub struct Hub {
     pub layouts_dir: Option<PathBuf>,
     /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
     pub tap: TapSetup,
-    /// How many times `lock_hub` found the lock poisoned, for the daemon's log.
+    /// How many times `lock_hub` found the lock poisoned. The daemon reports them and counts anew.
     pub recoveries: usize,
     /// What happened since `take_events` was last called.
     events: Vec<HubEvent>,
@@ -260,8 +261,11 @@ pub struct Hub {
     /// How many times a pane's text was scanned.
     #[cfg(test)]
     scans_done: usize,
+    /// What a pane starts in place of its kind's program, so that no test starts a real agent.
+    #[cfg(test)]
+    pub(crate) program: Option<String>,
     stats: Stats,
-    dirty: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     next_id: u64,
     /// The launches prepared so far that may still be under way. Each owns its `Start`, so one
     /// that ends in any way, a panic of the thread that carries it included, is gone from here.
@@ -269,8 +273,8 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// A Hub without panes. `dirty` is raised whenever a pane's screen changes.
-    pub fn new(stats: Stats, dirty: Arc<AtomicBool>) -> Self {
+    /// A Hub without panes. `wake` is raised whenever a pane's screen changes.
+    pub fn new(stats: Stats, wake: Arc<Wake>) -> Self {
         Self {
             panes: Vec::new(),
             update: None,
@@ -288,8 +292,10 @@ impl Hub {
             seen: HashMap::new(),
             #[cfg(test)]
             scans_done: 0,
+            #[cfg(test)]
+            program: None,
             stats,
-            dirty,
+            wake,
             next_id: 1,
             starts: Vec::new(),
         }
@@ -429,18 +435,21 @@ impl Hub {
         let start = Arc::new(start);
         self.starts.retain(|s| s.strong_count() > 0);
         self.starts.push(Arc::downgrade(&start));
+        let program = start.kind.program();
+        #[cfg(test)]
+        let program = self.program.clone().unwrap_or(program);
         Ok(Launch {
             name: None,
             last_session: None,
             id,
-            program: start.kind.program(),
+            program,
             start,
             cwd: cwd.to_path_buf(),
             args,
             size,
             history: self.history,
             tap: self.tap.clone(),
-            dirty: self.dirty.clone(),
+            wake: self.wake.clone(),
             alert: None,
         })
     }
@@ -590,6 +599,16 @@ impl Hub {
         }
     }
 
+    /// What is raised when a pane's screen changes or its program ends.
+    pub fn wake(&self) -> &Arc<Wake> {
+        &self.wake
+    }
+
+    /// Ends the stats thread. The handle is for who wants to wait for it, without the lock.
+    pub fn end_stats(&mut self) -> Option<JoinHandle<()>> {
+        self.stats.polling.take().map(Polling::end)
+    }
+
     /// Whether the stats source can tie a pane to its session; when it cannot, no card ever
     /// gets session data and the sidebar says so.
     pub fn has_process_data(&self) -> bool {
@@ -652,6 +671,19 @@ impl Hub {
         self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
     }
 
+    /// When `scan_screens` has something to do next, for who does not call it all the time: a screen
+    /// changed too soon after its last scan, or was busy when its turn came. `now` means at once, and
+    /// `None` not before some screen changes.
+    pub fn scan_due(&self, now: Instant) -> Option<Instant> {
+        let scanned = |p: &&Pane| p.kind.agent().is_some() && !p.exited();
+        let due = |p: &Pane| match self.scans.get(&p.id) {
+            Some(&(rev, _)) if rev == p.rev() => None,
+            Some(&(_, at)) => Some(at + SCAN_EVERY),
+            None => Some(now),
+        };
+        self.panes.iter().filter(scanned).filter_map(due).min()
+    }
+
     /// Keeps a reading found on a screen. The same one found again keeps its first
     /// `observed_at`; past `SCREEN_CAP` of one agent kind, the oldest seen goes.
     fn keep_screen(&mut self, reading: Reading) {
@@ -697,6 +729,7 @@ impl Hub {
     pub fn absorb(&mut self, mut update: Update) {
         for a in std::mem::take(&mut update.alerts) {
             self.alert(a.pane, a.level, a.title, a.body);
+            self.events.push(HubEvent::Bell);
         }
         let at = update.snapshot.at;
         self.update = Some(update);
@@ -756,7 +789,6 @@ impl Hub {
         let body = format!("context about {:.0}% — consider /compact", frac * 100.0);
         let level = if new >= 2 { LogLevel::Bad } else { LogLevel::Warn };
         self.alert(Some(pane.id), level, title, body);
-        // stalltop's alerts ring from the stats thread already; this one is stalldeck's own.
         self.events.push(HubEvent::Bell);
     }
 
@@ -917,16 +949,15 @@ pub(crate) mod testing {
     use crate::stats::{Options, start};
 
     /// A stats thread that finds nothing: an empty home, polled once an hour.
-    pub(crate) fn stats(dirty: &Arc<AtomicBool>) -> Stats {
+    pub(crate) fn stats(wake: &Arc<Wake>) -> Stats {
         start(
             Options {
                 home: Some(PathBuf::from("/nonexistent")),
                 desktop: false,
-                bell: false,
                 interval: Duration::from_secs(3600),
                 limits_dir: None,
             },
-            dirty.clone(),
+            wake.clone(),
         )
     }
 
@@ -999,14 +1030,14 @@ mod tests {
     use crate::model::Status;
     use crate::platform::testing::{self, TempDir};
     use crossterm::event::KeyCode;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
     /// The size the panes of these tests start with.
     const SIZE: (u16, u16) = (24, 80);
 
     fn hub() -> Hub {
-        let dirty = Arc::new(AtomicBool::new(false));
-        Hub::new(stats(&dirty), dirty)
+        let wake = Arc::new(Wake::default());
+        Hub::new(stats(&wake), wake)
     }
 
     /// One more shell, in `cwd`. Gives its id.
@@ -1577,8 +1608,8 @@ mod tests {
     }
 
     /// Has another thread hold pane `i`'s screen while `ask` runs, as the pane's reader does during
-    /// a burst of output. It lets go after 5 s by itself, so an `ask` that waits for the screen is
-    /// late, not stuck.
+    /// a burst of output. It gives up after 20 s, longer than any `ask` waits for what must not
+    /// need the screen, so one that does wait for it fails here and is not stuck.
     fn while_busy<T>(h: &mut Hub, i: usize, ask: impl FnOnce(&mut Hub) -> T) -> T {
         let emu = h.panes[i].emu_for_test();
         let (holds, held) = channel();
@@ -1586,12 +1617,12 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let _busy = emu.lock().unwrap();
             let _ = holds.send(());
-            let _ = told.recv_timeout(Duration::from_secs(5));
+            told.recv_timeout(Duration::from_secs(20)) != Err(RecvTimeoutError::Timeout)
         });
         held.recv_timeout(Duration::from_secs(15)).expect("the screen is held");
         let answer = ask(h);
         drop(let_go);
-        holder.join().unwrap();
+        assert!(holder.join().unwrap(), "the screen was held all the while");
         answer
     }
 
@@ -1781,9 +1812,18 @@ mod tests {
         ]));
         assert_eq!(h.log.len(), 2);
         assert_eq!(h.log_entry(0).map(|e| e.title.as_str()), Some("web needs you"));
-        // One event each, in order, and no `Bell`: stalltop rings for its own alerts.
+        // In order, each with its bell.
         let alerts = h.log.clone().into_iter().map(HubEvent::Alert);
-        assert_eq!(h.take_events(), alerts.collect::<Vec<_>>());
+        let expected: Vec<HubEvent> = alerts.flat_map(|alert| [alert, HubEvent::Bell]).collect();
+        assert_eq!(h.take_events(), expected);
+    }
+
+    #[test]
+    fn a_limits_note_does_not_ring() {
+        let mut h = hub();
+        h.limits_note("limits: no tap".into());
+        assert_eq!(h.log.len(), 1);
+        assert!(!rang(&mut h));
     }
 
     #[test]
@@ -2020,7 +2060,7 @@ mod tests {
             &std::env::temp_dir(),
             SIZE,
             DEFAULT_HISTORY,
-            h.dirty.clone(),
+            h.wake.clone(),
         )
         .expect("spawn");
         h.next_id += 1;
@@ -2202,6 +2242,37 @@ mod tests {
         h.scan_screens(t0 + Duration::from_secs(2), Utc::now(), rome());
         h.scan_screens(t0 + Duration::from_secs(4), Utc::now(), rome());
         assert_eq!(h.scans_done, 1, "nothing new on the pane");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_screen_says_when_its_next_scan_is_due() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, "echo one; read x; echo two; sleep 30") else {
+            return;
+        };
+        let Some(shell) = scripted(&mut h, Kind::Shell, "echo plain; sleep 30") else {
+            return;
+        };
+        shows(&h, i, "one");
+        shows(&h, shell, "plain");
+        let (t0, utc) = (Instant::now(), Utc::now());
+        assert_eq!(h.scan_due(t0), Some(t0), "never scanned");
+        wait_until("a first scan", || {
+            h.scan_screens(t0, utc, rome());
+            h.scans_done == 1
+        });
+        assert_eq!(
+            h.scan_due(t0),
+            None,
+            "nothing printed since, and a shell is never scanned"
+        );
+        h.panes[i].write(b"\r");
+        shows(&h, i, "two");
+        assert_eq!(h.scan_due(t0), Some(t0 + SCAN_EVERY));
+        h.panes[i].kill();
+        wait_until("the program to end", || h.panes[i].exited());
+        assert_eq!(h.scan_due(t0), None, "an exited pane is not scanned");
         stop(&mut h);
     }
 
