@@ -94,6 +94,9 @@ pub struct Pane {
     pub name: Option<String>,
     /// Id of the agent session last linked to this pane, kept for a resume after it exits.
     pub last_session: Option<String>,
+    /// Id of the session the program was asked to continue when it started, until the pane is
+    /// linked to another one.
+    pub resumed: Option<String>,
     /// History rows scrolled back from the live screen (0 = live); the scroll keys and `frame`
     /// keep it within `history()`, and `frame` moves it up with the output so the view stays on
     /// the same text.
@@ -181,6 +184,7 @@ impl Pane {
             pid,
             name: None,
             last_session: None,
+            resumed: None,
             scroll: 0,
             pushed: 0,
             emu: emu.clone(),

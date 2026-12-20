@@ -22,8 +22,11 @@ const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Writes `bytes` to `path` whole or not at all: into `.<name>.tmp` beside it, created new
 /// with [`create_private_file`] (mode `0600`, no symlink followed), then renamed over `path`.
+/// The temporary has one name per file, so the threads of this process take turns; the one of
+/// another process that is writing is an error.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{ErrorKind, Write};
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "a path with no file name"))?;
@@ -31,6 +34,8 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     tmp_name.push(name);
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
+    // It guards no data, so a writer that panicked left nothing half done in it.
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = match create_private_file(&tmp) {
         // A live writer's temporary is left alone; a dead one's (a plain file older than
         // about 10 s) is removed once and the creation retried.
@@ -386,6 +391,29 @@ mod tests {
             "only the modules of spec §4.6.8 may depend on stalltop:\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    fn two_threads_can_write_the_same_private_file() {
+        let dir = testing::TempDir::new("wp-threads");
+        let path = dir.path().join("settings.json");
+        let start = std::sync::Barrier::new(8);
+        let body = |thread: u8| vec![b'a' + thread; 4096];
+        let write = &|thread| -> Vec<std::io::Error> {
+            start.wait();
+            (0..50)
+                .filter_map(|_| write_private(&path, &body(thread)).err())
+                .collect()
+        };
+        let failures: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8).map(|n| scope.spawn(move || write(n))).collect();
+            writers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        assert!(failures.is_empty(), "{} writes failed: {}", failures.len(), failures[0]);
+        let written = std::fs::read(&path).unwrap();
+        assert!((0..8).any(|n| written == body(n)), "one of them, whole");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 1, "no temporary is left behind");
     }
 
     #[test]

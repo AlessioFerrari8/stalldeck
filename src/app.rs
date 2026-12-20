@@ -2,7 +2,7 @@
 
 use crate::hub::{self, Hub, HubEvent, View};
 use crate::keys;
-use crate::layout;
+use crate::layout::{self, SavedPane};
 use crate::model::Status;
 use crate::platform;
 use crate::pty::Kind;
@@ -210,12 +210,30 @@ impl Deck {
     /// A relative `cwd` is taken from the folder the deck was started in and kept absolute, so
     /// a saved layout opens the same folders wherever it is restored from.
     pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Result<()> {
-        let joined = self.launch_cwd.join(cwd);
-        let cwd = std::path::absolute(&joined).unwrap_or(joined);
+        let cwd = self.in_launch_cwd(cwd);
         let added = self.hub.add_pane_with_args(kind, &cwd, args, self.pane_size);
         self.apply_events();
         self.focus_pane(added?);
         Ok(())
+    }
+
+    /// Opens a pane of the layout named `layout` again (see `Hub::prepare_saved`), and focuses it.
+    pub fn add_saved_pane(&mut self, layout: &str, saved: &SavedPane, resume: bool) -> Result<()> {
+        let saved = SavedPane {
+            cwd: self.in_launch_cwd(&saved.cwd),
+            ..saved.clone()
+        };
+        let started = self.hub.prepare_saved(layout, &saved, resume, self.pane_size)?.spawn();
+        let added = self.hub.insert(started).0;
+        self.apply_events();
+        self.focus_pane(added?);
+        Ok(())
+    }
+
+    /// `dir` made absolute, from the folder the deck was started in.
+    fn in_launch_cwd(&self, dir: &Path) -> PathBuf {
+        let joined = self.launch_cwd.join(dir);
+        std::path::absolute(&joined).unwrap_or(joined)
     }
 
     pub fn close_focused(&mut self) {
@@ -1041,9 +1059,10 @@ mod tests {
         // Shells stand in for Claude, and the folder is none: nothing starts the real program.
         for pane in &mut d.hub.panes {
             pane.kind = Kind::Claude;
-            pane.last_session = Some("abc".into());
             pane.cwd = "/definitely/not/here".into();
         }
+        d.hub.panes[0].last_session = Some("abc".into());
+        d.hub.absorb(needs_you_update(d.hub.panes[1].id, Utc::now()));
         let old = d.hub.panes[0].id;
         d.on_key(ctrl('b'));
         d.on_key(key('R'));

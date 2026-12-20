@@ -122,68 +122,28 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
     Ok((kind, dir, name))
 }
 
-/// What to start for each pane of `l`: kind, directory, name, and the program's arguments.
-/// Without `resume` every agent starts afresh; with it, an agent that had a session is asked
-/// to continue it. A pane of a kind this stalldeck does not know is left out.
-fn restore_plan(l: &Layout, resume: bool) -> Vec<(Kind, PathBuf, Option<String>, Vec<String>)> {
-    l.panes
-        .iter()
-        .filter_map(|p| {
-            let kind = Kind::parse(&p.kind)?;
-            let args = match (&p.session, resume) {
-                (Some(id), true) => kind.resume_args(Some(id)),
-                _ => Vec::new(),
-            };
-            Some((kind, p.cwd.clone(), p.name.clone(), args))
-        })
-        .collect()
-}
-
 /// Opens the panes of `l` (named `name`) in `deck`, then sets its focus and view. A pane that
 /// cannot start (unknown kind, missing directory, missing program) is skipped and noted in
 /// the alert log; the others still open.
 fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
-    for (i, p) in l.panes.iter().enumerate() {
-        if Kind::parse(&p.kind).is_none() {
-            deck.hub.alert(
-                None,
-                LogLevel::Warn,
-                format!("layout {name}"),
-                format!("pane {} skipped: unknown kind `{}`", i + 1, p.kind),
-            );
-        }
-    }
-    // `restore_plan` keeps the known panes in order: pair them with where they were saved.
-    let known = l
-        .panes
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| Kind::parse(&p.kind).is_some());
     // The saved focus, or the nearest pane before it that did open.
     let mut focus = None;
-    for ((kind, cwd, pane_name, args), (at, saved)) in restore_plan(l, resume).into_iter().zip(known) {
-        // Two panes may have been saved with one session: only the first resumes it.
-        let free = match &saved.session {
-            Some(session) if resume => deck.hub.check_resume(kind, session),
-            _ => Ok(()),
-        };
-        match free.and_then(|()| deck.add_pane_with_args(kind, &cwd, &args)) {
+    for (at, saved) in l.panes.iter().enumerate() {
+        match deck.add_saved_pane(name, saved, resume) {
             Ok(()) => {
-                if let Some(p) = deck.hub.panes.last_mut() {
-                    p.name = pane_name;
-                    // Kept even without --resume, so R can still continue it later.
-                    p.last_session = saved.session.clone();
-                }
                 if at <= l.focus || focus.is_none() {
-                    focus = Some(deck.hub.panes.len() - 1);
+                    focus = Some(deck.focus);
                 }
             }
-            Err(e) => deck.hub.alert(
-                None,
-                LogLevel::Warn,
-                format!("layout {name}"),
-                format!("{} skipped: {e:#}", kind.label()),
-            ),
+            Err(e) => {
+                let pane = Kind::parse(&saved.kind).map_or(format!("pane {}", at + 1), |k| k.label().into());
+                deck.hub.alert(
+                    None,
+                    LogLevel::Warn,
+                    format!("layout {name}"),
+                    format!("{pane} skipped: {e:#}"),
+                );
+            }
         }
     }
     deck.apply_events();
@@ -515,32 +475,6 @@ mod tests {
         assert!(parse_spec("vim=x", cwd).is_err());
     }
 
-    #[test]
-    fn a_layout_is_restored_fresh_unless_resumed() {
-        let pane = |kind: &str, session: Option<&str>| layout::SavedPane {
-            kind: kind.into(),
-            cwd: "/work".into(),
-            name: Some("n".into()),
-            session: session.map(String::from),
-        };
-        let l = Layout {
-            version: layout::VERSION,
-            panes: vec![pane("claude", Some("abc")), pane("foo", None), pane("shell", None)],
-            focus: 0,
-            grid: false,
-            sidebar: true,
-        };
-        let fresh = restore_plan(&l, false);
-        assert_eq!(fresh.len(), 2, "the unknown kind is left out");
-        assert!(fresh.iter().all(|p| p.3.is_empty()), "{fresh:?}");
-        assert_eq!(fresh[0].0, Kind::Claude);
-        assert_eq!(fresh[1].0, Kind::Shell);
-        assert_eq!(fresh[0].2.as_deref(), Some("n"));
-        let resumed = restore_plan(&l, true);
-        assert_eq!(resumed[0].3, ["--resume", "abc"]);
-        assert!(resumed[1].3.is_empty(), "a shell has nothing to resume");
-    }
-
     fn deck() -> Deck {
         let dirty = Arc::new(AtomicBool::new(false));
         let stats = stats::start(
@@ -586,35 +520,6 @@ mod tests {
         assert_eq!(d.hub.log.len(), 2, "one entry per skipped pane");
         assert!(d.hub.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
         assert!(d.hub.log.iter().any(|e| e.body.contains("/definitely/not/here")));
-    }
-
-    #[test]
-    fn a_session_is_resumed_by_one_pane() {
-        // Its folder is none: whatever happens here, nothing starts the real program.
-        let l = Layout {
-            version: layout::VERSION,
-            panes: vec![layout::SavedPane {
-                kind: "claude".into(),
-                cwd: "/definitely/not/here".into(),
-                name: None,
-                session: Some("abc".into()),
-            }],
-            focus: 0,
-            grid: false,
-            sidebar: true,
-        };
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        // A shell stands in for a Claude that has the session open.
-        d.hub.panes[0].kind = Kind::Claude;
-        d.hub.panes[0].last_session = Some("abc".into());
-        restore(&mut d, "work", &l, true);
-        assert_eq!(d.hub.panes.len(), 1);
-        let said = |d: &Deck| d.hub.log_entry(0).unwrap().body.clone();
-        assert_eq!(said(&d), "claude skipped: its session is open in pane 1");
-        restore(&mut d, "work", &l, false);
-        let fresh = said(&d);
-        assert!(fresh.ends_with("is not a directory"), "it asks for no session: {fresh}");
     }
 
     #[test]

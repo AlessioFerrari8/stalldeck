@@ -1,7 +1,8 @@
 #![cfg(unix)]
 //! The deck launches Claude with the limits tap (spec §6.5.5): the real binary on a pty, a
 //! fake `claude` first on the `PATH` of that child only, which writes down its arguments and
-//! exits. No Windows twin: the tap is off there until Task 2W.7, whose own test covers it.
+//! exits. No Windows twin: the tap is off there until Task 2W.7, whose own test covers it. The
+//! panes of a layout are started the same way, since only here can their arguments be seen.
 
 mod common;
 
@@ -69,9 +70,8 @@ impl Scene {
         self.base.path().join(name)
     }
 
-    /// Starts the deck with one Claude pane, `home` as `--home`, and waits for the fake's
-    /// arguments. The screen so far comes back too.
-    fn launch(&self, home: &Path) -> (Deck, Vec<String>, Screen) {
+    /// Starts the deck with `args`, and `home` as `--home`.
+    fn start(&self, home: &Path, args: &[&str]) -> (Deck, Screen) {
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -83,7 +83,7 @@ impl Scene {
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
         cmd.args(["--no-notify", "--no-bell", "--home"]);
         cmd.arg(home);
-        cmd.arg("claude");
+        cmd.args(args);
         cmd.cwd(self.path("work"));
         cmd.env("TERM", "xterm-256color");
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -114,6 +114,13 @@ impl Scene {
                 sink.0.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
+        (deck, screen)
+    }
+
+    /// Starts the deck with one Claude pane, `home` as `--home`, and waits for the fake's
+    /// arguments. The screen so far comes back too.
+    fn launch(&self, home: &Path) -> (Deck, Vec<String>, Screen) {
+        let (deck, screen) = self.start(home, &["claude"]);
         let args_file = self.path("args");
         wait_for("the fake claude to start", || args_file.exists());
         let args = std::fs::read_to_string(&args_file).unwrap();
@@ -175,4 +182,38 @@ fn a_user_status_line_is_left_alone() {
     drop(deck);
     assert!(args.is_empty(), "{args:?}");
     assert!(!scene.path("run/stalldeck/limits/claude-settings.json").exists());
+}
+
+#[test]
+fn a_layout_resumes_one_session_in_one_pane() {
+    let scene = Scene::new("tap-launch-layout");
+    // One that stays, as Claude does, and writes to a file of its own.
+    let seen = scene.path("seen");
+    private_dir(&seen);
+    let body = format!(
+        "#!/bin/sh\necho \"$3 $4\" > '{0}/.'$$\nmv '{0}/.'$$ '{0}/'$$\nread line\n",
+        seen.display()
+    );
+    std::fs::write(scene.path("bin/claude"), body).unwrap();
+    let layouts = scene.path("config/stalldeck/layouts");
+    std::fs::create_dir_all(&layouts).unwrap();
+    let pane = serde_json::json!({ "kind": "claude", "cwd": scene.path("work"), "name": null, "session": "abc" });
+    let layout = serde_json::json!({ "version": 1, "panes": [pane, pane], "focus": 0, "grid": false, "sidebar": true });
+    std::fs::write(layouts.join("work.json"), layout.to_string()).unwrap();
+
+    let (deck, screen) = scene.start(Path::new("/nonexistent"), &["--layout", "work", "--resume"]);
+    // What each one got after `--settings <file>`.
+    let mut args = Vec::new();
+    wait_for("both panes to start", || {
+        let files = std::fs::read_dir(&seen).unwrap().map(|f| f.unwrap());
+        args = files
+            .filter(|f| !f.file_name().to_string_lossy().starts_with('.'))
+            .map(|f| std::fs::read_to_string(f.path()).unwrap().trim().to_string())
+            .collect();
+        args.len() == 2
+    });
+    args.sort();
+    assert_eq!(args, ["", "--resume abc"]);
+    wait_for("the alert", || screen.shows("started fresh"));
+    drop(deck);
 }

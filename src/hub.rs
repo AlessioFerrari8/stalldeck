@@ -8,9 +8,9 @@
 //! 1. Every lock goes through [`lock_hub`], which recovers a poisoned one.
 //! 2. The order is the `Hub`, then a pane's emulator. A pane's reader thread never takes the `Hub`.
 //! 3. Nothing slow runs under the lock. A pane starts in three steps, of which only the first and
-//!    the last need it: [`Hub::prepare`] (or [`Hub::prepare_restart`]), [`Launch::spawn`],
-//!    [`Hub::insert`]. A pane that goes is handed out, since ending its program takes a while, and
-//!    so is a layout to save ([`Hub::snapshot`]).
+//!    the last need it: [`Hub::prepare`] (or [`Hub::prepare_restart`], [`Hub::prepare_saved`]),
+//!    [`Launch::spawn`], [`Hub::insert`]. A pane that goes is handed out, since ending its program
+//!    takes a while, and so is a layout to save ([`Hub::snapshot`]).
 //!
 //! A guard made in the middle of a statement lives until the end of it, so
 //! `drop(lock_hub(&hub).close(id))` still drops the pane under the lock. Take the pane out with a
@@ -28,7 +28,7 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest name a pane can be given.
@@ -114,14 +114,26 @@ pub struct View {
     pub sidebar: bool,
 }
 
-/// A program about to start in a pane: all it takes, copied out of the Hub.
+/// What the Hub keeps in sight of a launch until its pane is in: without it, two clients could
+/// restart one pane or resume one session at the same time.
+struct Start {
+    kind: Kind,
+    /// The session the program is asked to continue.
+    resumes: Option<String>,
+    /// The pane whose place it takes, for a restart.
+    replaces: Option<u64>,
+}
+
+/// A program about to start in a pane: all it takes, copied out of the Hub. Dropped at any point,
+/// it counts as under way no more.
 pub struct Launch {
-    /// The name the pane gets. Set it before `spawn`, so that the pane has it from the start.
+    /// The name the pane gets. Set it before `spawn`, so that the pane has it from the start. A
+    /// restarted pane takes the one the old pane has when it goes in.
     pub name: Option<String>,
     /// The session a later resume asks for, until the pane is linked to one. As `name`.
     pub last_session: Option<String>,
+    start: Arc<Start>,
     id: u64,
-    kind: Kind,
     program: String,
     cwd: PathBuf,
     args: Vec<String>,
@@ -129,8 +141,13 @@ pub struct Launch {
     history: usize,
     tap: TapSetup,
     dirty: Arc<AtomicBool>,
-    /// The pane whose place it takes, for a restart.
-    replaces: Option<u64>,
+    alert: Option<StartAlert>,
+}
+
+/// An alert to raise once the pane is in.
+struct StartAlert {
+    title: String,
+    body: String,
 }
 
 /// What came of a [`Launch`], for [`Hub::insert`].
@@ -138,27 +155,29 @@ pub struct Started {
     pane: Result<Pane>,
     /// Why the limits tap was left out, to be told whether or not the program started.
     note: Option<String>,
-    replaces: Option<u64>,
+    alert: Option<StartAlert>,
+    /// After `pane`: a program thrown away is ended before its session counts as free.
+    start: Arc<Start>,
 }
 
 impl Launch {
     /// Starts the program. Takes a while, and reads and writes files: not for a thread that holds
     /// the Hub's lock.
     pub fn spawn(self) -> Started {
-        let replaces = self.replaces;
         // Without this the program would start in the user's home instead.
         if !self.cwd.is_dir() {
             return Started {
                 pane: Err(anyhow!("{} is not a directory", self.cwd.display())),
                 note: None,
-                replaces,
+                alert: None,
+                start: self.start,
             };
         }
         let Plan { args, note } = self.plan();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let pane = Pane::spawn_command(
             self.id,
-            self.kind,
+            self.start.kind,
             self.program,
             &args,
             &self.cwd,
@@ -169,15 +188,21 @@ impl Launch {
         let pane = pane.map(|mut pane| {
             pane.name = self.name;
             pane.last_session = self.last_session;
+            pane.resumed = self.start.resumes.clone();
             pane
         });
-        Started { pane, note, replaces }
+        Started {
+            pane,
+            note,
+            alert: self.alert,
+            start: self.start,
+        }
     }
 
     /// The arguments the program starts with: a Claude pane gets the limits tap first (spec
     /// §6.5.5), or a reason why not.
     fn plan(&self) -> Plan {
-        launch::plan(&self.tap, self.kind, &self.cwd, &self.args)
+        launch::plan(&self.tap, self.start.kind, &self.cwd, &self.args)
     }
 }
 
@@ -234,6 +259,9 @@ pub struct Hub {
     stats: Stats,
     dirty: Arc<AtomicBool>,
     next_id: u64,
+    /// The launches prepared so far that may still be under way. Each owns its `Start`, so one
+    /// that ends in any way, a panic of the thread that carries it included, is gone from here.
+    starts: Vec<Weak<Start>>,
 }
 
 impl Hub {
@@ -259,6 +287,7 @@ impl Hub {
             stats,
             dirty,
             next_id: 1,
+            starts: Vec::new(),
         }
     }
 
@@ -311,93 +340,174 @@ impl Hub {
         }
     }
 
-    /// The first step of a new pane, which starts `kind`'s program with `args` (like
-    /// `Kind::resume_args`) in `cwd`. The folder has to be absolute: a relative one would be taken
-    /// from the daemon's own, which means nothing to a client.
+    /// The first step of a new pane, which starts `kind`'s program with `args` in `cwd`. The folder
+    /// has to be absolute: a relative one would be taken from the daemon's own, which means nothing
+    /// to a client. A session named in `args` is not looked at (see `check_resume`).
     pub fn prepare(&mut self, kind: Kind, cwd: &Path, args: &[String], size: (u16, u16)) -> Result<Launch> {
-        if !cwd.is_absolute() {
-            bail!("{} is not an absolute path", cwd.display());
-        }
-        Ok(self.launch(kind, cwd.to_path_buf(), args.to_vec(), size))
+        let start = Start {
+            kind,
+            resumes: None,
+            replaces: None,
+        };
+        self.launch(start, cwd, args.to_vec(), size)
     }
 
     /// The first step of starting the program of pane `id` again in the same slot, kind and
     /// directory, under a new id; its name and last session stay. With `resume` the agent is
     /// asked to continue that session. Only a pane whose program has exited restarts: ending one
-    /// that runs is `close`, never a side effect.
+    /// that runs is `close`, never a side effect. And only one restart of a pane is under way at a
+    /// time.
     pub fn prepare_restart(&mut self, id: u64, resume: bool, size: (u16, u16)) -> Result<Launch> {
         let old = self.pane(id).context(GONE)?;
         if !old.exited() {
             bail!("that pane is still running");
         }
-        let (kind, cwd, name, last_session) = (old.kind, old.cwd.clone(), old.name.clone(), old.last_session.clone());
+        if self.under_way().any(|s| s.replaces == Some(id)) {
+            bail!("that pane is starting already");
+        }
+        let (kind, cwd) = (old.kind, old.cwd.clone());
+        let resumes = old.last_session.clone().filter(|_| resume);
+        if let Some(session) = &resumes {
+            self.check_resume(kind, session)?;
+        }
         let args = if resume {
-            if let Some(session) = &last_session {
-                self.check_resume(kind, session)?;
-            }
-            kind.resume_args(last_session.as_deref())
+            kind.resume_args(resumes.as_deref())
         } else {
             Vec::new()
         };
-        Ok(Launch {
-            name,
-            last_session,
+        let start = Start {
+            kind,
+            resumes,
             replaces: Some(id),
-            ..self.launch(kind, cwd, args, size)
+        };
+        self.launch(start, &cwd, args, size)
+    }
+
+    /// The first step of opening a pane of the layout named `layout` again. With `resume` an agent
+    /// that had a session is asked to continue it; when that session is open already the pane starts
+    /// fresh, and `insert` raises an alert that says so. Left out instead, it would be missing from
+    /// the next layout that is saved.
+    pub fn prepare_saved(&mut self, layout: &str, saved: &SavedPane, resume: bool, size: (u16, u16)) -> Result<Launch> {
+        let kind = Kind::parse(&saved.kind).with_context(|| format!("unknown kind `{}`", saved.kind))?;
+        let mut resumes = saved.session.clone().filter(|_| resume);
+        let mut alert = None;
+        if let Some(Err(open)) = resumes.as_deref().map(|s| self.check_resume(kind, s)) {
+            resumes = None;
+            alert = Some(StartAlert {
+                title: format!("layout {layout}"),
+                body: format!("{} started fresh: {open}", kind.label()),
+            });
+        }
+        let args = match &resumes {
+            Some(session) => kind.resume_args(Some(session)),
+            None => Vec::new(),
+        };
+        let start = Start {
+            kind,
+            resumes,
+            replaces: None,
+        };
+        Ok(Launch {
+            name: saved.name.clone(),
+            // Kept even when it starts fresh, so that `R` can still continue it later.
+            last_session: saved.session.clone(),
+            alert,
+            ..self.launch(start, &saved.cwd, args, size)?
         })
     }
 
-    fn launch(&mut self, kind: Kind, cwd: PathBuf, args: Vec<String>, size: (u16, u16)) -> Launch {
+    fn launch(&mut self, start: Start, cwd: &Path, args: Vec<String>, size: (u16, u16)) -> Result<Launch> {
+        if !cwd.is_absolute() {
+            bail!("{} is not an absolute path", cwd.display());
+        }
         let id = self.next_id;
         self.next_id += 1;
-        Launch {
+        let start = Arc::new(start);
+        self.starts.retain(|s| s.strong_count() > 0);
+        self.starts.push(Arc::downgrade(&start));
+        Ok(Launch {
             name: None,
             last_session: None,
             id,
-            kind,
-            program: kind.program(),
-            cwd,
+            program: start.kind.program(),
+            start,
+            cwd: cwd.to_path_buf(),
             args,
             size,
             history: self.history,
             tap: self.tap.clone(),
             dirty: self.dirty.clone(),
-            replaces: None,
-        }
+            alert: None,
+        })
     }
 
-    /// Refuses a session that a running pane of `kind` already has: it is never resumed a second
-    /// time (spec §4.1). A shell has no session.
-    pub fn check_resume(&self, kind: Kind, session: &str) -> Result<()> {
-        let has = |p: &Pane| p.kind == kind && !p.exited() && p.last_session.as_deref() == Some(session);
-        match self.panes.iter().position(has) {
-            Some(i) if kind.agent().is_some() => bail!("its session is open in pane {}", i + 1),
-            _ => Ok(()),
+    /// The launches that are neither in a pane yet nor dropped.
+    fn under_way(&self) -> impl Iterator<Item = Arc<Start>> {
+        self.starts.iter().filter_map(Weak::upgrade)
+    }
+
+    /// Refuses a session that a running pane of `kind` has open, or that one about to start is
+    /// asked to continue: it is never resumed a second time (spec §4.1). A shell has no session.
+    ///
+    /// A resume without an id (`--continue`, `resume --last`) takes whatever session is the latest,
+    /// which cannot be compared with what is open, so it is never refused. Gemini only resumes its
+    /// latest one: it is taken to be the one the pane had.
+    fn check_resume(&self, kind: Kind, session: &str) -> Result<()> {
+        if kind.agent().is_none() {
+            return Ok(());
         }
+        let has = |p: &Pane| p.kind == kind && self.open_session(p) == Some(session);
+        if let Some(i) = self.panes.iter().position(has) {
+            bail!("its session is open in pane {}", i + 1);
+        }
+        let resumes = |s: Arc<Start>| s.kind == kind && s.resumes.as_deref() == Some(session);
+        if self.under_way().any(resumes) {
+            bail!("its session is being opened in another pane");
+        }
+        Ok(())
+    }
+
+    /// The session `pane` has open while it runs: the one the last poll links it to, else the one it
+    /// was started on. Its `last_session` does not tell: a pane started fresh keeps it too.
+    fn open_session<'a>(&'a self, pane: &'a Pane) -> Option<&'a str> {
+        if pane.exited() {
+            return None;
+        }
+        let linked = self.session(pane).map(|s| s.id.as_str());
+        linked.or(pane.resumed.as_deref())
     }
 
     /// The last step of a new or restarted pane: its id, or why there is none, and the pane this
     /// leaves over, for the caller to drop without the lock. That is the one restarted, or the new
-    /// one when the old was closed meanwhile.
+    /// one when the old was closed meanwhile. A restarted pane gets the name and the last session
+    /// its old one has now: either may have changed while the program was starting.
     #[must_use = "the pane left over is to be dropped without the lock"]
     pub fn insert(&mut self, started: Started) -> (Result<u64>, Option<Pane>) {
         if let Some(note) = started.note {
             self.limits_note(note);
         }
-        let pane = match started.pane {
+        let mut pane = match started.pane {
             Ok(pane) => pane,
             Err(e) => return (Err(e), None),
         };
         let id = pane.id;
-        let out = match started.replaces.map(|old| self.position(old)) {
+        let out = match started.start.replaces.map(|old| self.position(old)) {
             None => {
                 self.panes.push(pane);
                 None
             }
-            Some(Some(i)) => Some(std::mem::replace(&mut self.panes[i], pane)),
+            Some(Some(i)) => {
+                let old = &mut self.panes[i];
+                pane.name = old.name.clone();
+                pane.last_session = old.last_session.clone();
+                Some(std::mem::replace(old, pane))
+            }
             Some(None) => return (Err(anyhow!(GONE)), Some(pane)),
         };
         self.panes_changed();
+        if let Some(StartAlert { title, body }) = started.alert {
+            self.alert(Some(id), LogLevel::Warn, title, body);
+        }
         (Ok(id), out)
     }
 
@@ -578,6 +688,7 @@ impl Hub {
             let pane = &mut self.panes[i];
             relinked |= pane.last_session.as_ref() != Some(&s.id);
             pane.last_session = Some(s.id.clone());
+            pane.resumed = pane.resumed.take().filter(|r| *r == s.id);
             let first_seen = self.ledger.get(&s.key).map_or(at, |e| e.first_seen);
             self.ledger.insert(
                 s.key.clone(),
@@ -1027,7 +1138,7 @@ mod tests {
         let mut h = hub_with_an_exited_shell(&other);
         h.panes[0].last_session = Some("abc".into());
         // Whatever the other one has: a shell has no session to share.
-        h.panes[1].last_session = Some("abc".into());
+        h.panes[1].resumed = Some("abc".into());
         let old = h.panes[0].id;
         h.respawn(old, true, SIZE).unwrap();
         assert_ne!(h.panes[0].id, old);
@@ -1083,6 +1194,31 @@ mod tests {
         assert_eq!(h.panes[0].cwd, other.path());
     }
 
+    /// Starts `launch` with the test shell in the place of an agent: nothing here starts a real one.
+    fn stand_in(mut launch: Launch) -> Started {
+        launch.program = testing::shell().into();
+        launch.args.clear();
+        launch.spawn()
+    }
+
+    /// Ends the program of pane `i`.
+    fn end(h: &mut Hub, i: usize) {
+        h.panes[i].kill();
+        wait_until("the program to end", || h.panes[i].exited());
+    }
+
+    /// Two Claude panes that both had session `abc`, and whose programs have exited.
+    fn two_exited_with_one_session() -> Hub {
+        let mut h = hub();
+        for i in 0..2 {
+            add(&mut h, &std::env::temp_dir());
+            h.panes[i].kind = Kind::Claude;
+            h.panes[i].last_session = Some("abc".into());
+        }
+        stop(&mut h);
+        h
+    }
+
     #[test]
     fn a_session_a_live_pane_has_is_never_resumed_twice() {
         let other = TempDir::new("other");
@@ -1090,9 +1226,10 @@ mod tests {
         // Shells stand in for Claude: nothing here starts the real program.
         for pane in &mut h.panes {
             pane.kind = Kind::Claude;
-            pane.last_session = Some("abc".into());
         }
-        let id = h.panes[0].id;
+        let (id, running) = (h.panes[0].id, h.panes[1].id);
+        h.panes[0].last_session = Some("abc".into());
+        h.absorb(needs_you_update(running, Utc::now()));
         assert_eq!(
             error(h.prepare_restart(id, true, SIZE)),
             "its session is open in pane 2"
@@ -1101,14 +1238,227 @@ mod tests {
             h.prepare_restart(id, false, SIZE).is_ok(),
             "a fresh start asks for none"
         );
-        h.panes[1].last_session = Some("def".into());
+        h.panes[0].kind = Kind::Codex;
+        assert!(h.prepare_restart(id, true, SIZE).is_ok(), "another agent's");
+        h.panes[0].kind = Kind::Claude;
+        h.absorb(costed_update(running, 1.0));
         assert!(h.prepare_restart(id, true, SIZE).is_ok(), "another session");
-        h.panes[1].last_session = Some("abc".into());
+        h.absorb(needs_you_update(running, Utc::now()));
         stop(&mut h);
         assert!(
             h.prepare_restart(id, true, SIZE).is_ok(),
             "a pane that ended has none open"
         );
+    }
+
+    /// A pane of a layout, in the system's temporary folder.
+    fn saved(kind: &str, session: Option<&str>) -> SavedPane {
+        SavedPane {
+            kind: kind.into(),
+            cwd: std::env::temp_dir(),
+            name: Some("n".into()),
+            session: session.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_layout_is_restored_fresh_unless_resumed() {
+        let panes = [saved("claude", Some("abc")), saved("foo", None), saved("shell", None)];
+        let mut h = hub();
+        let mut plan = |resume| -> Vec<Launch> {
+            let launches = panes.iter().map(|p| h.prepare_saved("work", p, resume, SIZE));
+            launches.filter_map(Result::ok).collect()
+        };
+        let fresh = plan(false);
+        assert_eq!(fresh.len(), 2, "the unknown kind is left out");
+        assert!(fresh.iter().all(|l| l.args.is_empty()));
+        assert_eq!(fresh[0].start.kind, Kind::Claude);
+        assert_eq!(fresh[1].start.kind, Kind::Shell);
+        assert_eq!(fresh[0].name.as_deref(), Some("n"));
+        let resumed = plan(true);
+        assert_eq!(resumed[0].args, ["--resume", "abc"]);
+        assert!(resumed[1].args.is_empty(), "a shell has nothing to resume");
+        assert_eq!(
+            error(h.prepare_saved("work", &panes[1], false, SIZE)),
+            "unknown kind `foo`"
+        );
+    }
+
+    #[test]
+    fn a_saved_agent_without_a_session_starts_fresh() {
+        let launch = hub().prepare_saved("work", &saved("claude", None), true, SIZE).unwrap();
+        assert!(
+            launch.args.is_empty(),
+            "not the latest one of its folder: {:?}",
+            launch.args
+        );
+    }
+
+    #[test]
+    fn a_pane_started_fresh_does_not_hold_its_old_session() {
+        let mut h = hub();
+        for _ in 0..2 {
+            let launch = h.prepare_saved("work", &saved("claude", Some("abc")), false, SIZE);
+            h.insert(stand_in(launch.unwrap())).0.unwrap();
+        }
+        end(&mut h, 0);
+        let first = h.panes[0].id;
+        assert!(h.prepare_restart(first, true, SIZE).is_ok(), "opened without a resume");
+        end(&mut h, 1);
+        let launch = h.prepare_restart(h.panes[1].id, false, SIZE).unwrap();
+        h.insert(stand_in(launch)).0.unwrap();
+        assert_eq!(h.panes[1].last_session.as_deref(), Some("abc"));
+        assert!(h.prepare_restart(first, true, SIZE).is_ok(), "restarted without one");
+    }
+
+    #[test]
+    fn a_layout_with_one_session_twice_opens_both_panes() {
+        let mut h = hub();
+        let pane = saved("claude", Some("abc"));
+        let first = h.prepare_saved("work", &pane, true, SIZE).unwrap();
+        assert_eq!(first.args, ["--resume", "abc"]);
+        h.insert(stand_in(first)).0.unwrap();
+        assert!(h.log.is_empty(), "{:?}", h.log);
+        let second = h.prepare_saved("work", &pane, true, SIZE).unwrap();
+        assert!(second.args.is_empty(), "fresh: {:?}", second.args);
+        assert!(h.log.is_empty(), "not told before it has started");
+        let id = h.insert(stand_in(second)).0.unwrap();
+
+        let entry = h.log_entry(0).expect("an alert");
+        assert_eq!((entry.pane, entry.title.as_str()), (Some(id), "layout work"));
+        assert_eq!(entry.body, "claude started fresh: its session is open in pane 1");
+        assert_eq!(h.log.len(), 1);
+        let view = View {
+            focus: None,
+            grid: false,
+            sidebar: true,
+        };
+        assert_eq!(
+            h.snapshot(view).panes,
+            [pane.clone(), pane],
+            "the next save forgets neither"
+        );
+        end(&mut h, 1);
+        assert!(
+            h.prepare_restart(id, true, SIZE).is_err(),
+            "`R` asks for that session and for nothing else"
+        );
+    }
+
+    #[test]
+    fn a_resumed_pane_holds_its_session_before_the_first_poll() {
+        let mut h = two_exited_with_one_session();
+        let (first, second) = (h.panes[0].id, h.panes[1].id);
+        let launch = h.prepare_restart(first, true, SIZE).unwrap();
+        h.insert(stand_in(launch)).0.unwrap();
+        let refused = "its session is open in pane 1";
+        assert_eq!(error(h.prepare_restart(second, true, SIZE)), refused);
+        // A poll that finds no session for it says nothing about the one it resumed.
+        h.absorb(empty_update(vec![]));
+        assert_eq!(error(h.prepare_restart(second, true, SIZE)), refused);
+    }
+
+    #[test]
+    fn a_pane_linked_to_another_session_lets_the_old_one_go() {
+        let mut h = two_exited_with_one_session();
+        let (first, second) = (h.panes[0].id, h.panes[1].id);
+        let launch = h.prepare_restart(first, true, SIZE).unwrap();
+        let first = h.insert(stand_in(launch)).0.unwrap();
+        h.absorb(needs_you_update(first, Utc::now()));
+        assert!(
+            h.prepare_restart(second, true, SIZE).is_err(),
+            "still the one it resumed"
+        );
+        h.absorb(costed_update(first, 1.0));
+        assert!(h.prepare_restart(second, true, SIZE).is_ok());
+        h.absorb(empty_update(vec![]));
+        assert!(h.prepare_restart(second, true, SIZE).is_ok(), "it does not come back");
+    }
+
+    #[test]
+    fn a_pane_is_restarted_once_at_a_time() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        let id = h.panes[0].id;
+        let launch = h.prepare_restart(id, false, SIZE).unwrap();
+        assert_eq!(
+            error(h.prepare_restart(id, true, SIZE)),
+            "that pane is starting already"
+        );
+        let _another = h.prepare(Kind::Shell, other.path(), &[], SIZE).unwrap();
+        let started = launch.spawn();
+        assert_eq!(
+            error(h.prepare_restart(id, false, SIZE)),
+            "that pane is starting already"
+        );
+        let id = h.insert(started).0.unwrap();
+        end(&mut h, 0);
+        assert!(h.prepare_restart(id, false, SIZE).is_ok(), "the one that was started");
+    }
+
+    #[test]
+    fn a_session_under_way_is_not_resumed_again() {
+        let mut h = two_exited_with_one_session();
+        let (first, second) = (h.panes[0].id, h.panes[1].id);
+        let fresh = h.prepare_restart(first, false, SIZE).unwrap();
+        assert!(
+            h.prepare_restart(second, true, SIZE).is_ok(),
+            "a fresh start opens another session"
+        );
+        drop(fresh);
+        let launch = h.prepare_restart(first, true, SIZE).unwrap();
+        let refused = "its session is being opened in another pane";
+        assert_eq!(error(h.prepare_restart(second, true, SIZE)), refused);
+        h.panes[1].kind = Kind::Codex;
+        assert!(h.prepare_restart(second, true, SIZE).is_ok(), "another agent's");
+        h.panes[1].kind = Kind::Claude;
+        let started = stand_in(launch);
+        assert_eq!(error(h.prepare_restart(second, true, SIZE)), refused);
+        h.insert(started).0.unwrap();
+        assert_eq!(
+            error(h.prepare_restart(second, true, SIZE)),
+            "its session is open in pane 1"
+        );
+    }
+
+    #[test]
+    fn a_launch_that_is_dropped_frees_its_pane() {
+        let mut h = two_exited_with_one_session();
+        let (first, second) = (h.panes[0].id, h.panes[1].id);
+        let launch = |h: &mut Hub| {
+            let launch = h.prepare_restart(first, true, SIZE).expect("the pane is free");
+            assert!(h.prepare_restart(first, false, SIZE).is_err(), "it is starting");
+            assert!(h.prepare_restart(second, true, SIZE).is_err(), "so is its session");
+            launch
+        };
+        drop(launch(&mut h));
+        drop(stand_in(launch(&mut h)));
+        let carried = launch(&mut h);
+        let carrier = std::thread::spawn(move || {
+            let _carried = carried;
+            panic!("while starting a pane");
+        });
+        assert!(carrier.join().is_err());
+        let mut fails = launch(&mut h);
+        fails.program = "/no/such/program".into();
+        assert!(h.insert(fails.spawn()).0.is_err());
+        drop(launch(&mut h));
+        assert!(h.prepare_restart(second, true, SIZE).is_ok());
+        assert_eq!(h.starts.len(), 1, "those that ended do not pile up");
+    }
+
+    #[test]
+    fn a_rename_during_a_restart_is_kept() {
+        let other = TempDir::new("other");
+        let mut h = hub_with_an_exited_shell(&other);
+        let old = h.panes[0].id;
+        h.rename(old, Some("before")).unwrap();
+        let started = h.prepare_restart(old, false, SIZE).unwrap().spawn();
+        h.rename(old, Some("after")).unwrap();
+        h.panes[0].last_session = Some("abc".into());
+        h.insert(started).0.unwrap();
+        assert_eq!(h.panes[0].name.as_deref(), Some("after"));
+        assert_eq!(h.panes[0].last_session.as_deref(), Some("abc"), "and its session");
     }
 
     #[test]
