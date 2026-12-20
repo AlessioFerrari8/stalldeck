@@ -23,10 +23,11 @@ pub const LOOK_GAP: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(6
 /// What can be told of a pane without its emulator, which may be busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glance {
-    /// The pane's revision (`Pane::rev`), read before the look it is given to: what the program
-    /// changes meanwhile then raises it past this one, and is found by the next look.
+    /// The pane's revision (`Pane::rev`), read before the look it is given to: what changes the
+    /// screen meanwhile then raises it past this one, and is found by the next look.
     pub rev: u64,
-    /// The rows and columns the pane was last given. A resize does not raise the revision.
+    /// The rows and columns the pane was last given. A resize raises the revision too, but only
+    /// once the emulator has the new size.
     pub size: (u16, u16),
     /// Whether another client gave it that size; see [`FrameMsg::others_size`].
     pub others_size: bool,
@@ -726,6 +727,23 @@ mod tests {
         emu.resize(4, 10);
         assert!(client.diff_now(&emu).unwrap().full);
         assert_eq!(client.due(resized), None);
+    }
+
+    #[test]
+    fn a_resize_there_and_back_sends_the_rows_it_cut() {
+        let mut emu = Emulator::new(8, 40, 100);
+        emu.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\x1b[1;1H");
+        let mut client = Client::new();
+        client.diff(&emu).unwrap();
+        // Both between two looks: the size is the one the client has, the rows are not.
+        emu.resize(3, 20);
+        emu.resize(8, 40);
+        client.now += LOOK_GAP;
+        // Each raised the revision, as `Pane::resize` does.
+        assert_eq!(client.due(glance(2, &emu)), Some(client.now));
+        let msg = client.diff_now(&emu).unwrap();
+        assert!(!msg.full);
+        assert_eq!(rows(&msg), [3, 4, 5].map(|y| (y, String::new())));
     }
 
     #[test]

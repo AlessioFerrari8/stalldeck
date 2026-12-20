@@ -607,7 +607,7 @@ impl Hub {
     }
 
     /// Reads the limit messages on the agents' screens (spec §6.5.7). A pane of an agent is
-    /// scanned when its output changed and at least `SCAN_EVERY` after its last scan; its text
+    /// scanned when its screen changed and at least `SCAN_EVERY` after its last scan; its text
     /// is copied out without waiting for its lock (a busy or exited pane waits for the next
     /// round) and matched after the lock is gone. `now` paces the scans, `utc` dates the
     /// readings, and a time without a zone is in `local`. Readings whose window is over go.

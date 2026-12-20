@@ -113,7 +113,8 @@ pub struct Pane {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
-    /// Bumped by the reader thread each time it changes the screen; read without any lock.
+    /// Bumped after each change of the screen, by the reader thread and by `resize`; read without
+    /// any lock.
     rev: Arc<AtomicU64>,
     /// Exit code, kept once the program has been reaped.
     exit: Option<u32>,
@@ -251,6 +252,9 @@ impl Pane {
             });
             emu.resize(rows, cols);
         });
+        // A resize re-wraps and cuts rows, and one back to the old size does not undo it. Bumped
+        // after the change: a look in between then costs one more look, and no change is missed.
+        self.rev.fetch_add(1, Ordering::Release);
     }
 
     pub fn exited(&self) -> bool {
@@ -310,8 +314,8 @@ impl Pane {
         })
     }
 
-    /// The screen's revision, which changes whenever the program's output changes it. Read
-    /// without any lock, so it is cheap to poll.
+    /// The screen's revision, which changes whenever the program's output or a resize changes
+    /// it. Read without any lock, so it is cheap to poll.
     pub fn rev(&self) -> u64 {
         self.rev.load(Ordering::Acquire)
     }
@@ -872,6 +876,25 @@ mod tests {
         let before = pane.rev();
         wait_for(&mut pane, "rev-mark");
         assert_ne!(pane.rev(), before);
+        pane.kill();
+    }
+
+    #[test]
+    fn a_resize_changes_the_revision() {
+        // A program that prints nothing: only the resizes can change the revision.
+        let Some((mut pane, _)) = run("exec sleep 30", None) else {
+            return;
+        };
+        let before = pane.rev();
+        pane.resize(3, 20);
+        let there = pane.rev();
+        assert_ne!(there, before);
+        // Back at the first size the screen is not the one it was: rows were cut meanwhile.
+        pane.resize(10, 40);
+        let back = pane.rev();
+        assert!(back != there && back != before, "{before}, {there}, {back}");
+        pane.resize(10, 40);
+        assert_eq!(pane.rev(), back, "the size it has");
         pane.kill();
     }
 
