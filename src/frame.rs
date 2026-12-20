@@ -3,10 +3,15 @@
 //! The UI draws a [`Frame`] and, from phase 2, the daemon sends frames to its clients, so
 //! neither depends on how the screen was emulated. A row is a list of runs of equal style
 //! rather than a grid of cells: a screen of code is mostly long stretches of one colour.
+//!
+//! Rows are sent as they are, so what `crate::proto` says about changing a message holds for
+//! [`Row`] and everything in it.
+
+use serde::{Deserialize, Serialize};
 
 /// A colour as the program asked for it. `Default` leaves the choice to the outer terminal,
 /// which is what makes a pane follow the user's own theme.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Rgbish {
     #[default]
     Default,
@@ -15,7 +20,7 @@ pub enum Rgbish {
     Rgb(u8, u8, u8),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Underline {
     #[default]
     None,
@@ -28,7 +33,7 @@ pub enum Underline {
 
 /// Text attributes of a run. Inverse and hidden are kept as flags, not applied, so the
 /// drawing side decides how they look.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Attrs {
     pub bold: bool,
     pub dim: bool,
@@ -46,7 +51,7 @@ pub struct Attrs {
 /// - a single cell: a wide character (`wide`, `width == 2`), or a narrow cell that carries
 ///   combining or zero-width characters after its base character (`width == 1`);
 /// - `width` narrow cells holding one character each, so `text` has exactly `width` chars.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub text: String,
     pub fg: Rgbish,
@@ -58,7 +63,7 @@ pub struct Run {
 }
 
 /// One screen line. Its runs cover exactly the frame's `cols` cells.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub runs: Vec<Run>,
 }

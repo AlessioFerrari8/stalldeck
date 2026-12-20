@@ -1,4 +1,4 @@
-//! What the daemon and its clients say to each other, and how it is cut into messages.
+//! How messages are cut out of a stream of bytes.
 //!
 //! A frame is the length of its body as a big-endian `u32`, then the body: one message encoded
 //! with postcard (spec §4.4). The functions here work on any reader and writer, so the local

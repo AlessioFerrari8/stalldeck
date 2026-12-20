@@ -1,9 +1,10 @@
-//! stalldeck's own view of an agent session: the types the deck, the cards, the inspector and
-//! the costs dialog read, and the small formatting helpers they share. Only two modules name
-//! a stalltop type: the stats source, which converts stalltop's values into these (the `From`
-//! impls in `stats.rs`), and the pane matcher (`link.rs`), which reads stalltop's sessions and
-//! process table.
+//! stalldeck's own view of an agent session and of a pane: the types the deck, the cards, the
+//! inspector and the costs dialog read, and the small formatting helpers they share. Only two
+//! modules name a stalltop type: the stats source, which converts stalltop's values into these
+//! (the `From` impls in `stats.rs`), and the pane matcher (`link.rs`), which reads stalltop's
+//! sessions and process table.
 
+use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -163,6 +164,32 @@ impl Session {
             tokens_per_minute: vec![0; 60],
         }
     }
+}
+
+/// A pane without its screen and its program: what the cards, the titles, `ls` and a restart
+/// read. The daemon describes its panes to the clients with these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneState {
+    pub id: u64,
+    pub kind: Kind,
+    pub cwd: PathBuf,
+    /// Name given by the user, shown instead of the project.
+    pub name: Option<String>,
+    /// Window title the program set, or nothing.
+    pub title: String,
+    pub pid: Option<u32>,
+    pub exited: bool,
+    /// Exit code, once the program is gone and has been reaped.
+    pub exit_code: Option<u32>,
+    /// Rows and columns.
+    pub size: (u16, u16),
+    /// Lines of history above the live screen.
+    pub history: u32,
+    /// Id of the agent session last linked to this pane, kept for a resume after it exits.
+    pub last_session: Option<String>,
+    pub spawned_at: DateTime<Utc>,
+    /// The workspace it belongs to, if any.
+    pub workspace: Option<String>,
 }
 
 /// One poll: when it ran and every session it found.

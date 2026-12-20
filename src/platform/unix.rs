@@ -404,10 +404,12 @@ pub fn read_tail_capped(path: &Path, cap: u64) -> io::Result<Option<(Vec<u8>, bo
 /// The system's side of `platform::testing`.
 #[cfg(test)]
 pub(super) mod testing {
+    use std::ffi::OsStr;
     use std::fs::{Permissions, metadata, set_permissions};
     use std::io;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     pub fn shell() -> &'static str {
         "/bin/sh"
@@ -442,6 +444,11 @@ pub(super) mod testing {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// A path that is not UTF-8, as a folder named by a program with another encoding has.
+    pub fn path_not_utf8() -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(b"/work/caf\xe9"))
     }
 
     /// A no-op on Windows.
