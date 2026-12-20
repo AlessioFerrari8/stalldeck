@@ -51,7 +51,7 @@ pub struct Attrs {
 /// - a single cell: a wide character (`wide`, `width == 2`), or a narrow cell that carries
 ///   combining or zero-width characters after its base character (`width == 1`);
 /// - `width` narrow cells holding one character each, so `text` has exactly `width` chars.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Run {
     pub text: String,
     pub fg: Rgbish,
@@ -63,7 +63,7 @@ pub struct Run {
 }
 
 /// One screen line. Its runs cover exactly the frame's `cols` cells.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Row {
     pub runs: Vec<Run>,
 }
