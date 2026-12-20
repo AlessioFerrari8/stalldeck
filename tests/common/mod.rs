@@ -35,9 +35,14 @@ pub struct TempDir(PathBuf);
 impl TempDir {
     /// An empty one, unique to this process and call; `tag` says whose it is.
     pub fn new(tag: &str) -> TempDir {
+        TempDir::new_in(&std::env::temp_dir(), tag)
+    }
+
+    /// As [`TempDir::new`], under `base`.
+    pub fn new_in(base: &Path, tag: &str) -> TempDir {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("stalldeck-{tag}-{}-{n}", std::process::id()));
+        let dir = base.join(format!("stalldeck-{tag}-{}-{n}", std::process::id()));
         // Left over by an earlier process of the same id that did not get to drop it.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).expect("a temporary directory");
@@ -52,5 +57,34 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Where a test's daemon listens: a path no other test has, in a directory of its own that
+/// goes away with it.
+pub struct Endpoint {
+    path: PathBuf,
+    _dir: TempDir,
+}
+
+impl Endpoint {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A free [`Endpoint`] in a private (`0700`) directory. Its path is shorter than 90 bytes, so
+/// that it can be bound on macOS too, whose temporary directory has a long name.
+pub fn endpoint() -> Endpoint {
+    // What is added to the base is at most 38 bytes for a six-digit count.
+    let base = Some(std::env::temp_dir())
+        .filter(|base| base.as_os_str().len() <= 50)
+        .unwrap_or_else(|| "/tmp".into());
+    let dir = TempDir::new_in(&base, "ep");
+    let private = dir.path().join("r");
+    stalldeck::runtime::ensure_dir(&private).expect("a private directory");
+    Endpoint {
+        path: private.join(stalldeck::runtime::SOCKET),
+        _dir: dir,
     }
 }

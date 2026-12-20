@@ -23,6 +23,7 @@ serde_json = "1"
 # Without the default features: they only add `heapless`, whose 0.7 has an open advisory.
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 libc = "0.2"
+interprocess = "2.4"
 unicode-width = "0.2"
 
 # stalltop reads /proc and does not compile on Windows (spec §4.6.8). build.rs turns on

@@ -18,4 +18,5 @@ pub mod pty;
 pub mod runtime;
 pub mod screen;
 pub mod stats;
+pub mod transport;
 pub mod ui;

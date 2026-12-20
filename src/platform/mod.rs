@@ -17,6 +17,28 @@ pub fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// Whether a daemon can listen at `path` as far as its length goes: an error that names the
+/// limit when it is longer than [`SOCKET_PATH_MAX`], or when it is empty, which Linux would take
+/// for a request to make up a name that no file permission protects.
+pub fn check_socket_path(path: &std::path::Path) -> std::io::Result<()> {
+    let len = path.as_os_str().len();
+    let why = match len {
+        0 => "the socket path is empty".to_string(),
+        len if len > SOCKET_PATH_MAX => format!(
+            "socket path {} is {len} bytes, longer than the {SOCKET_PATH_MAX} this system allows",
+            path.display()
+        ),
+        _ => return Ok(()),
+    };
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why))
+}
+
+/// Whether the process at the other end of a connection is let in: only one of the same user.
+/// Credentials that cannot be read mean no (spec §4.2).
+pub fn accept_peer(peer_euid: Option<u32>, my_euid: u32) -> bool {
+    peer_euid == Some(my_euid)
+}
+
 /// A temporary this old is a dead writer's, not a live one's.
 const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -83,6 +105,15 @@ pub mod testing {
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    /// Runs `job` on a thread of its own and hands over what it answers, so that a test waits
+    /// for a blocking call with a limit and fails, not hangs, when the call never returns.
+    pub fn in_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (tell, answer) = mpsc::channel();
+        std::thread::spawn(move || tell.send(job()));
+        answer
+    }
 
     /// A directory under the system's temporary one, removed with what is in it on drop.
     pub struct TempDir(PathBuf);
@@ -90,9 +121,14 @@ pub mod testing {
     impl TempDir {
         /// An empty one, unique to this process and call; `tag` says whose it is.
         pub fn new(tag: &str) -> TempDir {
+            TempDir::new_in(&std::env::temp_dir(), tag)
+        }
+
+        /// As [`TempDir::new`], under `base`.
+        pub fn new_in(base: &Path, tag: &str) -> TempDir {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("stalldeck-{tag}-{}-{n}", std::process::id()));
+            let dir = base.join(format!("stalldeck-{tag}-{}-{n}", std::process::id()));
             // Left over by an earlier process of the same id that did not get to drop it.
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir(&dir).expect("a temporary directory");
@@ -414,6 +450,15 @@ mod tests {
         assert!((0..8).any(|n| written == body(n)), "one of them, whole");
         let left = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(left, 1, "no temporary is left behind");
+    }
+
+    #[test]
+    fn accept_peer_table() {
+        assert!(accept_peer(Some(1000), 1000));
+        assert!(!accept_peer(Some(1001), 1000));
+        // Root is another user too.
+        assert!(!accept_peer(Some(0), 1000));
+        assert!(!accept_peer(None, 1000), "credentials that cannot be read mean no");
     }
 
     #[test]

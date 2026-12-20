@@ -1,6 +1,9 @@
 //! Linux and macOS. macOS keeps the XDG style too.
 
-use super::{Env, Tty};
+use super::{Env, Tty, accept_peer, check_socket_path};
+use interprocess::local_socket::traits::StreamCommon;
+use interprocess::local_socket::{GenericFilePath, Listener, ListenerOptions, Stream, ToFsName};
+use interprocess::os::unix::local_socket::ListenerOptionsExt;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 use std::ffi::OsStr;
@@ -45,10 +48,15 @@ enum System {
     MacOs,
 }
 
+/// The user this process acts as.
+fn my_euid() -> u32 {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// The directory of the daemon's socket (spec §4.2, §4.6.1). Never `None` here.
 pub fn runtime_dir(env: Env) -> Option<PathBuf> {
-    // SAFETY: `geteuid` takes nothing and cannot fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid = my_euid();
     let mut passes = |dir: &Path| check_private_dir(dir, uid).is_ok();
     if cfg!(target_os = "macos") {
         Some(runtime_dir_for(env, System::MacOs, uid, &mut passes, user_cache_dir()))
@@ -136,8 +144,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             ));
         }
     }
-    // SAFETY: `geteuid` takes nothing and cannot fail.
-    check_private_dir(path, unsafe { libc::geteuid() })
+    check_private_dir(path, my_euid())
 }
 
 /// The checks of [`ensure_private_dir`], without creating anything.
@@ -165,6 +172,81 @@ fn check_private_dir(path: &Path, uid: u32) -> io::Result<()> {
         return refuse(format!("its mode is {mode:04o}, not 0700"));
     }
     Ok(())
+}
+
+/// Whether the socket can be given its mode before `bind` makes its file. macOS refuses that,
+/// and gets a `chmod` right after.
+const MODE_BEFORE_BIND: bool = !cfg!(target_os = "macos");
+
+/// Listens at `path`, on a socket only this user can open (`0600`, spec §4.2, §4.6.2).
+///
+/// It never removes a file: whatever is at `path`, a live daemon's socket or the one a dead
+/// daemon left, makes it fail with `AddrInUse`, and dropping the listener leaves its own file
+/// behind. Removing both is up to the daemon, which knows from its pid lock that no other one
+/// is alive (spec §4.3).
+pub fn bind_listener(path: &Path) -> io::Result<Listener> {
+    bind_private(path, MODE_BEFORE_BIND)
+}
+
+fn bind_private(path: &Path, mode_before_bind: bool) -> io::Result<Listener> {
+    check_socket_path(path)?;
+    let bind = || {
+        let name = path.to_fs_name::<GenericFilePath>()?;
+        let options = ListenerOptions::new().name(name).reclaim_name(false);
+        if mode_before_bind {
+            return options.mode(0o600).create_sync();
+        }
+        // Not a umask around `bind`, which the other threads would get too. Until the `chmod`
+        // it is the directory, which is `0700`, that keeps others out.
+        let listener = options.create_sync()?;
+        make_socket_private(path)?;
+        Ok(listener)
+    };
+    bind().map_err(|e| io::Error::new(e.kind(), format!("cannot listen at {}: {e}", path.display())))
+}
+
+/// Gives the socket at `path` the mode `0600` and looks whether it took.
+fn make_socket_private(path: &Path) -> io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
+    if mode != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the socket's mode is {mode:04o}, not 0600"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether connecting to `path` failed with `e` because no daemon listens there, or not yet:
+/// nothing is at the path, or the socket of a daemon that is gone.
+pub fn nobody_listens(path: &Path, e: &io::Error) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    match e.kind() {
+        io::ErrorKind::NotFound => true,
+        // Linux also refuses a file that is not a socket, where no daemon will ever be.
+        io::ErrorKind::ConnectionRefused => match std::fs::metadata(path) {
+            Ok(meta) => meta.file_type().is_socket(),
+            // Removed since, as a daemon that starts does.
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the other end of `stream` is a process of this user (spec §4.2).
+pub fn peer_is_me(stream: &Stream) -> bool {
+    let peer = stream.peer_creds().ok().and_then(|creds| creds.euid());
+    accept_peer(peer, my_euid())
+}
+
+/// Ends the reads and writes on `stream` from another thread: those that are blocked, and every
+/// later one too, so a thread that is between two calls is ended by its next. Reads may first
+/// hand over what had already arrived. It does not end a blocked `accept`.
+pub fn interrupt(stream: &Stream) {
+    let Stream::UdSocket(stream) = stream;
+    // It fails only when the connection is over already.
+    let _ = stream.inner().shutdown(std::net::Shutdown::Both);
 }
 
 /// Why [`config_dir`] found nothing, to finish an error sentence.
@@ -404,6 +486,7 @@ pub fn read_tail_capped(path: &Path, cap: u64) -> io::Result<Option<(Vec<u8>, bo
 /// The system's side of `platform::testing`.
 #[cfg(test)]
 pub(super) mod testing {
+    use crate::platform::testing::TempDir;
     use std::ffi::OsStr;
     use std::fs::{Permissions, metadata, set_permissions};
     use std::io;
@@ -428,6 +511,38 @@ pub(super) mod testing {
     /// As [`script`], for what only bash does. `None` on Windows.
     pub fn bash(script: &str) -> Option<(String, Vec<String>)> {
         Some(run_by("/bin/bash", script))
+    }
+
+    /// Where a test's listener is bound: a path no other test has, in a directory of its own
+    /// that goes away with it.
+    pub struct Endpoint {
+        path: PathBuf,
+        _dir: TempDir,
+    }
+
+    impl Endpoint {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// A free [`Endpoint`] in a private (`0700`) directory. Its path is shorter than 90 bytes,
+    /// so that it can be bound on macOS too, whose temporary directory has a long name.
+    pub fn endpoint() -> Endpoint {
+        endpoint_under(&std::env::temp_dir())
+    }
+
+    /// As [`endpoint`], under `base` unless that is too long.
+    pub(super) fn endpoint_under(base: &Path) -> Endpoint {
+        // What is added to the base is at most 38 bytes for a six-digit count.
+        let short = base.as_os_str().len() <= 50;
+        let dir = TempDir::new_in(if short { base } else { Path::new("/tmp") }, "ep");
+        let private = dir.path().join("r");
+        super::ensure_private_dir(&private).expect("a private directory");
+        Endpoint {
+            path: private.join(crate::runtime::SOCKET),
+            _dir: dir,
+        }
     }
 
     pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
@@ -464,7 +579,10 @@ pub(super) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::testing::{endpoint, endpoint_under, mode_of};
     use super::*;
+    use crate::platform::testing::in_thread;
+    use interprocess::local_socket::traits::{Listener as _, Stream as _};
     use std::io::{Read, Write};
     use std::time::Instant;
 
@@ -654,6 +772,186 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
         let err = ensure_private_dir(&file).unwrap_err().to_string();
         assert!(err.contains(&file.display().to_string()), "{err}");
+    }
+
+    /// How long a call that must return may take on a loaded machine.
+    const SOON: Duration = Duration::from_secs(10);
+
+    /// The file mode of the socket at `path`, which is not followed.
+    fn socket_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::FileTypeExt;
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        assert!(meta.file_type().is_socket());
+        meta.permissions().mode() & 0o7777
+    }
+
+    /// The two ends of a new connection to `listener`, which is at `path`: the one that
+    /// connected, then the one that was accepted.
+    fn connected(listener: &Listener, path: &Path) -> (Stream, Stream) {
+        let client = Stream::connect(path.to_fs_name::<GenericFilePath>().unwrap()).unwrap();
+        (client, listener.accept().unwrap())
+    }
+
+    /// Both ends of a connection whose endpoint is already gone.
+    fn pair() -> (Stream, Stream) {
+        let at = endpoint();
+        connected(&bind_listener(at.path()).unwrap(), at.path())
+    }
+
+    #[test]
+    fn an_endpoint_is_short_and_private() {
+        let long = PathBuf::from(format!("/{}", "t".repeat(60)));
+        for at in [endpoint(), endpoint_under(&long)] {
+            assert!(at.path().as_os_str().len() < 90, "{}", at.path().display());
+            assert!(!at.path().exists());
+            let dir = at.path().parent().unwrap();
+            assert_eq!(mode_of(dir), Some(0o700));
+        }
+        assert_ne!(endpoint().path(), endpoint().path());
+    }
+
+    /// Both ways of making the socket private are compiled on every Unix system, so both are
+    /// checked here, whichever one `bind_listener` picks.
+    #[test]
+    fn socket_is_0600_after_bind() {
+        type Bind = fn(&Path) -> io::Result<Listener>;
+        let ways: [(&str, Bind); 2] = [
+            ("as here", bind_listener),
+            ("after bind", |path| bind_private(path, false)),
+        ];
+        for (name, bind) in ways {
+            let at = endpoint();
+            let _listener = bind(at.path()).unwrap();
+            assert_eq!(socket_mode(at.path()), 0o600, "{name}");
+        }
+    }
+
+    #[test]
+    fn bind_refuses_a_path_over_the_limit() {
+        let at = endpoint();
+        let dir = at.path().parent().unwrap();
+        let room = SOCKET_PATH_MAX - dir.as_os_str().len() - 1;
+        let over = dir.join("s".repeat(room + 1));
+        let err = bind_listener(&over).unwrap_err().to_string();
+        assert!(err.contains(&SOCKET_PATH_MAX.to_string()), "{err}");
+        assert!(err.contains(&over.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "nothing is bound");
+        // The longest path that is allowed can be bound and reached.
+        let at_limit = dir.join("s".repeat(room));
+        connected(&bind_listener(&at_limit).unwrap(), &at_limit);
+    }
+
+    /// Linux would take it for "pick me an abstract name", which no file permission protects.
+    #[test]
+    fn bind_refuses_an_empty_path() {
+        assert_eq!(
+            bind_listener(Path::new("")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn bind_refuses_a_name_in_use() {
+        let at = endpoint();
+        let first = bind_listener(at.path()).unwrap();
+        let err = bind_listener(at.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains(&at.path().display().to_string()), "{err}");
+        let (mut client, server) = connected(&first, at.path());
+        client.write_all(b"x").unwrap();
+        (&server).read_exact(&mut [0]).unwrap();
+        // Nor does a listener take its file along, or a new one replace what is left.
+        drop(first);
+        assert_eq!(socket_mode(at.path()), 0o600);
+        let err = bind_listener(at.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(socket_mode(at.path()), 0o600);
+    }
+
+    #[test]
+    fn a_peer_of_the_same_user_is_me() {
+        let (client, server) = pair();
+        assert!(peer_is_me(&client));
+        assert!(peer_is_me(&server));
+    }
+
+    /// The daemon starts agents: one that held the listener or a client's stream would keep it
+    /// open after the daemon is gone.
+    #[test]
+    fn sockets_are_not_inherited_by_children() {
+        let at = endpoint();
+        let listener = bind_listener(at.path()).unwrap();
+        let (client, server) = connected(&listener, at.path());
+        let Listener::UdSocket(listener) = &listener;
+        let (Stream::UdSocket(client), Stream::UdSocket(server)) = (&client, &server);
+        for (name, fd) in [
+            ("listener", listener.as_fd()),
+            ("connected", client.as_fd()),
+            ("accepted", server.as_fd()),
+        ] {
+            // SAFETY: `F_GETFD` only reads the flags of a descriptor that is open here.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "{name}: {flags}");
+        }
+    }
+
+    #[test]
+    fn interrupt_unblocks_a_blocked_read() {
+        let (_peer, stream) = pair();
+        let stream = Arc::new(stream);
+        let reader = stream.clone();
+        let read = in_thread(move || (&*reader).read(&mut [0; 8]));
+        assert!(read.recv_timeout(Duration::from_millis(100)).is_err(), "it blocks");
+        interrupt(&stream);
+        let read = read.recv_timeout(Duration::from_secs(1)).expect("it is unblocked");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+
+    #[test]
+    fn interrupt_unblocks_a_blocked_write() {
+        let (_peer, stream) = pair();
+        let stream = Arc::new(stream);
+        let writer = stream.clone();
+        // Far more than a socket buffer holds.
+        let written = in_thread(move || (&*writer).write_all(&vec![0; 16 << 20]));
+        assert!(written.recv_timeout(Duration::from_millis(100)).is_err(), "it blocks");
+        interrupt(&stream);
+        let written = written.recv_timeout(Duration::from_secs(1)).expect("it is unblocked");
+        assert!(written.is_err());
+    }
+
+    #[test]
+    fn interrupt_is_sticky() {
+        let (peer, stream) = pair();
+        interrupt(&stream);
+        // Again, and on an end whose peer is gone: nothing to end, nothing to report.
+        interrupt(&stream);
+        let after = in_thread(move || {
+            let read = (&stream).read(&mut [0; 8]);
+            let written = (&stream).write(b"x");
+            drop(peer);
+            interrupt(&stream);
+            (read, written)
+        });
+        let (read, written) = after.recv_timeout(SOON).expect("neither blocks");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert!(written.is_err(), "{written:?}");
+    }
+
+    #[test]
+    fn after_an_interrupt_only_what_had_arrived_is_read() {
+        let (mut peer, mut stream) = pair();
+        peer.write_all(b"before").unwrap();
+        interrupt(&stream);
+        assert!(peer.write_all(b"after").is_err());
+        let read = in_thread(move || {
+            let mut bytes = Vec::new();
+            let _ = stream.read_to_end(&mut bytes);
+            bytes
+        });
+        let bytes = read.recv_timeout(SOON).expect("the reads end");
+        // Linux still hands it over, macOS throws it away.
+        assert!(bytes.is_empty() || bytes == b"before", "{bytes:?}");
     }
 
     #[test]

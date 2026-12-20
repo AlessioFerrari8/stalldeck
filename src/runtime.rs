@@ -1,6 +1,6 @@
 //! The runtime directory: where the daemon's socket and the limits files live (spec §4.2).
 
-use crate::platform::{self, Env, SOCKET_PATH_MAX};
+use crate::platform::{self, Env};
 use anyhow::{Result, bail};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,13 +29,7 @@ pub fn socket_path(env: Env, flag: Option<&Path>) -> Result<PathBuf> {
             },
         },
     };
-    let len = path.as_os_str().len();
-    if len > SOCKET_PATH_MAX {
-        bail!(
-            "socket path {} is {len} bytes, longer than the {SOCKET_PATH_MAX} this system allows",
-            path.display()
-        );
-    }
+    platform::check_socket_path(&path)?;
     Ok(path)
 }
 
