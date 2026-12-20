@@ -45,36 +45,28 @@ pub type PaneId = u64;
 /// What a client sends after `Welcome`. New ones go at the end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// What this client shows. Sent when any of it changes, except by taking over the offset of
-    /// a frame: the daemon has that one already.
-    ///
-    /// One that puts a pane on the screen, or gives one there another size or offset, is always
-    /// answered by a frame of that pane, even when nothing in the picture changed (an offset past
-    /// the end of the history, cut back to where it was): the client waits for it, see
-    /// [`FrameMsg::view`].
+    /// What this client shows. Sent when any of it changes.
     View {
-        /// 1 in the first one on a connection, and one more in each that follows.
-        rev: u64,
         /// Each pane on the screen, with the rows and columns it has there.
         panes: Vec<(PaneId, u16, u16)>,
-        /// Each scrolled pane, on the screen or not: how many rows back it is, and the
-        /// [`FrameMsg::pushed`] of the frame that number was counted from. A pane that is not
-        /// listed is at 0, the live screen.
-        ///
-        /// The program may have printed since that frame, so the daemon adds the rows pushed
-        /// after it, `pushed now - pushed here`, and cuts the sum to the history. A 0 stays 0. The
-        /// subtraction saturates, the number being a peer's.
-        offsets: Vec<(PaneId, u32, u64)>,
         ui: UiState,
     },
-    Key {
+    /// Moves this client's view of a pane by some rows. A step and not a place: how far up a view
+    /// is counts back from a screen that moves, so a number worked out here would be about an
+    /// older screen when it arrives. The daemon alone keeps it, and [`FrameMsg::offset`] has it.
+    /// A pane the daemon does not know is ignored.
+    Scroll {
         pane: PaneId,
-        key: WireKey,
+        /// Up into the history when positive, down towards the live screen when negative. It is
+        /// added to where the view is, saturating, and the sum is cut to the history there is:
+        /// `i32::MAX` is the oldest row, `i32::MIN` the live screen.
+        by: i32,
     },
-    Paste {
-        pane: PaneId,
-        text: String,
-    },
+    /// Takes this client's view of the pane back to the live screen, as typing does: the client
+    /// sends no `Scroll` for it.
+    Key { pane: PaneId, key: WireKey },
+    /// Takes this client's view of the pane back to the live screen, as `Key` does.
+    Paste { pane: PaneId, text: String },
     /// One input for several panes (spec §8.1). `confirm` is the token the daemon gave when the
     /// user confirmed that set of panes.
     Broadcast {
@@ -83,15 +75,10 @@ pub enum ClientMsg {
         confirm: u64,
     },
     /// Send this pane's next frame whole.
-    Resync {
-        pane: PaneId,
-    },
+    Resync { pane: PaneId },
     /// A command. The daemon answers with a [`DaemonMsg::Reply`] of the same `id`, which the
     /// client chooses.
-    Req {
-        id: u32,
-        req: Request,
-    },
+    Req { id: u32, req: Request },
     /// The client is leaving, and the panes stay.
     Detach,
 }
@@ -238,9 +225,14 @@ pub struct FrameMsg {
     pub pane: PaneId,
     /// Grows by one with each frame of this pane on this connection.
     pub seq: u64,
-    /// The size of the screen, which another client may have set.
+    /// The size of the screen.
     pub rows: u16,
     pub cols: u16,
+    /// Whether another client gave the pane that size, so that this one may have to clip or pad
+    /// the picture and says so (spec §4.4 "Several clients"). The daemon knows whose size it is: a
+    /// client that compared sizes by itself would show the note for a moment at each resize of
+    /// its own.
+    pub others_size: bool,
     /// Whether `lines` has every row, in place of those that changed.
     pub full: bool,
     /// Rows with their place, counted from the top.
@@ -249,19 +241,9 @@ pub struct FrameMsg {
     pub cursor: Option<(u16, u16)>,
     /// Rows of history above the live screen.
     pub history: u32,
-    /// How many rows back this frame is. It can differ from what the client asked for, and
-    /// the client takes it over: a scrolled view follows its text as output comes.
+    /// How many rows back this picture is, for the note on the pane's border and for nothing
+    /// else: the client keeps no offset of its own, and scrolls with [`ClientMsg::Scroll`].
     pub offset: u32,
-    /// The `rev` of the last [`ClientMsg::View`] the daemon had applied, the sizes in it
-    /// included, when it made this frame. While it is below that of the last one that changed
-    /// this pane's size or offset, the frame is older than the change: the client draws it, but
-    /// keeps its own `offset` and `pushed`, and does not take a size other than its own for one
-    /// set by another client.
-    pub view: u64,
-    /// The rows the pane had pushed into its history so far (`Emulator::pushed`) when this frame
-    /// was made, which says from which live screen `offset` counts. The client takes over the two
-    /// together and sends them back together in a `View`.
-    pub pushed: u64,
 }
 
 /// What a client knows of a pane besides its screen.
@@ -508,7 +490,6 @@ pub enum WireSource {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::emu::Emulator;
     use crate::frame::{Attrs, Rgbish, Run, Underline};
     use chrono::TimeZone;
     use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
@@ -684,13 +665,12 @@ pub(crate) mod tests {
             seq: 1 << 40,
             rows: 24,
             cols: 4,
+            others_size: true,
             full: false,
             lines: vec![(3, row), (9, Row::default())],
             cursor: Some((3, 2)),
             history: 5000,
             offset: 120,
-            view: 3,
-            pushed: 1 << 34,
         }
     }
 
@@ -730,11 +710,11 @@ pub(crate) mod tests {
     fn client_messages() -> Vec<ClientMsg> {
         vec![
             ClientMsg::View {
-                rev: 4,
                 panes: vec![(7, 24, 80), (u64::MAX, 2, 1000)],
-                offsets: vec![(7, 120, 1 << 33)],
                 ui: view(),
             },
+            ClientMsg::Scroll { pane: 7, by: i32::MAX },
+            ClientMsg::Scroll { pane: 7, by: i32::MIN },
             ClientMsg::Key { pane: 7, key: key() },
             ClientMsg::Paste {
                 pane: 7,
@@ -894,41 +874,13 @@ pub(crate) mod tests {
                 "{variant:?}"
             );
         };
-        refused(&[0, 1]); // View: the panes
-        refused(&[0, 1, 0]); // View: the offsets
-        refused(&[2, 7]); // Paste: the text
-        refused(&[3]); // Broadcast: the panes
-        refused(&[5, 1, 0, 0, 0, 0]); // NewPane: the arguments
-        refused(&[5, 1, 0, 0, 0, 0, 0]); // NewPane: the environment
-        refused(&[5, 1, 2, 0, 0]); // Restart: the environment
-        refused(&[5, 1, 5, 0, 0]); // LoadLayout: the environment
-    }
-
-    #[test]
-    fn a_scroll_offset_finds_its_text_after_more_output() {
-        let mut emu = Emulator::new(4, 20, 100);
-        let print = |emu: &mut Emulator, lines: std::ops::Range<u32>| {
-            lines.for_each(|n| emu.feed(format!("line {n}\r\n").as_bytes()));
-        };
-        print(&mut emu, 0..40);
-        // What the user scrolled to, and the `View` that asks for it.
-        let read = emu.frame(10).lines;
-        let sent = ClientMsg::View {
-            rev: 1,
-            panes: vec![(7, 4, 20)],
-            offsets: vec![(7, 10, emu.pushed())],
-            ui: view(),
-        };
-        // The program goes on printing while it is on its way.
-        print(&mut emu, 40..45);
-        let ClientMsg::View { offsets, .. } = decode(&postcard::to_stdvec(&sent).unwrap()).unwrap() else {
-            panic!("not a View");
-        };
-        let (_, offset, pushed) = offsets[0];
-        let offset = offset as usize;
-        assert_ne!(emu.frame(offset).lines, read, "the number alone is another text by now");
-        let since = emu.pushed().saturating_sub(pushed) as usize;
-        assert_eq!(emu.frame(offset + since).lines, read);
+        refused(&[0]); // View: the panes
+        refused(&[3, 7]); // Paste: the text
+        refused(&[4]); // Broadcast: the panes
+        refused(&[6, 1, 0, 0, 0, 0]); // NewPane: the arguments
+        refused(&[6, 1, 0, 0, 0, 0, 0]); // NewPane: the environment
+        refused(&[6, 1, 2, 0, 0]); // Restart: the environment
+        refused(&[6, 1, 5, 0, 0]); // LoadLayout: the environment
     }
 
     #[test]

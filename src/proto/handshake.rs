@@ -68,14 +68,17 @@ pub fn decode_hello_prefix(body: &[u8]) -> Result<(u16, u16), FrameError> {
 
 /// Whether a daemon that speaks `ours` serves a client that speaks `theirs`, as (major, minor).
 /// Only the majors have to agree. The error is the `reason` of [`HandshakeAnswer::Refused`]: the
-/// client shows it, so "this stalldeck" in it is the client.
-pub fn check_hello(ours: (u16, u16), theirs: (u16, u16)) -> Result<(), String> {
+/// client shows it, so "this stalldeck" in it is the client. It has the daemon's `pid` because the
+/// usual way to meet another major is an update, which replaced the program that could have
+/// ended the daemon.
+pub fn check_hello(ours: (u16, u16), theirs: (u16, u16), pid: u32) -> Result<(), String> {
     if ours.0 == theirs.0 {
         return Ok(());
     }
     Err(format!(
         "the running daemon speaks protocol {}.{} (stalldeck {}) and this stalldeck {}.{}: use the stalldeck \
-         that started the daemon, to attach or to end the daemon with `stalldeck kill-server`",
+         that started the daemon, to attach or to end the daemon with `stalldeck kill-server`; if that \
+         stalldeck is gone (an update replaces it), end process {pid}, which is the daemon",
         ours.0,
         ours.1,
         env!("CARGO_PKG_VERSION"),
@@ -160,23 +163,24 @@ mod tests {
     #[test]
     fn major_mismatch_is_refused_with_both_versions() {
         for theirs in [(2, 3), (0, 9)] {
-            let reason = check_hello((1, 4), theirs).unwrap_err();
-            for part in ["1.4", &format!("{}.{}", theirs.0, theirs.1), "`stalldeck kill-server`"] {
+            let reason = check_hello((1, 4), theirs, 4242).unwrap_err();
+            let theirs = format!("{}.{}", theirs.0, theirs.1);
+            for part in ["1.4", &theirs, "`stalldeck kill-server`", "end process 4242"] {
                 assert!(reason.contains(part), "{part} is not in: {reason}");
             }
         }
         // Not only both numbers: which is whose.
-        let reason = check_hello((1, 4), (2, 3)).unwrap_err();
+        let reason = check_hello((1, 4), (2, 3), 4242).unwrap_err();
         assert!(reason.contains("daemon speaks protocol 1.4"), "{reason}");
         assert!(reason.contains("this stalldeck 2.3"), "{reason}");
     }
 
     #[test]
     fn minor_newer_is_accepted() {
-        assert_eq!(check_hello((1, 0), (1, 7)), Ok(()));
-        assert_eq!(check_hello((1, 7), (1, 0)), Ok(()), "on either side");
+        assert_eq!(check_hello((1, 0), (1, 7), 4242), Ok(()));
+        assert_eq!(check_hello((1, 7), (1, 0), 4242), Ok(()), "on either side");
         assert_eq!(
-            check_hello((PROTO_MAJOR, PROTO_MINOR), (PROTO_MAJOR, PROTO_MINOR)),
+            check_hello((PROTO_MAJOR, PROTO_MINOR), (PROTO_MAJOR, PROTO_MINOR), 4242),
             Ok(())
         );
     }
@@ -197,7 +201,7 @@ mod tests {
     #[test]
     fn minor_zero_client_hello_is_accepted_by_a_newer_decoder() {
         let theirs = decode_hello_prefix(&HELLO).unwrap();
-        assert_eq!(check_hello((PROTO_MAJOR, PROTO_MINOR + 1), theirs), Ok(()));
+        assert_eq!(check_hello((PROTO_MAJOR, PROTO_MINOR + 1), theirs, 4242), Ok(()));
         // Fails if a field was added to `Hello`: the old client has no bytes for it.
         assert_eq!(decode::<Hello>(&HELLO).unwrap(), hello());
     }

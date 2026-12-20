@@ -66,14 +66,20 @@ impl std::error::Error for FrameError {
 
 /// Reads one frame and returns its body, for [`decode`]. A frame that announces more than `max`
 /// bytes is refused on its length alone.
-pub fn read_frame(mut r: impl Read, max: usize) -> Result<Vec<u8>, FrameError> {
+pub fn read_frame(r: impl Read, max: usize) -> Result<Vec<u8>, FrameError> {
+    let mut body = Vec::new();
+    read_frame_into(r, max, &mut body)?;
+    Ok(body)
+}
+
+/// [`read_frame`] into a buffer of the caller, which still has it when the read fails: the tests
+/// look at how much room was made.
+fn read_frame_into(mut r: impl Read, max: usize, body: &mut Vec<u8>) -> Result<(), FrameError> {
     let len = read_length(&mut r)?;
     if len > max {
         return Err(FrameError::TooLarge);
     }
-    let mut body = Vec::new();
-    read_body(r, len, &mut body)?;
-    Ok(body)
+    read_body(r, len, body)
 }
 
 /// The length in front of the next body. Not `read_exact`, which reports a peer that closed
@@ -290,10 +296,10 @@ mod tests {
         assert_eq!(reader.given, wire.len());
         assert!(reader.largest_ask <= PIECE, "asked for {} bytes", reader.largest_ask);
 
-        // The same body again, to see what was held for it when the peer stopped.
+        // The same frame again, to see what was held for it when the peer stopped.
         let mut held = Vec::new();
         assert!(matches!(
-            read_body(&wire[4..], 8 << 20, &mut held),
+            read_frame_into(&wire[..], FRAME_MAX, &mut held),
             Err(FrameError::Truncated)
         ));
         assert!(held.capacity() <= PIECE, "held {} bytes", held.capacity());
