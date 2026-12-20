@@ -7,6 +7,8 @@
 //! program in one pane from stopping all the others:
 //! 1. Every lock goes through [`lock_hub`], which recovers a poisoned one.
 //! 2. The order is the `Hub`, then a pane's emulator. A pane's reader thread never takes the `Hub`.
+//!    A burst of output can hold the emulator for seconds, so what an input or the list of panes
+//!    needs of it is read from what its reader published (see [`crate::screen`]).
 //! 3. Nothing slow runs under the lock. A pane starts in three steps, of which only the first and
 //!    the last need it: [`Hub::prepare`] (or [`Hub::prepare_restart`], [`Hub::prepare_saved`]),
 //!    [`Launch::spawn`], [`Hub::insert`]. A pane that goes is handed out, since ending its program
@@ -17,6 +19,7 @@
 //! `let` and drop it in the next statement.
 
 use crate::context;
+use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
@@ -25,6 +28,7 @@ use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
 use crate::stats::{PaneInfo, Stats, Update};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
+use crossterm::event::KeyEvent;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -306,7 +310,7 @@ impl Hub {
     }
 
     /// Every pane as it is now, in the order they are shown. Also reaps the programs that ended.
-    /// It reads each pane's emulator, so it waits for one that is busy with a burst of output.
+    /// It does not wait for a pane whose screen is busy with a burst of output.
     pub fn pane_states(&mut self) -> Vec<PaneState> {
         self.panes.iter_mut().map(Pane::state).collect()
     }
@@ -539,6 +543,29 @@ impl Hub {
         self.panes[i].name = name.and_then(clean_name);
         self.events.push(HubEvent::PanesChanged);
         Ok(())
+    }
+
+    /// Types `key` in pane `id`, as the modes its program has set want it (spec §4.4 `Key`). Returns
+    /// whether there is a running program to type to.
+    pub fn key(&mut self, id: u64, key: KeyEvent) -> bool {
+        self.input(id, |pane| keys::encode(key, pane.application_cursor()))
+    }
+
+    /// Pastes `text` in pane `id`, in brackets when its program asked for them (spec §4.4 `Paste`).
+    /// Returns as `key` does.
+    pub fn paste(&mut self, id: u64, text: &str) -> bool {
+        self.input(id, |pane| keys::paste(text, pane.bracketed_paste()))
+    }
+
+    /// Queues what `encode` makes of an input for pane `id`, unless it is gone or has exited. The
+    /// modes are the ones last published, so a pane busy with a burst of output holds up nobody.
+    fn input(&mut self, id: u64, encode: impl FnOnce(&Pane) -> Vec<u8>) -> bool {
+        let Some(pane) = self.panes.iter_mut().find(|p| p.id == id && !p.exited()) else {
+            return false;
+        };
+        let bytes = encode(pane);
+        pane.write(&bytes);
+        true
     }
 
     fn panes_changed(&mut self) {
@@ -913,6 +940,12 @@ pub(crate) mod testing {
         }
     }
 
+    /// Waits until pane `i`'s text holds `needle`.
+    pub(crate) fn shows(h: &Hub, i: usize, needle: &str) {
+        let pane = &h.panes[i];
+        wait_until(needle, || pane.try_scan_text(0).is_some_and(|t| t.contains(needle)));
+    }
+
     pub(crate) fn needs_you_update(pane_id: u64, since: DateTime<Utc>) -> Update {
         use crate::model::{Agent, Snapshot};
         let status = Status::NeedsYou {
@@ -960,11 +993,12 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{context_update, needs_you_update, stats, wait_until};
+    use super::testing::{context_update, needs_you_update, shows, stats, wait_until};
     use super::*;
     use crate::limits::Source;
     use crate::model::Status;
     use crate::platform::testing::{self, TempDir};
+    use crossterm::event::KeyCode;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
     /// The size the panes of these tests start with.
@@ -1534,6 +1568,131 @@ mod tests {
         assert_eq!(states, [expected]);
     }
 
+    // Input (spec §4.4 `Key`, `Paste`). The scripts put their terminal in raw mode without echo, so
+    // that what shows on the screen is what the program read, spelled out by `cat -v`.
+
+    /// An up arrow, whose bytes depend on the application cursor mode.
+    fn up() -> KeyEvent {
+        KeyEvent::from(KeyCode::Up)
+    }
+
+    /// Has another thread hold pane `i`'s screen while `ask` runs, as the pane's reader does during
+    /// a burst of output. It lets go after 5 s by itself, so an `ask` that waits for the screen is
+    /// late, not stuck.
+    fn while_busy<T>(h: &mut Hub, i: usize, ask: impl FnOnce(&mut Hub) -> T) -> T {
+        let emu = h.panes[i].emu_for_test();
+        let (holds, held) = channel();
+        let (let_go, told) = channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _busy = emu.lock().unwrap();
+            let _ = holds.send(());
+            let _ = told.recv_timeout(Duration::from_secs(5));
+        });
+        held.recv_timeout(Duration::from_secs(15)).expect("the screen is held");
+        let answer = ask(h);
+        drop(let_go);
+        holder.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn keys_follow_the_panes_application_cursor_mode() {
+        let script = "stty raw -echo; printf 'ready '; head -c 3 | cat -v; \
+                      printf ' \\033[?1hset '; head -c 3 | cat -v; \
+                      printf ' \\033[?1lreset '; head -c 3 | cat -v; sleep 30";
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        shows(&h, i, "ready");
+        assert!(h.key(id, up()));
+        shows(&h, i, "ready ^[[A");
+        wait_until("the mode", || h.panes[i].application_cursor());
+        assert!(h.key(id, up()));
+        shows(&h, i, "set ^[OA");
+        wait_until("the mode to go", || !h.panes[i].application_cursor());
+        assert!(h.key(id, up()));
+        shows(&h, i, "reset ^[[A");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn paste_is_bracketed_when_the_program_asked() {
+        let script = "stty raw -echo; printf 'ready '; head -c 3 | cat -v; \
+                      printf ' \\033[?2004hset '; head -c 15 | cat -v; sleep 30";
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        shows(&h, i, "ready");
+        assert!(h.paste(id, "a\nb"));
+        shows(&h, i, "ready a^Mb");
+        wait_until("the mode", || h.panes[i].bracketed_paste());
+        assert!(h.paste(id, "a\nb"));
+        shows(&h, i, "set ^[[200~a^Mb^[[201~");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_key_does_not_wait_for_a_busy_screen() {
+        let dir = TempDir::new("busy");
+        let read = dir.path().join("read");
+        let script = format!(
+            "stty raw -echo; printf '\\033[?1h'; head -c 3 > '{}'; sleep 30",
+            read.display()
+        );
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Shell, &script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        wait_until("the mode", || h.panes[i].application_cursor());
+        while_busy(&mut h, i, |h| {
+            let asked = Instant::now();
+            assert!(h.key(id, up()));
+            let waited = asked.elapsed();
+            assert!(waited < Duration::from_millis(100), "the key took {waited:?}");
+            // It reaches the program while the screen is still held, in the mode the program set.
+            wait_until("the key", || std::fs::read(&read).is_ok_and(|b| b == b"\x1bOA"));
+        });
+        stop(&mut h);
+    }
+
+    #[test]
+    fn the_title_and_the_history_do_not_wait_for_a_busy_screen() {
+        let mut h = hub();
+        let script = "printf '\\033]2;work\\007'; seq 100; printf done; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        shows(&h, i, "done");
+        let (states, waited) = while_busy(&mut h, i, |h| {
+            let asked = Instant::now();
+            (h.pane_states(), asked.elapsed())
+        });
+        assert!(waited < Duration::from_millis(100), "the states took {waited:?}");
+        // 101 rows on a screen of 24.
+        assert_eq!((states[i].title.as_str(), states[i].history), ("work", 77));
+        stop(&mut h);
+    }
+
+    #[test]
+    fn input_for_a_pane_that_is_gone_or_exited_goes_nowhere() {
+        let mut h = hub();
+        assert!(!h.key(7, up()));
+        assert!(!h.paste(7, "a"));
+        let Some(i) = scripted(&mut h, Kind::Shell, "exit 0") else {
+            return;
+        };
+        let id = h.panes[i].id;
+        wait_until("the program to end", || h.panes[i].exited());
+        assert!(!h.key(id, up()));
+        assert!(!h.paste(id, "a"));
+        stop(&mut h);
+    }
+
     fn costed_update(pane_id: u64, cost: f64) -> Update {
         use crate::model::{Agent, Snapshot, TokenUsage};
         let now = Utc::now();
@@ -1869,12 +2028,6 @@ mod tests {
         let i = h.panes.len() - 1;
         h.panes[i].kind = kind;
         Some(i)
-    }
-
-    /// Waits until pane `i`'s text holds `needle`.
-    fn shows(h: &Hub, i: usize, needle: &str) {
-        let pane = &h.panes[i];
-        wait_until(needle, || pane.try_scan_text(0).is_some_and(|t| t.contains(needle)));
     }
 
     /// Kills every pane's program and waits for it.

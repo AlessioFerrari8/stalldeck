@@ -15,5 +15,6 @@ pub mod platform;
 pub mod proto;
 pub mod pty;
 pub mod runtime;
+pub mod screen;
 pub mod stats;
 pub mod ui;

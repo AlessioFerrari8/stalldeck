@@ -1,7 +1,6 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
 use crate::hub::{self, Hub, HubEvent, View};
-use crate::keys;
 use crate::layout::{self, SavedPane};
 use crate::model::Status;
 use crate::platform;
@@ -101,12 +100,9 @@ impl Prefix {
         c == self.0 || c == alias
     }
 
-    /// The byte sent to the program when the prefix is pressed twice.
-    pub fn byte(self) -> u8 {
-        keys::encode(KeyEvent::new(KeyCode::Char(self.0), KeyModifiers::CONTROL), false)
-            .first()
-            .copied()
-            .unwrap_or(0)
+    /// The key typed to the program when the prefix is pressed twice.
+    pub fn key(self) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(self.0), KeyModifiers::CONTROL)
     }
 }
 
@@ -596,8 +592,7 @@ impl Deck {
     fn on_command(&mut self, key: KeyEvent) -> Action {
         if self.prefix.matches(&key) {
             // Prefix twice sends the key itself to the program.
-            let byte = self.prefix.byte();
-            self.write_focused(&[byte]);
+            self.send_key(self.prefix.key());
             return Action::None;
         }
         match key.code {
@@ -705,19 +700,16 @@ impl Deck {
     }
 
     fn send_key(&mut self, key: KeyEvent) {
-        let Some(pane) = self.hub.panes.get_mut(self.focus) else {
-            return;
-        };
-        let bytes = keys::encode(key, pane.application_cursor());
-        pane.scroll = 0;
-        pane.write(&bytes);
+        if let Some(id) = self.focused_live() {
+            self.hub.key(id, key);
+        }
     }
 
-    fn write_focused(&mut self, bytes: &[u8]) {
-        if let Some(p) = self.hub.panes.get_mut(self.focus) {
-            p.scroll = 0;
-            p.write(bytes);
-        }
+    /// The id of the focused pane, taken back to its live screen for an input.
+    fn focused_live(&mut self) -> Option<u64> {
+        let pane = self.hub.panes.get_mut(self.focus)?;
+        pane.scroll = 0;
+        Some(pane.id)
     }
 
     pub fn on_paste(&mut self, text: &str) {
@@ -736,10 +728,8 @@ impl Deck {
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
-                if let Some(p) = self.hub.panes.get_mut(self.focus) {
-                    let bytes = keys::paste(text, p.bracketed_paste());
-                    p.scroll = 0;
-                    p.write(&bytes);
+                if let Some(id) = self.focused_live() {
+                    self.hub.paste(id, text);
                 }
             }
             _ => {}
@@ -831,8 +821,9 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::testing::{context_update, needs_you_update, stats, wait_until};
+    use crate::hub::testing::{context_update, needs_you_update, shows, stats, wait_until};
     use crate::hub::{LOG_CAP, LogLevel};
+    use crate::keys;
     use crate::platform::testing::{self, TempDir};
     use crate::stats::AlertMsg;
     use std::sync::mpsc::channel;
@@ -860,8 +851,8 @@ mod tests {
         assert!(Prefix(']').matches(&ctrl('5')));
         assert!(Prefix(']').matches(&ctrl(']')));
         assert!(!Prefix(']').matches(&key(']')));
-        assert_eq!(Prefix(']').byte(), 0x1d);
-        assert_eq!(Prefix('b').byte(), 2);
+        assert_eq!(keys::encode(Prefix(']').key(), false), [0x1d]);
+        assert_eq!(keys::encode(Prefix('b').key(), false), [2]);
     }
 
     #[test]
@@ -1470,12 +1461,47 @@ mod tests {
         assert_eq!((l.panes.len(), l.focus, l.grid, l.sidebar), (3, 1, true, false));
     }
 
-    /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
-    fn deck_with_history() -> Option<Deck> {
-        let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
+    /// A deck with one pane, a shell that runs `script`; None where the system has no form of it.
+    fn deck_running(script: &str) -> Option<Deck> {
         let (_, args) = testing::script(script, None)?;
         let mut d = deck();
         d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
+        Some(d)
+    }
+
+    #[test]
+    fn the_prefix_twice_types_its_own_key() {
+        let Some(mut d) = deck_running("stty raw -echo; printf 'ready '; head -c 1 | cat -v; sleep 30") else {
+            return;
+        };
+        shows(&d.hub, 0, "ready");
+        d.hub.panes[0].scroll = 1;
+        d.on_key(ctrl('b'));
+        d.on_key(ctrl('b'));
+        shows(&d.hub, 0, "ready ^B");
+        assert_eq!((d.mode.clone(), d.hub.panes[0].scroll), (Mode::Normal, 0));
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_program_unless_a_dialog_takes_it() {
+        let Some(mut d) = deck_running("stty raw -echo; printf 'ready '; head -c 3 | cat -v; sleep 30") else {
+            return;
+        };
+        shows(&d.hub, 0, "ready");
+        d.mode = Mode::Rename { input: String::new() };
+        d.on_paste("logs");
+        assert_eq!(d.mode, Mode::Rename { input: "logs".into() });
+        d.mode = Mode::Normal;
+        d.hub.panes[0].scroll = 1;
+        d.on_paste("a\nb");
+        shows(&d.hub, 0, "ready a^Mb");
+        assert_eq!(d.hub.panes[0].scroll, 0, "back to the live screen");
+    }
+
+    /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
+    fn deck_with_history() -> Option<Deck> {
+        let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
+        let mut d = deck_running(script)?;
         wait_until("the last line", || {
             d.hub.panes[0].frame().is_some_and(|f| {
                 f.lines.iter().any(|r| {

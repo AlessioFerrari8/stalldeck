@@ -4,15 +4,16 @@ use crate::emu::Emulator;
 use crate::frame::Frame;
 use crate::model::{Agent, PaneState};
 use crate::platform;
+use crate::screen::Screen;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Lines of history a pane keeps when `--history` is not given. At 200 columns a full history
@@ -105,7 +106,7 @@ pub struct Pane {
     pushed: u64,
     /// The screen, fed by the reader thread. Its lock is also held while the pty is resized, so
     /// the program's size and the screen's never disagree for a reader or a draw.
-    emu: Arc<Mutex<Emulator>>,
+    screen: Screen,
     /// Bytes for the program, written to the pty by a thread of its own: what the user types,
     /// and the replies to the program's terminal queries, in the order they come.
     input: Sender<Vec<u8>>,
@@ -170,7 +171,7 @@ impl Pane {
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let (input, queued) = mpsc::channel::<Vec<u8>>();
-        let emu = Arc::new(Mutex::new(Emulator::new(rows, cols, history)));
+        let screen = Screen::new(Emulator::new(rows, cols, history));
         let exited = Arc::new(AtomicBool::new(false));
         let rev = Arc::new(AtomicU64::new(0));
         let reader_rev = rev.clone();
@@ -187,7 +188,7 @@ impl Pane {
             resumed: None,
             scroll: 0,
             pushed: 0,
-            emu: emu.clone(),
+            screen: screen.clone(),
             input: input.clone(),
             master: pair.master,
             child,
@@ -201,7 +202,7 @@ impl Pane {
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(reader, &emu, &input, &dirty, &exited, &reader_rev))
+            .spawn(move || reader_thread(reader, &screen, &input, &dirty, &exited, &reader_rev))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -241,14 +242,15 @@ impl Pane {
         self.size = (rows, cols);
         // Output the program wrote for the old size is fed either before both change or after
         // (re-wrapped by the emulator), never in between.
-        let Ok(mut emu) = self.emu.lock() else { return };
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
+        self.screen.change(|emu| {
+            let _ = self.master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+            emu.resize(rows, cols);
         });
-        emu.resize(rows, cols);
     }
 
     pub fn exited(&self) -> bool {
@@ -264,12 +266,14 @@ impl Pane {
         self.exit
     }
 
+    /// The window title its program set. Like `history` and the modes below, it is what the last
+    /// change of the screen published, and never waits for a screen that is busy with output.
     pub fn title(&self) -> String {
-        self.emu.lock().map(|e| e.title().to_string()).unwrap_or_default()
+        self.screen.title()
     }
 
     /// The pane without its screen and its program. Asks for the exit code, as `exit_code` does,
-    /// once the program is gone.
+    /// once the program is gone. Does not wait for the screen.
     pub fn state(&mut self) -> PaneState {
         let exited = self.exited();
         PaneState {
@@ -294,15 +298,16 @@ impl Pane {
     /// reading, so it keeps showing the same text; then it is clamped to the history there is.
     /// The lock is held only while the frame is built, not while it is drawn.
     pub fn frame(&mut self) -> Option<Frame> {
-        let emu = self.emu.lock().ok()?;
-        let pushed = emu.pushed();
-        if self.scroll > 0 {
-            let rows = usize::try_from(pushed - self.pushed).unwrap_or(usize::MAX);
-            self.scroll = self.scroll.saturating_add(rows);
-        }
-        self.pushed = pushed;
-        self.scroll = self.scroll.min(emu.history());
-        Some(emu.frame(self.scroll))
+        self.screen.read(|emu| {
+            let pushed = emu.pushed();
+            if self.scroll > 0 {
+                let rows = usize::try_from(pushed - self.pushed).unwrap_or(usize::MAX);
+                self.scroll = self.scroll.saturating_add(rows);
+            }
+            self.pushed = pushed;
+            self.scroll = self.scroll.min(emu.history());
+            emu.frame(self.scroll)
+        })
     }
 
     /// The screen's revision, which changes whenever the program's output changes it. Read
@@ -318,29 +323,26 @@ impl Pane {
         if self.exited() {
             return None;
         }
-        let emu = self.emu.try_lock().ok()?;
-        let text = emu.scan_text(history_rows);
-        drop(emu);
-        Some(text)
+        self.screen.try_read(|emu| emu.scan_text(history_rows))
     }
 
     /// Lines of history available above the live screen.
     pub fn history(&self) -> usize {
-        self.emu.lock().map(|e| e.history()).unwrap_or(0)
+        self.screen.history()
     }
 
     pub fn application_cursor(&self) -> bool {
-        self.emu.lock().is_ok_and(|e| e.modes().application_cursor)
+        self.screen.modes().application_cursor
     }
 
     pub fn bracketed_paste(&self) -> bool {
-        self.emu.lock().is_ok_and(|e| e.modes().bracketed_paste)
+        self.screen.modes().bracketed_paste
     }
 
     /// The emulator itself, for a test that holds its lock as the reader would.
     #[cfg(test)]
-    pub(crate) fn emu_for_test(&self) -> Arc<Mutex<Emulator>> {
-        self.emu.clone()
+    pub(crate) fn emu_for_test(&self) -> Arc<std::sync::Mutex<Emulator>> {
+        self.screen.emu_for_test()
     }
 
     /// Asks the program to stop. Dropping the pane kills it as well.
@@ -364,19 +366,17 @@ impl Drop for Pane {
 /// like any other, instead of staying "running" with a screen that no longer changes.
 fn reader_thread(
     reader: Box<dyn Read + Send>,
-    emu: &Mutex<Emulator>,
+    screen: &Screen,
     input: &Sender<Vec<u8>>,
     dirty: &AtomicBool,
     exited: &AtomicBool,
     rev: &AtomicU64,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, emu, input, dirty, rev)));
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, dirty, rev)));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
-    if read.is_ok()
-        && let Ok(mut emu) = emu.lock()
-    {
-        emu.flush_sync();
+    if read.is_ok() {
+        screen.change(Emulator::flush_sync);
     }
     exited.store(true, Ordering::Release);
     rev.fetch_add(1, Ordering::Release);
@@ -396,7 +396,7 @@ const CHUNKS_IN_FLIGHT: usize = 8;
 /// program's output must keep being drained.
 fn read_output(
     mut reader: Box<dyn Read + Send>,
-    emu: &Mutex<Emulator>,
+    screen: &Screen,
     input: &Sender<Vec<u8>>,
     dirty: &AtomicBool,
     rev: &AtomicU64,
@@ -429,7 +429,7 @@ fn read_output(
         return;
     }
     loop {
-        let Some(deadline) = emu.lock().ok().map(|e| e.sync_deadline()) else {
+        let Some(deadline) = screen.read(Emulator::sync_deadline) else {
             return;
         };
         let next = match deadline {
@@ -437,19 +437,18 @@ fn read_output(
             None => output.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let replies = match next {
-            Ok(chunk) => {
-                let Ok(mut emu) = emu.lock() else { return };
+            Ok(chunk) => screen.change(|emu| {
                 emu.feed(&chunk);
                 emu.take_replies()
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                // A synchronized update the program never ended: show what it holds.
-                let Ok(mut emu) = emu.lock() else { return };
+            }),
+            // A synchronized update the program never ended: show what it holds.
+            Err(RecvTimeoutError::Timeout) => screen.change(|emu| {
                 emu.flush_sync();
                 emu.take_replies()
-            }
+            }),
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let Some(replies) = replies else { return };
         for reply in replies {
             let _ = input.send(reply);
         }
@@ -523,35 +522,35 @@ mod tests {
     }
 
     /// The screen after the reader loop ended, and the bytes it queued for the program.
-    type Piped = (Arc<Mutex<Emulator>>, Vec<Vec<u8>>);
+    type Piped = (Screen, Vec<Vec<u8>>);
 
     /// Runs the reader loop on a pipe that `feed` writes (seeing the screen as it goes) and
     /// then closes. Returns the screen and what was queued for the program, or `None` if the
     /// loop did not end.
-    fn read_pipe(feed: impl FnOnce(&mut std::io::PipeWriter, &Mutex<Emulator>)) -> Option<Piped> {
+    fn read_pipe(feed: impl FnOnce(&mut std::io::PipeWriter, &Screen)) -> Option<Piped> {
         let (reader, mut writer) = std::io::pipe().unwrap();
-        let emu = Arc::new(Mutex::new(Emulator::new(5, 20, 10)));
+        let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, queued) = mpsc::channel();
         let (done, ended) = mpsc::channel();
-        let e = emu.clone();
+        let s = screen.clone();
         std::thread::spawn(move || {
             read_output(
                 Box::new(reader),
-                &e,
+                &s,
                 &input,
                 &AtomicBool::new(false),
                 &AtomicU64::new(0),
             );
             let _ = done.send(());
         });
-        feed(&mut writer, &emu);
+        feed(&mut writer, &screen);
         drop(writer);
         ended.recv_timeout(Duration::from_secs(5)).ok()?;
-        Some((emu, queued.try_iter().collect()))
+        Some((screen, queued.try_iter().collect()))
     }
 
-    fn line(emu: &Mutex<Emulator>, row: usize) -> String {
-        emu.lock().unwrap().line_text(row)
+    fn line(screen: &Screen, row: usize) -> String {
+        screen.read(|emu| emu.line_text(row)).unwrap()
     }
 
     #[test]
@@ -562,11 +561,11 @@ mod tests {
                 panic!("the reader broke");
             }
         }
-        let emu = Mutex::new(Emulator::new(5, 20, 10));
+        let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
         let (dirty, exited, rev) = (AtomicBool::new(false), AtomicBool::new(false), AtomicU64::new(0));
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(Box::new(Boom), &emu, &input, &dirty, &exited, &rev));
+            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &dirty, &exited, &rev));
         });
         assert!(exited.load(Ordering::Acquire));
         assert!(dirty.load(Ordering::Acquire));
@@ -574,8 +573,8 @@ mod tests {
 
     #[test]
     fn the_reader_stops_when_the_other_side_hangs_up() {
-        let (emu, queued) = read_pipe(|w, _| w.write_all(b"bye").unwrap()).expect("the reader ended");
-        assert_eq!(line(&emu, 0), "bye");
+        let (screen, queued) = read_pipe(|w, _| w.write_all(b"bye").unwrap()).expect("the reader ended");
+        assert_eq!(line(&screen, 0), "bye");
         assert!(queued.is_empty());
     }
 
@@ -587,13 +586,13 @@ mod tests {
 
     #[test]
     fn an_open_sync_update_is_flushed_without_more_bytes() {
-        read_pipe(|w, emu| {
+        read_pipe(|w, screen| {
             w.write_all(b"\x1b[?2026hlate").unwrap();
             // Nothing more comes, and the pipe stays open past the 150 ms deadline.
             std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(line(emu, 0), "", "held until the deadline");
+            assert_eq!(line(screen, 0), "", "held until the deadline");
             std::thread::sleep(Duration::from_millis(350));
-            assert_eq!(line(emu, 0), "late");
+            assert_eq!(line(screen, 0), "late");
         })
         .expect("the reader ended");
     }
@@ -602,7 +601,7 @@ mod tests {
     fn output_larger_than_the_channel_is_not_lost() {
         // A pipe has no line discipline to add the carriage return a pty would.
         let lines = 2 * 1024 * 1024 / "line 0000000\r\n".len();
-        let (emu, _) = read_pipe(|w, _| {
+        let (screen, _) = read_pipe(|w, _| {
             let mut out = Vec::with_capacity(2 * 1024 * 1024 + 64);
             for n in 0..lines {
                 out.extend_from_slice(format!("line {n:07}\r\n").as_bytes());
@@ -613,9 +612,9 @@ mod tests {
         })
         .expect("the reader ended");
         // The screen is 5 rows: the last numbered lines, then the marker on the bottom row.
-        assert_eq!(line(&emu, 4), "the marker");
-        assert_eq!(line(&emu, 3), format!("line {:07}", lines - 1));
-        assert_eq!(line(&emu, 0), format!("line {:07}", lines - 4));
+        assert_eq!(line(&screen, 4), "the marker");
+        assert_eq!(line(&screen, 3), format!("line {:07}", lines - 1));
+        assert_eq!(line(&screen, 0), format!("line {:07}", lines - 4));
     }
 
     #[test]
@@ -702,6 +701,45 @@ mod tests {
         let text = screen_text(&mut pane);
         let first = text.lines().next().unwrap_or_default();
         assert_eq!(first.trim_end(), line, "screen: {text:?}");
+    }
+
+    #[test]
+    fn a_resize_publishes_the_new_history() {
+        // 30 lines of 35 columns, and the cursor below them: 21 rows above a screen of 10.
+        let script = "for i in $(seq 30); do printf '%035d\\n' $i; done; printf done; sleep 30";
+        let Some((mut pane, _)) = run(script, None) else {
+            return;
+        };
+        wait_for(&mut pane, "done");
+        assert_eq!(pane.history(), 21);
+        // Each line takes two rows of 20 columns. The program prints nothing more.
+        pane.resize(10, 20);
+        assert_eq!(pane.history(), 51);
+    }
+
+    #[test]
+    fn an_update_the_program_never_ended_publishes_its_modes() {
+        let Some((pane, _)) = run(r"printf '\033[?2026h\033[?1h\033[?2004h'; sleep 30", None) else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.bracketed_paste() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pane.application_cursor() && pane.bracketed_paste());
+    }
+
+    #[test]
+    fn a_program_that_ends_inside_a_sync_update_leaves_its_title() {
+        let Some((pane, _)) = run(r"printf '\033[?2026h\033]2;last\007'", None) else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.exited() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pane.exited());
+        assert_eq!(pane.title(), "last");
     }
 
     #[test]
@@ -842,7 +880,7 @@ mod tests {
         let Some((mut pane, _)) = run("sleep 5", None) else {
             return;
         };
-        let emu = pane.emu.clone();
+        let emu = pane.emu_for_test();
         let guard = emu.lock().unwrap();
         assert_eq!(pane.try_scan_text(0), None);
         drop(guard);
