@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.104"
-chrono = "0.4.45"
+chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crossterm = "0.29"
 ratatui = "0.30"
@@ -20,6 +20,8 @@ portable-pty = "0.9.0"
 signal-hook = "0.3.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Without the default features: they only add `heapless`, whose 0.7 has an open advisory.
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 libc = "0.2"
 unicode-width = "0.2"
 
