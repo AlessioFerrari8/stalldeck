@@ -3,8 +3,7 @@
 
 use super::Shared;
 use super::report::Report;
-use crate::hub::Hub;
-use crate::proto::PaneId;
+use crate::proto::{PaneId, PaneMeta};
 use chrono::{Local, Offset, Utc};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -62,18 +61,21 @@ impl Keeper {
             }
             hub.scan_screens(now, Utc::now(), Local::now().offset().fix());
             audience.refresh(hub);
-            [hub.scan_due(now), self.code_due(hub, now)].into_iter().flatten().min()
+            #[cfg(test)]
+            super::tests::end_unseen(hub, audience);
+            [hub.scan_due(now), self.code_due(audience.told_panes(), now)]
+                .into_iter()
+                .flatten()
+                .min()
         })
     }
 
-    /// When to ask again for exit codes; the round has just asked.
-    fn code_due(&mut self, hub: &mut Hub, now: Instant) -> Option<Instant> {
-        let missing = |p: &mut crate::pty::Pane| p.exited() && p.exit_code().is_none();
-        let missing: Vec<PaneId> = hub
-            .panes
-            .iter_mut()
-            .filter_map(|p| missing(p).then_some(p.id))
-            .collect();
+    /// When to ask again for exit codes. A code is missing as long as it is not in `told`, the panes
+    /// as the clients have them: asked for here, one that came since they were told would look known
+    /// and be told to nobody.
+    fn code_due(&mut self, told: &[PaneMeta], now: Instant) -> Option<Instant> {
+        let missing = told.iter().filter(|p| p.exited && p.exit_code.is_none());
+        let missing: Vec<PaneId> = missing.map(|p| p.id).collect();
         self.codes.retain(|id, _| missing.contains(id));
         for id in missing {
             self.codes.entry(id).or_insert(now + CODE_WITHIN);
@@ -85,33 +87,23 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::testing::{stats, wait_until};
-    use crate::platform::testing;
-    use crate::pty::Kind;
-    use std::sync::Arc;
 
     #[test]
     fn an_exit_code_that_never_comes_is_not_asked_for_for_ever() {
-        // It hangs up and goes on running.
-        let Some((program, args)) = testing::script("exec sleep 30 <&- >&- 2>&-", None) else {
-            return;
+        let hung_up = |exit_code| PaneMeta {
+            exited: true,
+            exit_code,
+            ..crate::proto::tests::pane()
         };
-        let wake = Arc::default();
-        let mut hub = Hub::new(stats(&wake), wake);
-        hub.program = Some(program);
-        hub.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args, (24, 80))
-            .unwrap();
-        wait_until("the hang-up", || hub.panes[0].exited());
+        let without = [hung_up(None)];
         let mut keeper = Keeper::default();
         let from = Instant::now();
-        assert_eq!(keeper.code_due(&mut hub, from), Some(from));
+        assert_eq!(keeper.code_due(&without, from), Some(from));
         let later = from + CODE_WITHIN / 2;
-        assert_eq!(keeper.code_due(&mut hub, later), Some(later));
-        assert_eq!(keeper.code_due(&mut hub, from + CODE_WITHIN), None);
-        assert_eq!(keeper.code_due(&mut hub, from + 2 * CODE_WITHIN), None, "nor again");
-        hub.panes[0].kill();
-        wait_until("the code", || hub.panes[0].exit_code().is_some());
-        keeper.code_due(&mut hub, from);
+        assert_eq!(keeper.code_due(&without, later), Some(later));
+        assert_eq!(keeper.code_due(&without, from + CODE_WITHIN), None);
+        assert_eq!(keeper.code_due(&without, from + 2 * CODE_WITHIN), None, "nor again");
+        assert_eq!(keeper.code_due(&[hung_up(Some(3))], from), None);
         assert!(keeper.codes.is_empty());
     }
 }

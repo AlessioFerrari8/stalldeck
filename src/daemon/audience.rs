@@ -73,6 +73,14 @@ impl Audience {
         });
     }
 
+    /// The panes as every client has them by now, but for how much history each has.
+    pub fn told_panes(&self) -> &[PaneMeta] {
+        match &*self.panes {
+            DaemonMsg::Panes(panes) => panes,
+            _ => &[],
+        }
+    }
+
     #[cfg(test)]
     pub fn members(&self) -> usize {
         self.members.len()
@@ -135,11 +143,11 @@ impl Audience {
     }
 
     /// Keeps the view `client` reported, as its own and for the next one that attaches. A pane that
-    /// was closed or restarted while the report was on its way is not focused again: the focus that
-    /// followed the panes stays. Returns what was kept.
+    /// was closed or restarted while the report was on its way is not focused again: the client's
+    /// own focus, which followed the panes, stays. Returns what was kept.
     pub fn viewed(&mut self, hub: &Hub, client: u64, ui: UiState) -> UiState {
         let gone = ui.focus.is_some_and(|id| hub.pane(id).is_none());
-        let focus = if gone { self.ui.focus } else { ui.focus };
+        let focus = if gone { self.view_of(client).focus } else { ui.focus };
         self.ui = UiState { focus, ..ui };
         if let Some(member) = self.members.iter_mut().find(|m| m.client.id == client) {
             member.ui = Some(self.ui);

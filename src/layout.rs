@@ -2,6 +2,7 @@
 //! deck can be opened again as it was. Plain files, no terminal: `<name>.json` in the
 //! `layouts` folder of the configuration directory.
 
+use crate::platform;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,8 @@ pub const VERSION: u32 = 1;
 pub const LAST: &str = "last";
 /// The longest layout name.
 pub const NAME_MAX: usize = 64;
+/// The largest layout file read. One of a hundred panes is some 20 KB.
+const FILE_MAX: u64 = 1 << 20;
 
 /// One pane as saved.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -78,17 +81,22 @@ pub fn save(dir: &Path, name: &str, l: &Layout) -> Result<PathBuf> {
     written.map(|()| target)
 }
 
-/// Reads `<dir>/<name>.json`.
+/// Reads `<dir>/<name>.json`, which may be a link. What is no regular file is refused, since a read
+/// of it may never end.
 pub fn load(dir: &Path, name: &str) -> Result<Layout> {
     let file = path(dir, name)?;
-    let text = match std::fs::read_to_string(&file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("no layout named `{name}` in {}", dir.display())
+    let read = platform::read_regular_capped_following(&file, FILE_MAX);
+    let Some(text) = read.with_context(|| format!("cannot read {}", file.display()))? else {
+        if !file.exists() {
+            bail!("no layout named `{name}` in {}", dir.display());
         }
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
+        bail!(
+            "{} is not a regular file of at most {} MiB",
+            file.display(),
+            FILE_MAX >> 20
+        );
     };
-    let l: Layout = serde_json::from_str(&text).with_context(|| format!("{} is not a layout", file.display()))?;
+    let l: Layout = serde_json::from_slice(&text).with_context(|| format!("{} is not a layout", file.display()))?;
     if l.version != VERSION {
         bail!(
             "{} is layout version {}; this stalldeck reads version {VERSION}",
@@ -102,6 +110,8 @@ pub fn load(dir: &Path, name: &str) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing::{self, TempDir};
+    use std::time::Duration;
 
     /// A fresh directory under the system temp dir, unique to this process and call.
     fn scratch() -> PathBuf {
@@ -188,6 +198,26 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("no layout named `nope`"));
         assert!(future.unwrap_err().to_string().contains("version 2"));
         assert!(unsafe_name.is_err());
+    }
+
+    #[test]
+    fn only_a_regular_file_of_a_reasonable_size_is_read() {
+        let d = TempDir::new("layout-files");
+        let l = sample();
+        let real = save(d.path(), "real", &l).unwrap();
+        // Linked on purpose, as from a folder of dotfiles.
+        testing::symlink(&real, &d.path().join("linked.json")).unwrap();
+        assert_eq!(load(d.path(), "linked").unwrap(), l);
+
+        testing::fifo(&d.path().join("fifo.json")).unwrap();
+        std::fs::write(d.path().join("big.json"), vec![b' '; FILE_MAX as usize + 1]).unwrap();
+        for name in ["fifo", "big"] {
+            let dir = d.path().to_path_buf();
+            let loaded = testing::in_thread(move || load(&dir, name));
+            let loaded = loaded.recv_timeout(Duration::from_secs(10)).expect("it does not wait");
+            let refused = loaded.unwrap_err().to_string();
+            assert!(refused.ends_with("is not a regular file of at most 1 MiB"), "{refused}");
+        }
     }
 
     #[test]

@@ -38,6 +38,15 @@ use std::time::{Duration, Instant};
 
 /// The longest name a pane can be given.
 pub const NAME_MAX: usize = 24;
+/// The longest path of a pane's folder, in bytes.
+const PATH_MAX: usize = 4 << 10;
+/// The longest session id a layout can name, in bytes. Those of the agents are UUIDs, of 36.
+const SESSION_MAX: usize = 128;
+/// The longest title and the longest body of an alert, in characters. Every client that attaches is
+/// sent the whole log in one message, so that `LOG_CAP` alerts have to fit one.
+const ALERT_MAX: usize = 4 << 10;
+/// How much of a text that was refused the refusal quotes, in characters.
+const QUOTE_MAX: usize = 200;
 /// How many alerts the log keeps; the oldest go first.
 pub const LOG_CAP: usize = 100;
 /// How many recent directories the new pane dialog offers.
@@ -147,7 +156,13 @@ pub struct Launch {
     tap: TapSetup,
     wake: Arc<Wake>,
     alert: Option<StartAlert>,
+    #[cfg(test)]
+    on_spawn: Option<OnSpawn>,
 }
+
+/// Runs when a program is about to be started, for a test of what a slow start holds up.
+#[cfg(test)]
+pub(crate) type OnSpawn = Arc<dyn Fn() + Send + Sync>;
 
 /// An alert to raise once the pane is in.
 struct StartAlert {
@@ -169,10 +184,14 @@ impl Launch {
     /// Starts the program. Takes a while, and reads and writes files: not for a thread that holds
     /// the Hub's lock.
     pub fn spawn(self) -> Started {
+        #[cfg(test)]
+        if let Some(on_spawn) = &self.on_spawn {
+            on_spawn();
+        }
         // Without this the program would start in the user's home instead.
         if !self.cwd.is_dir() {
             return Started {
-                pane: Err(anyhow!("{} is not a directory", self.cwd.display())),
+                pane: Err(anyhow!("{} is not a directory", quoted(&self.cwd.to_string_lossy()))),
                 note: None,
                 alert: None,
                 start: self.start,
@@ -264,6 +283,8 @@ pub struct Hub {
     /// What a pane starts in place of its kind's program, so that no test starts a real agent.
     #[cfg(test)]
     pub(crate) program: Option<String>,
+    #[cfg(test)]
+    pub(crate) on_spawn: Option<OnSpawn>,
     stats: Stats,
     wake: Arc<Wake>,
     next_id: u64,
@@ -273,7 +294,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// A Hub without panes. `wake` is raised whenever a pane's screen changes.
+    /// A Hub without panes. `wake` is raised as [`Hub::wake`] says.
     pub fn new(stats: Stats, wake: Arc<Wake>) -> Self {
         Self {
             panes: Vec::new(),
@@ -294,6 +315,8 @@ impl Hub {
             scans_done: 0,
             #[cfg(test)]
             program: None,
+            #[cfg(test)]
+            on_spawn: None,
             stats,
             wake,
             next_id: 1,
@@ -321,7 +344,8 @@ impl Hub {
         self.panes.iter_mut().map(Pane::state).collect()
     }
 
-    /// Records an alert in the log; the oldest goes past `LOG_CAP`.
+    /// Records an alert in the log; the oldest goes past `LOG_CAP`. Some of its text comes from files
+    /// and from what programs print, so it is kept to `ALERT_MAX` and to what can be shown.
     pub fn alert(&mut self, pane: Option<u64>, level: LogLevel, title: String, body: String) {
         if self.log.len() == LOG_CAP {
             self.log.pop_front();
@@ -330,8 +354,8 @@ impl Hub {
             at: Local::now(),
             pane,
             level,
-            title,
-            body,
+            title: plain(&title, ALERT_MAX),
+            body: plain(&body, ALERT_MAX),
         };
         self.log.push_back(entry.clone());
         self.events.push(HubEvent::Alert(entry));
@@ -397,8 +421,14 @@ impl Hub {
     /// that had a session is asked to continue it; when that session is open already the pane starts
     /// fresh, and `insert` raises an alert that says so. Left out instead, it would be missing from
     /// the next layout that is saved.
+    ///
+    /// The file can hold anything, and what is taken from it goes to every client with each list of
+    /// panes: a name is cleaned as a typed one is, and what is longer than it can be is refused.
     pub fn prepare_saved(&mut self, layout: &str, saved: &SavedPane, resume: bool, size: (u16, u16)) -> Result<Launch> {
-        let kind = Kind::parse(&saved.kind).with_context(|| format!("unknown kind `{}`", saved.kind))?;
+        let kind = Kind::parse(&saved.kind).with_context(|| format!("unknown kind `{}`", quoted(&saved.kind)))?;
+        if saved.session.as_ref().is_some_and(|s| s.len() > SESSION_MAX) {
+            bail!("the saved session's id is longer than {SESSION_MAX} bytes");
+        }
         let mut resumes = saved.session.clone().filter(|_| resume);
         let mut alert = None;
         if let Some(Err(open)) = resumes.as_deref().map(|s| self.check_resume(kind, s)) {
@@ -418,7 +448,7 @@ impl Hub {
             replaces: None,
         };
         Ok(Launch {
-            name: saved.name.clone(),
+            name: saved.name.as_deref().and_then(clean_name),
             // Kept even when it starts fresh, so that `R` can still continue it later.
             last_session: saved.session.clone(),
             alert,
@@ -427,8 +457,15 @@ impl Hub {
     }
 
     fn launch(&mut self, start: Start, cwd: &Path, args: Vec<String>, size: (u16, u16)) -> Result<Launch> {
+        let len = cwd.as_os_str().len();
+        if len == 0 {
+            bail!("no folder was given");
+        }
+        if len > PATH_MAX {
+            bail!("the folder's path is longer than {PATH_MAX} bytes");
+        }
         if !cwd.is_absolute() {
-            bail!("{} is not an absolute path", cwd.display());
+            bail!("{} is not an absolute path", quoted(&cwd.to_string_lossy()));
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -451,6 +488,8 @@ impl Hub {
             tap: self.tap.clone(),
             wake: self.wake.clone(),
             alert: None,
+            #[cfg(test)]
+            on_spawn: self.on_spawn.clone(),
         })
     }
 
@@ -577,9 +616,12 @@ impl Hub {
         true
     }
 
+    /// For a pane that came or went. Whoever waits is woken to look at it: what a program did before
+    /// its pane was in raised the wake too, for a Hub that did not have the pane yet.
     fn panes_changed(&mut self) {
         self.publish_panes();
         self.events.push(HubEvent::PanesChanged);
+        self.wake.raise();
     }
 
     fn publish_panes(&self) {
@@ -599,7 +641,7 @@ impl Hub {
         }
     }
 
-    /// What is raised when a pane's screen changes or its program ends.
+    /// What is raised when a pane comes or goes, its screen changes or its program ends.
     pub fn wake(&self) -> &Arc<Wake> {
         &self.wake
     }
@@ -934,11 +976,30 @@ fn stale_repeat(seen: &[(Agent, Window, DateTime<Utc>)], reading: &Reading, rese
         })
 }
 
-/// A pane name as typed: trimmed and cut to `NAME_MAX` characters; `None` when empty, which
-/// shows the project again.
+/// A pane name as typed: without control characters, trimmed and cut to `NAME_MAX` characters;
+/// `None` when empty, which shows the project again.
 pub fn clean_name(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.chars().take(NAME_MAX).collect::<String>().trim_end().to_string())
+    let shown = s.chars().filter(|c| !c.is_control());
+    let name: String = shown.skip_while(|c| c.is_whitespace()).take(NAME_MAX).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `text` for people to read: without control characters, which a terminal it is printed on would
+/// obey, and cut to `max` characters.
+fn plain(text: &str, max: usize) -> String {
+    let mut shown = text.chars().filter(|c| !c.is_control());
+    let mut out: String = shown.by_ref().take(max).collect();
+    if shown.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+/// A text that came from a client or a file, for the message that refuses it.
+fn quoted(text: &str) -> String {
+    plain(text, QUOTE_MAX)
 }
 
 /// What the tests of the Hub and those of the deck on top of it share.
@@ -1143,8 +1204,9 @@ mod tests {
 
     #[test]
     fn a_relative_folder_is_refused() {
-        let refused = error(hub().prepare(Kind::Shell, Path::new("sub"), &[], SIZE));
-        assert_eq!(refused, "sub is not an absolute path");
+        let refused = |folder: &str| error(hub().prepare(Kind::Shell, Path::new(folder), &[], SIZE));
+        assert_eq!(refused("sub"), "sub is not an absolute path");
+        assert_eq!(refused(""), "no folder was given");
     }
 
     #[test]
@@ -1350,6 +1412,38 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_pane_is_held_to_the_limits() {
+        // More than fits a message to a client.
+        let huge = "x".repeat(17 << 20);
+        let mut h = hub();
+        let named = SavedPane {
+            name: Some(huge.clone()),
+            ..saved("shell", None)
+        };
+        let launch = h.prepare_saved("work", &named, false, SIZE).unwrap();
+        assert!(launch.name == Some("x".repeat(NAME_MAX)), "it is cut");
+        let folder = SavedPane {
+            cwd: format!("/{huge}").into(),
+            ..saved("shell", None)
+        };
+        for (pane, why) in [
+            (saved(&huge, None), "unknown kind `xxx"),
+            (saved("claude", Some(&huge)), "the saved session's id is longer than"),
+            (folder, "the folder's path is longer than 4096 bytes"),
+        ] {
+            let refused = error(h.prepare_saved("work", &pane, false, SIZE));
+            assert!(refused.starts_with(why), "{:.100}", refused);
+            assert!(refused.chars().count() < 300, "{} characters", refused.len());
+        }
+        // The longest of each still opens.
+        let longest = SavedPane {
+            cwd: format!("/{}", "x".repeat(PATH_MAX - 1)).into(),
+            ..saved("claude", Some(&"x".repeat(SESSION_MAX)))
+        };
+        assert!(h.prepare_saved("work", &longest, true, SIZE).is_ok());
+    }
+
+    #[test]
     fn a_saved_agent_without_a_session_starts_fresh() {
         let launch = hub().prepare_saved("work", &saved("claude", None), true, SIZE).unwrap();
         assert!(
@@ -1531,6 +1625,28 @@ mod tests {
         assert_eq!(clean_name("  api  "), Some("api".into()));
         assert_eq!(clean_name("   "), None);
         assert_eq!(clean_name(&"a".repeat(40)).map(|n| n.chars().count()), Some(NAME_MAX));
+        assert_eq!(clean_name(" \u{1b}]0;api\u{7}\n "), Some("]0;api".into()));
+        assert_eq!(clean_name("\u{1b}\0\n"), None);
+    }
+
+    #[test]
+    fn an_alert_is_cut_and_has_no_control_characters() {
+        let mut h = hub();
+        let huge = format!("\u{1b}[2J\n{}", "é".repeat(2 * ALERT_MAX));
+        h.alert(None, LogLevel::Warn, huge.clone(), huge);
+        let entry = h.log_entry(0).unwrap().clone();
+        for text in [&entry.title, &entry.body] {
+            assert_eq!(text.chars().count(), ALERT_MAX);
+            assert!(text.starts_with("[2Jé") && text.ends_with("é…"), "{:.20}", text);
+        }
+        assert_eq!(h.take_events(), [HubEvent::Alert(entry)]);
+        h.alert(None, LogLevel::Warn, "api".into(), "x".repeat(ALERT_MAX));
+        let entry = h.log_entry(0).unwrap();
+        assert_eq!(
+            (entry.title.as_str(), entry.body.len()),
+            ("api", ALERT_MAX),
+            "nothing is cut"
+        );
     }
 
     #[test]

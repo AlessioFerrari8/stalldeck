@@ -13,8 +13,10 @@ use crate::pty::Kind;
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
-/// The longest path a client can name, in bytes.
-const PATH_MAX: usize = 4 << 10;
+/// The most arguments a client can give a program, and the most bytes in all of them: more than a
+/// person types, and far less than fits a message.
+const ARGS_MAX: usize = 1000;
+const ARGS_BYTES_MAX: usize = 128 << 10;
 
 /// The size a client asks for, within what a pane can have.
 fn clamp((rows, cols): (u16, u16)) -> (u16, u16) {
@@ -106,8 +108,8 @@ impl Shared {
         size: (u16, u16),
     ) -> Result<ReplyBody> {
         ensure!(
-            cwd.len() <= PATH_MAX,
-            "the folder's path is longer than {PATH_MAX} bytes"
+            args.len() <= ARGS_MAX && args.iter().map(String::len).sum::<usize>() <= ARGS_BYTES_MAX,
+            "too many arguments: at most {ARGS_MAX}, and {ARGS_BYTES_MAX} bytes in all"
         );
         let launch = self.with_hub(|hub, _| hub.prepare(kind.into(), Path::new(cwd), args, clamp(size)));
         let mut launch = launch?;

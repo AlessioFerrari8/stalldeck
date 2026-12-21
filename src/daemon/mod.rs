@@ -11,7 +11,7 @@
 //! | `client-N`, one per connection | the handshake, then carries out what the client sends | a read | bytes; its connection being interrupted |
 //! | `client-N-out`, one per client | writes the client's queue | its [`outbox`] | something queued; the outbox being closed |
 //! | `reaper` | ends the connections that were silent too long or have too much waiting, and at the end all that are left | the next time that is up, if any | a new connection, one to end or one that ended; the end |
-//! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit, an exit code | the [`Wake`] of the panes, or the time when a scan or an exit code is due | a pane's output or exit, a poll; the end |
+//! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit, an exit code | the [`Wake`] of the panes, or the time when a scan or an exit code is due | a pane that comes or goes, its output or exit, a poll; the end |
 //! | `stats` ([`crate::stats`]) | polls the transcripts | its interval | the interval; the end |
 //!
 //! Each pane has threads of its own besides (see [`crate::pty`]). When nothing happens none of them

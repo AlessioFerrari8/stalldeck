@@ -3,22 +3,25 @@
 
 use super::keeper::ROUND_GAP;
 use super::*;
-use crate::hub::LogLevel;
 use crate::hub::testing::{needs_you_update, stats, wait_until};
+use crate::hub::{LOG_CAP, LogLevel};
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::tap::{parse_payload, write_state};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
-    ClientMsg, Depth, FRAME_MAX, FrameError, HandshakeAnswer, Hello, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId,
-    PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind, decode, read_frame, write_frame,
+    ClientMsg, Depth, FRAME_MAX, FrameError, HandshakeAnswer, Hello, LimitsView, LogEntryView, PRE_WELCOME_MAX,
+    PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind, decode, read_frame,
+    write_frame,
 };
+use crate::pty::Kind;
 use crate::stats::{AlertMsg, NullStats, Options, PaneInfo, StatsSource, Update, start_with};
 use chrono::Utc;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Barrier, Weak};
 
 /// The name that makes the thread which is asked to give it to a pane panic, with the Hub locked.
 pub const PANIC: &str = "panic with the Hub locked";
@@ -26,11 +29,30 @@ pub const PANIC: &str = "panic with the Hub locked";
 /// As long as a pane has this name, each round of the keeper panics, with the Hub locked.
 pub const PANIC_ROUND: &str = "panic in each round";
 
+/// The program of a pane with this name ends between two steps of the keeper (see [`end_unseen`]).
+pub const ENDS_UNSEEN: &str = "ends unseen";
+
+/// Runs in each round of the keeper, right after the clients were told: ends the program of a pane
+/// called [`ENDS_UNSEEN`] that they have just heard has hung up, and has its exit code be known
+/// before the round goes on.
+pub fn end_unseen(hub: &mut Hub, audience: &Audience) {
+    let told = |id: PaneId| audience.told_panes().iter().find(|p| p.id == id);
+    for pane in &mut hub.panes {
+        if pane.name.as_deref() == Some(ENDS_UNSEEN) && told(pane.id).is_some_and(|p| p.exited && p.exit_code.is_none())
+        {
+            pane.kill();
+            wait_until("the program to end", || pane.exit_code().is_some());
+        }
+    }
+}
+
 /// How long something that must happen may take on a loaded machine.
 const SOON: Duration = Duration::from_secs(15);
 /// How long a client may be silent where a test waits for that to be over.
 const SILENCE: Duration = Duration::from_millis(300);
 const SIZE: (u16, u16) = (24, 80);
+/// The size of a message that no socket holds whole: who writes it waits for the client to read.
+const BLOCKING: usize = 4 << 20;
 
 /// A daemon that is ended when the test is over, also by a panic.
 struct Running {
@@ -148,6 +170,31 @@ impl Running {
     fn members(&self) -> usize {
         self.with_hub(|_, audience| audience.members())
     }
+
+    /// Returns when the keeper has nothing more to do: it has made no round for a while.
+    fn settle(&self) {
+        let end = Instant::now() + SOON;
+        let a_while = Duration::from_millis(500);
+        let mut rounds = self.rounds.count();
+        while self.rounds.wait(rounds, Some(Instant::now() + a_while)) {
+            assert!(Instant::now() < end, "the keeper goes on");
+            rounds = self.rounds.count();
+        }
+    }
+
+    /// Opens a pane that is put in the Hub late: when the keeper has already made its rounds for all
+    /// that the program did to be noticed, and did not know the pane.
+    fn run_and_insert_late(&self, kind: Kind, script: &str) -> Option<PaneId> {
+        let (_, args) = testing::script(script, None)?;
+        self.settle();
+        let raised = self.wake.count();
+        let launch = self.with_hub(|hub, _| hub.prepare(kind, &std::env::temp_dir(), &args, SIZE));
+        let started = launch.unwrap().spawn();
+        wait_until("the program to be noticed", || self.wake.count() > raised);
+        self.settle();
+        let (id, _) = self.with_hub(|hub, _| hub.insert(started));
+        Some(id.unwrap())
+    }
 }
 
 /// The first client message of a client with version `proto`.`minor`.
@@ -171,12 +218,35 @@ fn send_raw(mut conn: &Conn, body: &[u8]) {
     conn.write_all(body).unwrap();
 }
 
+/// Sends the length of a body of `len` bytes, and nothing of the body.
+fn announce(mut conn: &Conn, len: usize) {
+    conn.write_all(&u32::try_from(len).unwrap().to_be_bytes()).unwrap();
+}
+
 /// The next frame on `conn`, waited for with a limit.
 fn next_frame(conn: &Conn) -> Result<Vec<u8>, FrameError> {
     let conn = conn.clone();
     in_thread(move || read_frame(&conn, FRAME_MAX))
         .recv_timeout(SOON)
         .expect("a frame or the end")
+}
+
+/// Reads `conn` up to where a body of at least `len` bytes begins. Whoever writes it has encoded all
+/// of it by then, and is in the middle of writing it when that is more than a socket holds.
+fn read_up_to_a_body_of(conn: &Conn, len: usize) {
+    let conn = conn.clone();
+    let there = in_thread(move || {
+        loop {
+            let mut header = [0; 4];
+            (&conn).read_exact(&mut header).unwrap();
+            let body = u32::from_be_bytes(header) as usize;
+            if body >= len {
+                return;
+            }
+            (&conn).read_exact(&mut vec![0; body]).unwrap();
+        }
+    });
+    there.recv_timeout(SOON).expect("the large message");
 }
 
 /// Checks that the daemon has closed `conn`, which reads no more than what had been sent before.
@@ -422,17 +492,24 @@ fn garbage_closes_only_that_client() {
     let mut other = TestClient::attach(&daemon);
     // A length no `Hello` has, a `Hello` that is not one, then a message that is none.
     let long = connect(&daemon);
-    (&long).write_all(&[0xff; 4]).unwrap();
+    announce(&long, PRE_WELCOME_MAX + 1);
     let broken = connect(&daemon);
     send_raw(&broken, &[1, 0, 0xff, 0xff, 0xff]);
     let late = welcomed(&daemon);
     send_raw(&late, &[0xff; 20]);
-    for conn in [&long, &broken, &late] {
+    // After the welcome a message may be longer, up to a limit of its own.
+    let longer = welcomed(&daemon);
+    announce(&longer, FRAME_MAX + 1);
+    for conn in [&long, &broken, &late, &longer] {
         assert_closed(conn);
     }
-    let mut reports = [(); 3].map(|()| daemon.reported());
+    let mut reports = [(); 4].map(|()| daemon.reported());
     reports.sort_by_key(|r| format!("{r:?}"));
-    assert_eq!(reports, [1, 2, 3].map(|client| dropped(client, Why::BadMessage)));
+    assert_eq!(reports, [1, 2, 3, 4].map(|client| dropped(client, Why::BadMessage)));
+    other.send(&ClientMsg::Paste {
+        pane: 1,
+        text: "x".repeat(FRAME_MAX - 16),
+    });
     other.sync();
     wait_until("the broken one to leave", || daemon.members() == 1);
 }
@@ -553,6 +630,62 @@ fn the_first_messages_come_in_order() {
     );
 }
 
+/// The number of an alert that `raise` raised.
+fn number(entry: &LogEntryView) -> usize {
+    entry.title.parse().expect("a numbered alert")
+}
+
+fn raise(shared: &Shared, number: usize) {
+    shared.with_hub(|hub, _| hub.alert(None, LogLevel::Info, number.to_string(), String::new()));
+}
+
+/// Attaches ten clients while alerts are raised, from number `from` on. Gives the last number.
+fn attach_among_alerts(daemon: &Running, from: usize) -> (Vec<TestClient>, usize) {
+    let (shared, stop) = (&**daemon, &AtomicBool::new(false));
+    thread::scope(|scope| {
+        let raising = scope.spawn(move || {
+            let mut last = from;
+            // Fewer than line up for a client before it is dropped, however slowly it reads.
+            while !stop.load(Ordering::Relaxed) && last < from + outbox::MESSAGES_MAX - 100 {
+                last += 1;
+                raise(shared, last);
+                thread::sleep(Duration::from_micros(50));
+            }
+            last
+        });
+        let attaching = || (0..10).map(|_| TestClient::attach(daemon)).collect();
+        let clients = catch_unwind(AssertUnwindSafe(attaching));
+        stop.store(true, Ordering::Relaxed);
+        (clients.unwrap(), raising.join().unwrap())
+    })
+}
+
+#[test]
+fn attaching_misses_no_alert_and_repeats_none() {
+    let daemon = daemon();
+    // An alert is told once, so unlike a list of panes no later one makes up for it.
+    raise(&daemon, 0);
+    let mut raised = 0;
+    for _ in 0..15 {
+        let (clients, last) = attach_among_alerts(&daemon, raised);
+        raised = last;
+        for mut client in clients {
+            let mut heard = client.recv_until("Attached", |msg| match msg {
+                DaemonMsg::Attached { log, .. } => log.last().map(number),
+                _ => None,
+            });
+            while heard < raised {
+                let next = client.recv_until("the next alert", |msg| match msg {
+                    DaemonMsg::Alert(entry) => Some(number(&entry)),
+                    _ => None,
+                });
+                assert_eq!(next, heard + 1);
+                heard = next;
+            }
+        }
+    }
+}
+
 #[test]
 fn attaching_misses_no_change() {
     let daemon = daemon();
@@ -615,6 +748,41 @@ fn every_client_sees_changes_in_the_same_order() {
 }
 
 #[test]
+fn every_client_hears_of_alerts_in_the_order_of_the_log() {
+    let daemon = daemon();
+    let mut watching = [(); 2].map(|()| TestClient::attach(&daemon));
+    let shared: &Shared = &daemon;
+    for round in 0..20 {
+        // Together as many as the log keeps.
+        let together = Barrier::new(4);
+        thread::scope(|scope| {
+            for who in 0..4 {
+                let together = &together;
+                scope.spawn(move || {
+                    together.wait();
+                    (0..LOG_CAP / 4).for_each(|n| raise(shared, who * LOG_CAP + n));
+                });
+            }
+        });
+        let log: Vec<usize> = daemon.with_hub(|hub, _| {
+            let numbers = hub.log.iter().map(|e| number(&e.into()));
+            numbers.collect()
+        });
+        assert_eq!(log.len(), LOG_CAP);
+        for client in &mut watching {
+            let mut heard = Vec::new();
+            client.recv_until("the alerts", |msg| {
+                if let DaemonMsg::Alert(entry) = msg {
+                    heard.push(number(&entry));
+                }
+                (heard.len() == LOG_CAP).then_some(())
+            });
+            assert_eq!(heard, log, "in round {round}");
+        }
+    }
+}
+
+#[test]
 fn a_new_panes_reply_follows_the_panes_that_show_it() {
     let daemon = daemon();
     let mut client = TestClient::attach(&daemon);
@@ -643,6 +811,54 @@ fn an_exit_is_told_without_anybody_asking() {
     assert_eq!(client.panes[0].exit_code, None);
     client.panes_until("the exit code", |panes| panes[0].exit_code == Some(3));
     assert_eq!((client.panes[0].id, client.panes[0].pid), (pane, pid));
+}
+
+#[test]
+fn an_exit_code_that_comes_right_after_a_round_is_told() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    // It hangs up and goes on running, until it is ended behind the back of the round.
+    let Some((_, args)) = testing::script("exec sleep 30 <&- >&- 2>&-", None) else {
+        return;
+    };
+    let mut req = new_pane(WireKind::Shell, args);
+    if let Request::NewPane { name, .. } = &mut req {
+        *name = Some(ENDS_UNSEEN.into());
+    }
+    pane_of(client.ask(req));
+    client.panes_until("the exit", |panes| panes[0].exited);
+    assert_eq!(client.panes[0].exit_code, None);
+    client.panes_until("the exit code", |panes| panes[0].exit_code.is_some());
+}
+
+#[test]
+fn an_exit_before_the_pane_is_in_is_told_with_its_code() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let script = "exec sleep 30 <&- >&- 2>&-";
+    if daemon.run_and_insert_late(Kind::Shell, script).is_none() {
+        return;
+    }
+    client.panes_until("the pane", |panes| !panes.is_empty());
+    assert_eq!((client.panes[0].exited, client.panes[0].exit_code), (true, None));
+    // It has hung up long ago, so its end is nothing that anybody is woken for.
+    daemon.with_hub(|hub, _| hub.panes[0].kill());
+    client.panes_until("the exit code", |panes| panes[0].exit_code.is_some());
+}
+
+#[test]
+fn a_limit_on_the_screen_before_the_pane_is_in_is_told() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let script = r#"echo "You've hit your usage limit. Upgrade to Pro or try again at 3:45 PM."; sleep 30"#;
+    if daemon.run_and_insert_late(Kind::Codex, script).is_none() {
+        return;
+    }
+    let used = client.recv_until("the figure", |msg| match msg {
+        DaemonMsg::Limits(view) => Some(view.agents.first()?.windows.first()?.1.used_pct),
+        _ => None,
+    });
+    assert_eq!(used, 100.0);
 }
 
 #[test]
@@ -696,7 +912,7 @@ fn an_idle_daemon_does_nothing() {
     wait_until("the last scan", || {
         daemon.with_hub(|hub, _| hub.panes[0].rev() >= 2 && hub.scan_due(Instant::now()).is_none())
     });
-    thread::sleep(2 * ROUND_GAP);
+    daemon.settle();
     let rounds = daemon.rounds.count();
     assert!(
         !daemon
@@ -843,7 +1059,8 @@ fn served(daemon: &Running, id: u64) -> Arc<client::Client> {
 
 #[test]
 fn a_client_that_never_reads_is_dropped() {
-    let daemon = daemon();
+    // The time to say `Hello` is not up in this test: nothing but the drop itself wakes the Reaper.
+    let daemon = start(quiet(), Duration::from_secs(3600), |_| {});
     let stuck = welcomed(&daemon);
     let mut other = TestClient::attach(&daemon);
     let gone = Arc::downgrade(&served(&daemon, 0));
@@ -861,6 +1078,21 @@ fn a_client_that_never_reads_is_dropped() {
     wait_until("its threads to end", || gone.strong_count() == 0);
     assert_closed(&stuck);
     other.sync();
+}
+
+#[test]
+fn a_client_that_ends_while_it_is_written_to_is_let_go() {
+    let daemon = start(quiet(), Duration::from_secs(3600), |_| {});
+    let stuck = welcomed(&daemon);
+    let client = served(&daemon, 0);
+    client.reply(1, Err("x".repeat(BLOCKING)));
+    read_up_to_a_body_of(&stuck, BLOCKING);
+    let gone = Arc::downgrade(&client);
+    drop(client);
+    // Its reader ends at this, and has to free the sender, which waits for it to read on.
+    send_raw(&stuck, &[0xff; 20]);
+    assert_eq!(daemon.reported(), dropped(0, Why::BadMessage));
+    wait_until("both its threads to end", || gone.strong_count() == 0);
 }
 
 #[test]
@@ -919,6 +1151,7 @@ fn a_panic_while_serving_leaves_other_clients_served() {
     assert_eq!(other.panes[0].name.as_deref(), Some("still here"));
     assert_eq!(daemon.members(), 1);
     TestClient::attach(&daemon).sync();
+    assert!(daemon.reports.try_recv().is_err(), "a panic is reported once");
 }
 
 #[test]
@@ -1022,6 +1255,12 @@ fn messages_are_validated() {
     assert_eq!(refused, "the folder's path is longer than 4096 bytes");
     let refused = open("sub".into(), None, SIZE).unwrap_err();
     assert_eq!(refused, "sub is not an absolute path");
+    let refused = open("/no\u{1b}[2J\nwhere".into(), None, SIZE).unwrap_err();
+    assert_eq!(refused, "/no[2Jwhere is not a directory");
+    for args in [vec![String::new(); 1001], vec!["x".repeat(64 << 10); 3]] {
+        let refused = client.ask(new_pane(WireKind::Shell, args)).unwrap_err();
+        assert!(refused.starts_with("too many arguments"), "{refused}");
+    }
 
     let layout = "that is not a layout name: use up to 64 letters, digits, . _ -";
     let save = |name: &str| Request::SaveLayout { name: name.into() };
@@ -1030,7 +1269,7 @@ fn messages_are_validated() {
     for req in [Request::Close { pane: 99 }, restart(99), rename(99, "x")] {
         assert_eq!(client.ask(req), Err("that pane is closed".into()));
     }
-    client.ask(rename(pane.id, " logs ")).unwrap();
+    client.ask(rename(pane.id, " lo\u{1b}g\ns\0 ")).unwrap();
     assert_eq!(client.panes[0].name.as_deref(), Some("logs"));
 
     // A message, then a request, with a number no version has.
@@ -1048,6 +1287,42 @@ fn messages_are_validated() {
     }
     client.sync();
     assert_eq!(client.panes.len(), 2);
+}
+
+#[test]
+fn no_variable_a_client_sends_reaches_a_program() {
+    let dir = TempDir::new("variables");
+    save(&dir, "work", &[&temp()], 0);
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut client = TestClient::attach(&daemon);
+    // Written for the shell of the tests, which has a twin on no other system.
+    if testing::script("", None).is_none() {
+        return;
+    }
+    let sent = vec![("STALLDECK_TEST".to_string(), "x".to_string())];
+    let mut requests = [new_pane(WireKind::Shell, vec![]), restart(1), load("work")];
+    for req in &mut requests {
+        let (Request::NewPane { env, .. } | Request::Restart { env, .. } | Request::LoadLayout { env, .. }) = req
+        else {
+            panic!("{req:?} starts nothing");
+        };
+        *env = sent.clone();
+    }
+    for req in requests {
+        let what = format!("{req:?}");
+        client.ask(req).unwrap();
+        let pane = client.panes[0].id;
+        let ask = "printf '\\033]2;[%s]\\007' \"$STALLDECK_TEST\"\n";
+        daemon.with_hub(|hub, _| hub.paste(pane, ask));
+        client.panes_until("the title", |panes| panes[0].title.starts_with('['));
+        assert_eq!(client.panes[0].title, "[]", "{what}");
+        daemon.with_hub(|hub, _| hub.paste(pane, "exit\n"));
+        client.panes_until("the exit", |panes| panes[0].exited);
+        // The restart needs the pane, the layout needs that there is none.
+        if what.starts_with("Restart") {
+            client.ask(Request::Close { pane }).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -1079,7 +1354,7 @@ fn two_clients_restart_one_pane_once() {
     }
 }
 
-/// Saves a layout of one shell in each of `folders`, the one at `focus` focused, with the grid.
+/// Saves a layout of one shell in each of `folders`, the one at `focus` focused.
 fn save(dir: &TempDir, name: &str, folders: &[&str], focus: usize) {
     let pane = |folder: &&str| SavedPane {
         kind: "shell".into(),
@@ -1087,9 +1362,14 @@ fn save(dir: &TempDir, name: &str, folders: &[&str], focus: usize) {
         name: None,
         session: None,
     };
+    save_panes(dir, name, folders.iter().map(pane).collect(), focus);
+}
+
+/// Saves a layout of `panes`, the one at `focus` focused, with the grid.
+fn save_panes(dir: &TempDir, name: &str, panes: Vec<SavedPane>, focus: usize) {
     let saved = Layout {
         version: layout::VERSION,
-        panes: folders.iter().map(pane).collect(),
+        panes,
         focus,
         grid: true,
         sidebar: false,
@@ -1117,6 +1397,69 @@ fn two_clients_load_a_layout_once() {
         let done = answers.iter().filter(|a| a.is_ok()).count();
         assert_eq!((done, daemon.panes().len()), (1, 2), "{answers:?}");
     }
+}
+
+/// Whether the Hub's lock is to be had, asked from a thread that must not hold it. Another one that
+/// has it for a moment is waited for.
+fn hub_is_free(shared: &Weak<Shared>) -> bool {
+    let shared = shared.upgrade().expect("a daemon that is served");
+    let end = Instant::now() + Duration::from_secs(5);
+    while shared.hub.try_lock().is_err() {
+        if Instant::now() > end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[test]
+fn a_program_is_started_without_the_hubs_lock() {
+    let dir = TempDir::new("start-unlocked");
+    save(&dir, "work", &[&temp()], 0);
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let (tell, told) = channel();
+    let shared = Arc::downgrade(&daemon.daemon.shared);
+    daemon.with_hub(|hub, _| {
+        hub.on_spawn = Some(Arc::new(move || {
+            let _ = tell.send(hub_is_free(&shared));
+        }));
+    });
+    let mut client = TestClient::attach(&daemon);
+    assert!(client.ask(load("work")).is_ok());
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "a layout's pane");
+    let pane = client.shell();
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "a new pane");
+    daemon.with_hub(|hub, _| hub.panes[1].kill());
+    client.panes_until("the exit", |panes| panes[1].exited);
+    client.ask(restart(pane)).unwrap();
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "a restart");
+}
+
+#[test]
+fn a_program_is_ended_without_the_hubs_lock() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let (tell, told) = channel();
+    let watch = |pane: PaneId| {
+        let (tell, shared) = (tell.clone(), Arc::downgrade(&daemon.daemon.shared));
+        daemon.with_hub(|hub, _| {
+            let pane = hub.panes.iter_mut().find(|p| p.id == pane).expect("the pane");
+            pane.on_drop = Some(Box::new(move || {
+                let _ = tell.send(hub_is_free(&shared));
+            }));
+        });
+    };
+    let [closed, restarted, left] = [(); 3].map(|()| client.shell());
+    [closed, restarted, left].into_iter().for_each(&watch);
+    client.ask(Request::Close { pane: closed }).unwrap();
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "a pane that is closed");
+    daemon.with_hub(|hub, _| hub.panes[0].kill());
+    client.panes_until("the exit", |panes| panes[0].exited);
+    client.ask(restart(restarted)).unwrap();
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "the old one after a restart");
+    daemon.daemon.shutdown();
+    assert_eq!(told.recv_timeout(SOON), Ok(true), "one that is left at the end");
 }
 
 #[test]
@@ -1152,6 +1495,68 @@ fn a_layout_is_loaded_by_v2s_rules() {
         client.ask(Request::Close { pane }).unwrap();
     }
     assert!(client.ask(load("work")).is_ok(), "the first load is over");
+}
+
+#[test]
+fn a_layout_of_endless_texts_harms_no_client() {
+    let dir = TempDir::new("endless");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let [mut asking, mut other] = [(); 2].map(|()| TestClient::attach(&daemon));
+    // Close to all that a layout can hold.
+    let huge = "x".repeat(900 << 10);
+    let shell = SavedPane {
+        kind: "shell".into(),
+        cwd: temp().into(),
+        name: None,
+        session: None,
+    };
+    let kind = SavedPane {
+        kind: huge.clone(),
+        ..shell.clone()
+    };
+    let cwd = SavedPane {
+        cwd: format!("/{huge}").into(),
+        ..shell.clone()
+    };
+    let session = SavedPane {
+        session: Some(huge.clone()),
+        ..shell.clone()
+    };
+    let name = SavedPane {
+        name: Some(huge),
+        ..shell
+    };
+    for (called, pane) in [("kind", kind), ("cwd", cwd), ("session", session), ("name", name)] {
+        save_panes(&dir, called, vec![pane], 0);
+    }
+    // Kept whole, the alerts of so many loads would not fit the first messages of a client.
+    for n in 0..21 {
+        let ui = UiState {
+            focus: None,
+            grid: true,
+            sidebar: false,
+        };
+        let loaded = asking.ask(load(["kind", "cwd", "session"][n % 3]));
+        assert_eq!(loaded, Ok(ReplyBody::Loaded { ui }), "no pane of it opens");
+    }
+    let mut late = TestClient::attach(&daemon);
+    let log = late.recv_until("Attached", |msg| match msg {
+        DaemonMsg::Attached { log, .. } => Some(log),
+        _ => None,
+    });
+    assert_eq!(log.len(), 21);
+    assert!(log.iter().all(|entry| entry.body.len() < 300));
+
+    assert!(asking.ask(load("name")).is_ok());
+    for client in [&mut asking, &mut other, &mut late] {
+        client.sync();
+        let names: Vec<_> = client.panes.iter().map(|p| p.name.clone()).collect();
+        assert!(names == [Some("x".repeat(24))], "it is cut to what a name can be");
+    }
+    assert!(
+        daemon.reports.try_recv().is_err(),
+        "nobody was dropped and nothing left out"
+    );
 }
 
 #[test]
@@ -1200,6 +1605,29 @@ fn a_restart_keeps_the_remembered_focus() {
     assert_eq!(focus(), Some(middle));
     client.ask(Request::Close { pane: middle }).unwrap();
     assert_eq!(focus(), None);
+}
+
+#[test]
+fn a_late_report_leaves_a_client_its_own_focus() {
+    let dir = TempDir::new("own-focus");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let [mut a, mut b] = [(); 2].map(|()| TestClient::attach(&daemon));
+    let other = a.shell();
+    let Some(exited) = a.run("exit 0") else { return };
+    a.view(Some(exited), false, true);
+    a.sync();
+    b.view(Some(other), false, true);
+    b.panes_until("the exit", |panes| panes.len() == 2 && panes[1].exited);
+    let new = pane_of(b.ask(restart(exited)));
+    let saved = |client: &mut TestClient| {
+        client.ask(Request::SaveLayout { name: "now".into() }).unwrap();
+        layout::load(dir.path(), "now").unwrap().focus
+    };
+    assert_eq!(saved(&mut a), 1, "it follows the restart of another client");
+    // This was on its way when the pane was restarted.
+    a.view(Some(exited), false, true);
+    assert_eq!(saved(&mut a), 1, "its own focus, not the one of the other client");
+    assert_eq!(ids(&daemon.panes()), [other, new]);
 }
 
 #[test]
@@ -1254,11 +1682,10 @@ fn nobody_is_taken_once_the_end_has_begun() {
 #[test]
 fn a_client_that_does_not_read_its_bye_does_not_hold_up_the_end() {
     let daemon = daemon();
-    let _stuck = welcomed(&daemon);
-    let client = served(&daemon, 0);
-    // More than a socket holds: its sender is stuck in the middle of it.
-    client.reply(1, Err("x".repeat(4 << 20)));
-    drop(client);
+    let stuck = welcomed(&daemon);
+    served(&daemon, 0).reply(1, Err("x".repeat(BLOCKING)));
+    // Its sender is stuck by now: how long the encoding takes is not what is measured.
+    read_up_to_a_body_of(&stuck, BLOCKING);
     let from = Instant::now();
     daemon.daemon.shutdown();
     let took = from.elapsed();

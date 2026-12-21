@@ -104,6 +104,7 @@ mod tests {
                 let _ = told.recv();
             })
             .unwrap();
+        wait_until("the first two to end", || threads.running() == 1);
         assert_eq!(threads.join(Duration::from_millis(50)), 1, "one is still at it");
         drop(go_on);
         assert_eq!(threads.join(SOON), 0);
