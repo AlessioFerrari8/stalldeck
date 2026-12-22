@@ -166,12 +166,6 @@ impl Scene {
         self.endpoint.path()
     }
 
-    /// The file `<socket>.<ending>`.
-    pub fn beside(&self, ending: &str) -> PathBuf {
-        self.socket()
-            .with_file_name(format!("{}.{ending}", stalldeck::runtime::SOCKET))
-    }
-
     /// The daemon's log.
     pub fn log(&self) -> PathBuf {
         self.path("state").join("stalldeck/daemon.log")
@@ -243,14 +237,37 @@ impl Scene {
     }
 
     fn kill_server(&self) {
-        self.run(&["kill-server", "--yes"]);
+        drop(self.guard(self.socket()));
+    }
+
+    /// Has the daemon at `socket` be ended when the answer goes, also by a panic. For one at another
+    /// place than the scene's own, which needs none.
+    pub fn guard(&self, socket: &Path) -> Guard<'_> {
+        Guard {
+            scene: self,
+            socket: socket.to_path_buf(),
+        }
     }
 }
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        if self.socket().exists() {
-            self.kill_server();
+        self.kill_server();
+    }
+}
+
+/// See [`Scene::guard`].
+pub struct Guard<'a> {
+    scene: &'a Scene,
+    socket: PathBuf,
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if self.socket.exists() {
+            let mut cmd = self.scene.stalldeck(&["kill-server", "--yes", "--socket"]);
+            cmd.arg(&self.socket);
+            self.scene.output(cmd, "");
         }
     }
 }
@@ -432,12 +449,17 @@ impl Client {
 
     /// Has the daemon send the pictures of `pane`.
     pub fn show(&self, pane: PaneId) {
+        self.show_as(pane, 24, 80);
+    }
+
+    /// As [`Client::show`], with `rows` and `cols` for the pane.
+    pub fn show_as(&self, pane: PaneId, rows: u16, cols: u16) {
         let ui = UiState {
             focus: Some(pane),
             grid: false,
             sidebar: true,
         };
-        let panes = vec![(pane, 24, 80)];
+        let panes = vec![(pane, rows, cols)];
         self.send(&ClientMsg::View { panes, ui });
     }
 

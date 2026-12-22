@@ -2962,6 +2962,24 @@ fn shutdown_ends_every_thread() {
     assert!(Conn::connect(daemon.at.path()).is_err());
 }
 
+#[test]
+fn a_daemon_removes_no_socket_but_its_own() {
+    let daemon = daemon();
+    let path = daemon.at.path();
+    if crate::platform::socket_id(path).is_none() {
+        return;
+    }
+    // Somebody else listens there by now. What wakes the daemon's own thread goes there too.
+    let aside = path.with_file_name("aside");
+    std::fs::rename(path, &aside).unwrap();
+    let _other = Listener::bind(path).unwrap();
+    daemon.begin_end("a test is over");
+    Conn::connect(&aside).unwrap();
+    daemon.daemon.wait();
+    daemon.daemon.remove_socket();
+    assert!(path.exists());
+}
+
 /// Says hello on `conn`, and gives the answer, or `None` when it was closed without one.
 fn greet(conn: &Conn) -> Option<HandshakeAnswer> {
     // A daemon that has closed it may have answered before.
@@ -2975,7 +2993,7 @@ fn patient() -> Deadlines {
         hello: SOON,
         bye: SOON,
         threads: 2 * SOON,
-        ..Deadlines::default()
+        first_client: Duration::from_secs(3600),
     }
 }
 
@@ -2991,6 +3009,36 @@ fn a_connection_to_a_leaving_daemon_gets_leaving() {
     assert_closed(&late);
     daemon.daemon.wait();
     assert!(!daemon.at.path().exists());
+}
+
+#[test]
+fn who_says_hello_as_the_end_is_decided_gets_leaving() {
+    let daemon = start_within(patient(), quiet(), |_| {});
+    let late = connect(&daemon);
+    wait_until("it to be taken", || daemon.threads.running() == 4);
+    daemon.with_hub(|_, _| {
+        write_frame(&late, &hello(PROTO_MAJOR, PROTO_MINOR)).unwrap();
+        // For its thread to get as far as it can without the Hub. Nothing tells when it has: were this too
+        // short, an answer that was looked for too early would go unnoticed, and nothing else.
+        thread::sleep(Duration::from_millis(200));
+        daemon.end.raise();
+    });
+    daemon.wake_for_the_end();
+    let answer = next_frame(&late).unwrap();
+    assert_eq!(decode::<HandshakeAnswer>(&answer).unwrap(), HandshakeAnswer::Leaving);
+}
+
+#[test]
+fn the_end_begins_in_the_step_that_decides_it() {
+    let daemon = daemon();
+    let _last = TestClient::attach(&daemon);
+    let decided = daemon.with_hub(|hub, audience| {
+        audience.leave(0);
+        // Whoever has the Hub next finds the end begun.
+        (daemon.leave_if_empty(hub, audience), daemon.is_ending())
+    });
+    daemon.wake_for_the_end();
+    assert_eq!(decided, (true, true));
 }
 
 #[test]
@@ -3064,24 +3112,59 @@ fn an_exited_pane_keeps_the_daemon() {
     assert_eq!(ids(&again.panes), [pane]);
 }
 
-#[test]
-fn who_never_attached_ends_only_a_daemon_that_waited_long() {
-    let within = |first_client| Deadlines {
+/// A daemon that waits `first_client` for one.
+fn waiting(first_client: Duration) -> Running {
+    let deadlines = Deadlines {
         first_client,
         ..patient()
     };
-    for (first_client, ends) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
-        let daemon = start_within(within(first_client), quiet(), |_| {});
-        assert!(!daemon.is_ending(), "nobody has come yet");
+    start_within(deadlines, quiet(), |_| {})
+}
+
+#[test]
+fn a_daemon_that_nobody_comes_to_ends_by_itself() {
+    let limit = Duration::from_millis(200);
+    let daemon = waiting(limit);
+    wait_until("the daemon to give up", || daemon.is_ending());
+    assert!(daemon.started.elapsed() >= limit);
+    daemon.daemon.wait();
+    assert!(!daemon.at.path().exists());
+    assert_eq!(daemon.reported(), Report::Ended);
+}
+
+#[test]
+fn who_never_attached_ends_only_a_daemon_that_waited_long() {
+    for (limit, over) in [(Duration::from_secs(3600), false), (Duration::from_secs(3), true)] {
+        let daemon = waiting(limit);
         let stranger = connect(&daemon);
         wait_until("it to be taken", || daemon.threads.running() == 4);
+        if over {
+            wait_until("the time to be over", || daemon.started.elapsed() > limit + SILENCE);
+            assert!(!daemon.is_ending(), "it may still say who it is");
+        }
         stranger.interrupt();
-        if ends {
-            daemon.daemon.wait();
+        if over {
+            wait_until("the daemon to leave", || daemon.is_ending());
         } else {
             wait_until("it to leave", || daemon.threads.running() == 3);
             assert!(!daemon.is_ending());
         }
+    }
+}
+
+#[test]
+fn a_daemon_somebody_came_to_outlives_the_wait_for_the_first() {
+    let limit = Duration::from_secs(3);
+    for leaves in [false, true] {
+        let daemon = waiting(limit);
+        let mut client = TestClient::attach(&daemon);
+        if leaves {
+            client.shell();
+            drop(client);
+        }
+        wait_until("the time to be over", || daemon.started.elapsed() > limit + SILENCE);
+        assert!(!daemon.is_ending());
+        TestClient::attach(&daemon).sync();
     }
 }
 

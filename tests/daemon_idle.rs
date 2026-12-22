@@ -4,28 +4,24 @@
 mod common;
 
 use common::{Client, Scene, cpu_time};
+use stalldeck::proto::DaemonMsg;
 use std::time::{Duration, Instant};
 
-/// What an idle daemon may use of one processor, in percent.
-const MAX: f64 = 5.0;
+/// How long each measurement takes.
+const TIME: Duration = Duration::from_secs(3);
 
-/// The share of one processor that process `pid` uses during `idle`, in percent. `None` where it cannot
-/// be measured. One that is too high is measured again, twice at most: on a machine that is busy with
-/// something else the same work takes more time, and never less.
-fn load(pid: u32, mut idle: impl FnMut()) -> Option<f64> {
-    let mut measure = || {
+/// The shares of one processor that process `pid` used during `idle`, in percent. `None` where they cannot
+/// be measured. One that is not below `max` is measured again, twice at most: on a machine that is busy
+/// with something else the same work takes more time, and never less. So the last one is what counts.
+fn load(pid: u32, max: f64, mut idle: impl FnMut()) -> Option<Vec<f64>> {
+    let mut measured = Vec::new();
+    while measured.len() < 3 && measured.last().is_none_or(|&last| last >= max) {
         let (from, before) = (Instant::now(), cpu_time(pid)?);
         idle();
         let used = cpu_time(pid)?.saturating_sub(before);
-        Some(100.0 * used.as_secs_f64() / from.elapsed().as_secs_f64())
-    };
-    let mut lowest = measure()?;
-    for _ in 0..2 {
-        if lowest >= MAX {
-            lowest = lowest.min(measure()?);
-        }
+        measured.push(100.0 * used.as_secs_f64() / from.elapsed().as_secs_f64());
     }
-    Some(lowest)
+    Some(measured)
 }
 
 /// Reads what comes, for so long.
@@ -36,22 +32,44 @@ fn read_for(client: &mut Client, time: Duration) {
     }
 }
 
-#[test]
-fn idle_daemon_uses_no_cpu() {
-    let time = Duration::from_secs(3);
+/// Checks that a daemon with `flags` that has an idle shell uses less than `max` percent of one processor,
+/// without a client and with one that shows the shell. Returns whether that could be measured.
+fn stays_below(max: f64, flags: &[&str]) -> bool {
     let scene = Scene::new("idle");
-    let mut daemon = scene.start(&[]);
-    let Some(alone) = load(daemon.pid(), || std::thread::sleep(time)) else {
-        println!("skipped: this system does not tell what time a process has used");
-        return;
+    let mut daemon = scene.start(flags);
+    let mut client = scene.attach();
+    // The first poll has more to do than the others.
+    client.until("the first poll", |msg| matches!(msg, DaemonMsg::Stats(_)).then_some(()));
+    let pane = client.open(&[]);
+    let show = |client: &mut Client| {
+        client.show(pane);
+        client.picture_until(pane, "the prompt", |rows| !rows[0].is_empty());
+    };
+    show(&mut client);
+    drop(client);
+    let Some(alone) = load(daemon.pid(), max, || std::thread::sleep(TIME)) else {
+        return false;
     };
     let mut client = scene.attach();
-    let pane = client.open(&[]);
-    client.show(pane);
-    client.picture_until(pane, "the prompt", |rows| !rows[0].is_empty());
-    let watched = load(daemon.pid(), || read_for(&mut client, time)).expect("as before");
+    show(&mut client);
+    let watched = load(daemon.pid(), max, || read_for(&mut client, TIME)).expect("as before");
     assert!(daemon.is_alive());
-    let measured = format!("{alone:.2} % of one processor without a client, {watched:.2} % with one");
+    let measured = format!("{flags:?}: % of one processor without a client {alone:.2?}, with one {watched:.2?}");
     println!("{measured}");
-    assert!(alone < MAX && watched < MAX, "{measured}");
+    for loads in [alone, watched] {
+        assert!(
+            loads.last().is_some_and(|&last| last < max),
+            "not below {max}: {measured}"
+        );
+    }
+    true
+}
+
+#[test]
+fn idle_daemon_uses_no_cpu() {
+    // One that does not poll has nothing to do at all, however many processes the machine has. What the
+    // polls cost is mostly the time it takes to look at all of those.
+    if !(stays_below(1.0, &["--interval", "3600000"]) && stays_below(5.0, &[])) {
+        println!("skipped: this system does not tell what time a process has used");
+    }
 }

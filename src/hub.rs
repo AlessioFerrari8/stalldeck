@@ -134,9 +134,10 @@ pub fn summary(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<String> {
         .map(|e| {
             [
                 e.kind.label().to_string(),
-                // The name of a folder can be anything.
+                // The name of a folder can be anything, and so can that of a model: any program can write
+                // a transcript.
                 plain(&e.label(), usize::MAX),
-                fmt::model(e.model.as_deref()),
+                plain(&fmt::model(e.model.as_deref()), usize::MAX),
                 format!("{} tok", fmt::tokens(e.tokens)),
                 fmt::cost(e.cost),
             ]

@@ -47,7 +47,7 @@ impl Shared {
             }
         };
         // Before the listener goes: nobody is to find a socket that does not answer (spec §4.3).
-        let _ = std::fs::remove_file(&self.socket);
+        self.remove_socket();
         // Those who found it before that are told, too. The connection that woke this thread up is one
         // of them, and does not mind.
         let mut late = conn.ok();

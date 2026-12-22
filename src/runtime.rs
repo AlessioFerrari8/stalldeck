@@ -13,6 +13,7 @@
 use crate::platform::{self, Env};
 use crate::transport::{Conn, ConnectError};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ pub fn no_daemon(socket: &Path) -> String {
 }
 
 /// How long to leave a lock or a socket alone that was not to be had.
-const RETRY: Duration = Duration::from_millis(25);
+pub const RETRY: Duration = Duration::from_millis(25);
 /// How long a daemon that has removed its socket is given to be gone.
 pub const LEAVING: Duration = Duration::from_secs(2);
 
@@ -101,8 +102,8 @@ pub fn lock(path: &Path, limit: Duration) -> io::Result<Option<Lock>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     socket: PathBuf,
-    /// Whether the socket is the one in the runtime directory, which is stalldeck's own. The directory
-    /// of another one is the user's.
+    /// Whether the socket is the one in the runtime directory, which is stalldeck's own and is to be
+    /// private. The directory of another one is the user's. Nothing else depends on it.
     own_dir: bool,
 }
 
@@ -132,15 +133,16 @@ impl Place {
         self.beside("pid")
     }
 
-    /// A directory of the user's can have the sockets of several daemons, so there the files are named
-    /// after the socket.
+    /// The files go by the socket's name alone, whatever this process takes for the runtime directory and
+    /// however the path is spelled: with others, two daemons could be at one socket. Those of [`SOCKET`]
+    /// have the names of spec §4.3. Any other has its own in them, since a directory of the user's can
+    /// have the sockets of several daemons. One called `daemon` beside a `sock` would have the same
+    /// ones: the second of the two does not start.
     fn beside(&self, ending: &str) -> PathBuf {
-        if self.own_dir {
-            return dir_of(&self.socket).join(format!("daemon.{ending}"));
-        }
-        let mut path = self.socket.clone().into_os_string();
-        path.push(format!(".{ending}"));
-        path.into()
+        let name = self.socket.file_name().filter(|name| *name != SOCKET);
+        let mut file = name.unwrap_or(OsStr::new("daemon")).to_os_string();
+        file.push(format!(".{ending}"));
+        dir_of(&self.socket).join(file)
     }
 
     /// Makes the directory ready for a daemon, or refuses it when another user could get at the socket.
@@ -292,7 +294,7 @@ pub fn autostart(place: &Place, daemon: &mut Command, limits: StartLimits) -> Re
 mod tests {
     use super::*;
     use crate::platform::SOCKET_PATH_MAX;
-    use crate::platform::testing::{TempDir, in_thread, mode_of, set_mode};
+    use crate::platform::testing::{TempDir, in_thread, mode_of, set_mode, symlink};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
@@ -353,14 +355,36 @@ mod tests {
         let files = |place: Place| [place.lock_file(), place.pid_file()];
         let own = place(None);
         let dir = own.socket().parent().unwrap().to_path_buf();
-        let named = [dir.join("daemon.lock"), dir.join("daemon.pid")];
-        assert_eq!(files(own.clone()), named);
-        // As the daemon is told of it by the client that starts it.
-        assert_eq!(files(place(Some(own.socket()))), named);
+        assert_eq!(files(own), [dir.join("daemon.lock"), dir.join("daemon.pid")]);
         // Two in one directory have files of their own.
         let [a, b] = ["/work/a", "/work/b.sock"].map(|p| files(place(Some(Path::new(p)))));
         assert_eq!(a, ["/work/a.lock", "/work/a.pid"].map(PathBuf::from));
         assert_eq!(b, ["/work/b.sock.lock", "/work/b.sock.pid"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn one_socket_has_one_pair_of_locks_however_it_is_found() {
+        let files = |place: &Place| [place.lock_file(), place.pid_file()];
+        let own = Place::find(&env(&[RUNTIME]), None).unwrap();
+        let elsewhere = env(&[("XDG_RUNTIME_DIR", "/y")]);
+        let named = Place::find(&elsewhere, Some(own.socket())).unwrap();
+        assert_eq!(files(&named), files(&own));
+
+        let base = TempDir::new("runtime-spelled");
+        let [dir, link] = ["run", "link"].map(|name| base.path().join(name));
+        std::fs::create_dir(&dir).unwrap();
+        if symlink(&dir, &link).is_err() {
+            return;
+        }
+        let own = Place {
+            socket: dir.join(SOCKET),
+            own_dir: true,
+        };
+        let linked = Place::find(&elsewhere, Some(&link.join(SOCKET))).unwrap();
+        let _held = files(&own).map(|file| lock(&file, Duration::ZERO).unwrap().unwrap());
+        for file in files(&linked) {
+            assert!(lock(&file, Duration::ZERO).unwrap().is_none(), "{}", file.display());
+        }
     }
 
     #[test]
@@ -429,6 +453,7 @@ mod tests {
         let path = dir.path().join("daemon.lock");
         let held = lock(&path, Duration::ZERO).unwrap().unwrap();
         let from = Instant::now();
+        assert_eq!(RETRY, Duration::from_millis(25));
         let limit = Duration::from_millis(80);
         assert!(lock(&path, limit).unwrap().is_none());
         assert!(from.elapsed() >= limit, "{:?}", from.elapsed());

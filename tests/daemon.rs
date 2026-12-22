@@ -9,6 +9,8 @@ use stalldeck::runtime::{self, Connected, Place, StartLimits, autostart};
 use stalldeck::transport::Conn;
 use std::path::Path;
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,13 @@ fn nothing(scene: &Scene) -> Command {
     Command::new(scene.path("no-such-program"))
 }
 
+/// Which file the socket at `path` is, if there is one.
+#[cfg(unix)]
+fn inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|meta| meta.ino())
+}
+
 /// The lines of the daemon's log, of every daemon the scene had.
 fn log(scene: &Scene) -> Vec<String> {
     let text = std::fs::read_to_string(scene.log()).unwrap_or_default();
@@ -50,6 +59,17 @@ fn ls_starts_nothing_and_says_where_it_looked() {
     assert_eq!(ran.out, "", "what is not a pane is no line of the list");
     let left = std::fs::read_dir(scene.socket().parent().unwrap()).unwrap().count();
     assert_eq!(left, 0, "it made nothing there");
+}
+
+/// So a script can tell a mistake of its own from a daemon that is not there.
+#[test]
+fn a_usage_error_has_an_exit_code_of_its_own() {
+    let scene = Scene::new("d-usage");
+    for args in [["ls", "--bogus"], ["--no-bell", "ls"]] {
+        let ran = scene.run(&args);
+        assert_eq!((ran.code, ran.out.as_str()), (Some(2), ""), "{ran:?}");
+        assert!(!ran.err.is_empty(), "{args:?}");
+    }
 }
 
 #[test]
@@ -211,20 +231,75 @@ fn two_starters_over_a_stale_socket_make_one_daemon() {
     }
 }
 
+/// It may be the one that a daemon somebody else has just started is about to replace, or has replaced.
+#[cfg(unix)]
+#[test]
+fn a_starter_leaves_a_stale_socket_where_it_is() {
+    let scene = Scene::new("d-stale-start");
+    leave_a_socket(scene.socket());
+    let before = inode(scene.socket());
+    let place = place(&scene);
+    let starting = runtime::lock(&place.lock_file(), Duration::ZERO).unwrap().unwrap();
+    let limits = StartLimits {
+        lock: Duration::ZERO,
+        ..patient()
+    };
+    autostart(&place, &mut nothing(&scene), limits).unwrap_err();
+    assert_eq!(inode(scene.socket()), before, "without the lock");
+    drop(starting);
+    autostart(&place, &mut nothing(&scene), patient()).unwrap_err();
+    assert_eq!(inode(scene.socket()), before, "with the lock");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_second_starter_never_removes_a_live_socket() {
-    use std::os::unix::fs::MetadataExt;
     let scene = Scene::new("d-second");
     let daemon = scene.start(&[]);
-    let inode = || std::fs::metadata(scene.socket()).unwrap().ino();
-    let before = inode();
+    let before = inode(scene.socket());
     let second = autostart(&place(&scene), &mut nothing(&scene), patient()).unwrap();
     assert!(!second.started);
     // The daemon leaves with it.
     let client = common::Client::over(second.conn);
     assert_eq!(client.pid, daemon.pid());
-    assert_eq!(inode(), before);
+    assert_eq!(inode(scene.socket()), before);
+}
+
+/// The lock file of the first one is there when the second one starts.
+#[test]
+fn a_daemon_can_be_started_where_one_has_ended() {
+    let scene = Scene::new("d-again");
+    let place = place(&scene);
+    for round in 0..2 {
+        let started = autostart(&place, &mut scene.daemon(&[]), patient()).unwrap();
+        assert!(started.started, "round {round}");
+        let client = common::Client::over(started.conn);
+        client.kill_server();
+        assert!(place.pid_file().exists());
+        let gone = runtime::lock(&place.pid_file(), common::SOON).unwrap();
+        assert!(gone.is_some(), "round {round}");
+    }
+}
+
+/// Neither the hang-up of the client's terminal reaches it, nor does whoever reads the client's output
+/// wait for a daemon that still has the other end.
+#[cfg(unix)]
+#[test]
+fn a_started_daemon_has_nothing_of_its_clients() {
+    let scene = Scene::new("d-detached");
+    let mut cmd = scene.daemon(&[]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let started = autostart(&place(&scene), &mut cmd, patient()).unwrap();
+    let client = common::Client::over(started.conn);
+    let pid = libc::pid_t::try_from(client.pid).unwrap();
+    // SAFETY: `getsid` only reads, whatever number it is given.
+    assert_eq!(unsafe { libc::getsid(pid) }, pid);
+    if cfg!(target_os = "linux") {
+        for fd in 0..3 {
+            let open = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+            assert_eq!(open, Path::new("/dev/null"), "file descriptor {fd}");
+        }
+    }
 }
 
 #[test]
@@ -285,6 +360,29 @@ fn a_daemon_whose_lock_file_was_removed_keeps_its_socket() {
     let ran = scene.output(scene.daemon(&[]), "");
     assert!(ran.err.contains("a daemon is running already"), "{ran:?}");
     assert_eq!(scene.attach().pid, daemon.pid());
+}
+
+/// With its socket and its lock file deleted, another one can start beside it.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_ends_leaves_the_socket_of_another_one() {
+    let scene = Scene::new("d-two-live");
+    let mut first = scene.start(&[]);
+    let last = scene.attach();
+    assert_eq!(last.pid, first.pid());
+    for file in [scene.socket(), &place(&scene).pid_file()] {
+        std::fs::remove_file(file).unwrap();
+    }
+    let second = scene.start(&[]);
+    let mut client = scene.attach();
+    assert_eq!(client.pid, second.pid());
+    client.open(&[]);
+    let before = inode(scene.socket());
+    drop(last);
+    assert_eq!(first.ends(), Some(0));
+    assert_eq!(inode(scene.socket()), before);
+    let ran = scene.run(&["ls"]);
+    assert!(ran.out.starts_with("1  shell"), "{ran:?}");
 }
 
 #[test]
@@ -354,6 +452,7 @@ fn the_runtime_directory_is_made_for_a_daemon() {
     assert!(ls.err.contains(&format!("(looked in {})", dir.display())), "{ls:?}");
     assert!(!dir.exists());
 
+    let _ended = scene.guard(place.socket());
     let started = autostart(&place, &mut told(scene.daemon(&[])), patient()).unwrap();
     assert!(started.started);
     let mut names: Vec<_> = std::fs::read_dir(&dir)
@@ -362,6 +461,10 @@ fn the_runtime_directory_is_made_for_a_daemon() {
         .collect();
     names.sort();
     assert_eq!(names, ["daemon.lock", "daemon.pid", "sock"]);
+    for file in [place.lock_file(), place.pid_file()] {
+        let len = std::fs::metadata(&file).unwrap().len();
+        assert_eq!(len, 0, "{} is only locked", file.display());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -441,11 +544,14 @@ fn a_daemon_that_does_not_come_up_is_an_error() {
         listen: Duration::from_millis(200),
         ..patient()
     };
-    let start = |mut cmd: Command| autostart(&place, &mut cmd, limits).unwrap_err().to_string();
+    let start_within = |mut cmd, limits| autostart(&place, &mut cmd, limits).unwrap_err().to_string();
+    let start = |cmd: Command| start_within(cmd, limits);
     let cannot = start(nothing(&scene));
     assert!(cannot.contains("cannot start a daemon"), "{cannot}");
-    // It ends at once, which is not waited for.
-    let ended = start(scene.stalldeck(&["__daemon", "--interval", "none"]));
+    // It ends at once, and is not waited for any longer.
+    let from = Instant::now();
+    let ended = start_within(scene.stalldeck(&["__daemon", "--interval", "none"]), patient());
+    assert!(from.elapsed() < common::SOON / 2, "{:?}", from.elapsed());
     assert!(ended.contains("ended while it was starting"), "{ended}");
     assert!(ended.contains("daemon.log"), "{ended}");
     let mut errors = vec![cannot, ended];

@@ -248,6 +248,26 @@ fn make_socket_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Which socket is at a path: another one that is made there later is not equal to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketId {
+    device: u64,
+    inode: u64,
+    /// In seconds and nanoseconds. The number of an inode is given out again when its file is gone.
+    changed: (i64, i64),
+}
+
+/// The socket at `path`, which is not followed when it is a symlink. `None` when nothing is there.
+pub fn socket_id(path: &Path) -> Option<SocketId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(SocketId {
+        device: meta.dev(),
+        inode: meta.ino(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
 /// Whether connecting to `path` failed with `e` because no daemon listens there, or not yet:
 /// nothing is at the path, or the socket of a daemon that is gone.
 pub fn nobody_listens(path: &Path, e: &io::Error) -> bool {
@@ -1047,6 +1067,22 @@ mod tests {
         let err = bind_listener(at.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         assert_eq!(socket_mode(at.path()), 0o600);
+    }
+
+    #[test]
+    fn a_socket_made_again_is_another_one() {
+        let at = endpoint();
+        assert_eq!(socket_id(at.path()), None);
+        let bind = || (bind_listener(at.path()).unwrap(), socket_id(at.path()).unwrap());
+        let (listener, first) = bind();
+        drop(connected(&listener, at.path()));
+        assert_eq!(socket_id(at.path()), Some(first), "to connect changes nothing");
+        drop(listener);
+        std::fs::remove_file(at.path()).unwrap();
+        // The clock of the file system may move only a few hundred times a second.
+        std::thread::sleep(Duration::from_millis(20));
+        let (_listener, second) = bind();
+        assert_ne!(second, first);
     }
 
     #[test]

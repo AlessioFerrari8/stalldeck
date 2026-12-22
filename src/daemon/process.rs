@@ -2,9 +2,13 @@
 //! [`crate::runtime::autostart`]).
 //!
 //! It is the only one at its place, by a lock it holds until the system takes it back at the exit. Two
-//! things rely on that. It removes a socket that a daemon which died left behind, and on its way out its
-//! own, should the thread that does so be one of those left behind. And such a thread can do no harm to
-//! the next daemon: that one cannot start before this process, and all its threads with it, is gone.
+//! things rely on that. It removes a socket that a daemon which died left behind. And threads it leaves
+//! behind on its way out can do no harm to the next daemon: that one cannot start before this process, and
+//! all its threads with it, is gone.
+//!
+//! The lock is no longer one when somebody deletes its file, as a cleaner of old files may do. So nothing
+//! that others could be using is touched on the strength of it alone: a socket that answers stays (see
+//! `remove_leftover`), and on its way out a daemon removes the socket it has made and no other.
 //!
 //! It stays in the folder it was started in, as a relative `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
 //! `STALLDECK_LIMITS_DIR` counts from there for as long as it runs.
@@ -128,10 +132,7 @@ fn serve(flags: &Flags, log: &Arc<Log>) -> Result<()> {
             .spawn(|| panic!("the text of a pane"));
     }
     daemon.wait();
-
-    // Mostly it is gone. The accept thread could not be woken to remove it if there was no file
-    // descriptor left to connect with.
-    let _ = std::fs::remove_file(place.socket());
+    daemon.remove_socket();
     let _ = written.recv_timeout(LOG_WITHIN);
     std::mem::forget(alone);
     Ok(())
@@ -156,16 +157,20 @@ fn remove_leftover(place: &Place) -> Result<()> {
     }
 }
 
-fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
-    let wake = Arc::new(Wake::default());
-    let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
-    let options = Options {
+/// What the stats thread is told: of the flags, and where the tap has the panes write.
+fn stats_options(flags: &Flags, tap: &TapSetup) -> Options {
+    Options {
         home: flags.home.clone(),
         desktop: !flags.no_notify,
         interval: Duration::from_millis(flags.interval),
         limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
-    };
-    let mut hub = Hub::new(stats::start(options, wake.clone()), wake);
+    }
+}
+
+fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
+    let wake = Arc::new(Wake::default());
+    let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
+    let mut hub = Hub::new(stats::start(stats_options(flags, &tap), wake.clone()), wake);
     hub.history = flags.history;
     hub.layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
     hub.tap = tap;
@@ -183,5 +188,45 @@ fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
         },
         deadlines: Deadlines::default(),
         reports,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// The flags of the command line `args`.
+    fn flags(args: &[&str]) -> Flags {
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            flags: Flags,
+        }
+        Line::parse_from([&["stalldeck"], args].concat()).flags
+    }
+
+    /// A daemon tells its clients what its flags say. This is whether it does as they say.
+    #[test]
+    fn the_flags_reach_the_stats() {
+        let dir = PathBuf::from("/run/limits");
+        let tap = TapSetup {
+            enabled: true,
+            limits_dir: dir.clone(),
+            ..TapSetup::off()
+        };
+        let given = flags(&["--home", "/other/home", "--no-notify", "--interval", "300"]);
+        let options = stats_options(&given, &tap);
+        assert_eq!(options.home, Some("/other/home".into()));
+        assert!(!options.desktop);
+        assert_eq!(options.interval, Duration::from_millis(300));
+        assert_eq!(options.limits_dir, Some(dir.clone()));
+
+        let off = TapSetup { enabled: false, ..tap };
+        let options = stats_options(&flags(&[]), &off);
+        assert_eq!(options.home, None);
+        assert!(options.desktop);
+        assert_eq!(options.interval, Duration::from_secs(1));
+        assert_eq!(options.limits_dir, None, "nobody writes there");
     }
 }

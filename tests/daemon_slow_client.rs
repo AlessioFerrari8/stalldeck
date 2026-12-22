@@ -9,25 +9,36 @@ use std::time::Duration;
 
 #[test]
 fn a_slow_client_skips_frames() {
-    const GROWTH_MAX: u64 = 10_000_000;
-    // Lines of many runs, so that a few pictures of them fill the socket. The first ones fill the
-    // history, which grows as well.
-    let line =
-        r#"printf '\n'; for c in 1 2 3 4 5 6; do printf '\033[3%sm%s-----' $c $1; done; printf '\033[0m line %s' $1"#;
+    /// A picture has 250 kB here, more than a socket holds. So there is the one the client had begun to
+    /// read, the one the daemon's write is stuck in, and those it makes while the client catches up: 3
+    /// to 5 were seen. In the two seconds it could make 11 and more. A daemon that kept them for the
+    /// client would send them all.
+    const FRAMES_MAX: usize = 8;
+    const GROWTH_MAX: u64 = 2_000_000;
+    const ROWS: u16 = 100;
+    let scene = Scene::new("slow");
+    let stop = scene.path("stop");
+    // Another colour in each cell makes the pictures large. The first lines fill the history, which grows
+    // as well. Then it prints for as long as the client is silent.
     let rows = format!(
-        "row() {{ {line}; }}; i=0; while [ $i -lt 300 ]; do row $i; i=$((i+1)); done; read go; \
-         i=0; while [ $i -le 10000 ]; do row $i; i=$((i+1)); done; exec sleep 60"
+        r#"x=; n=0; while [ $n -lt 90 ]; do x="$x\033[31ma\033[32mb"; n=$((n+1)); done; x=$(printf "$x\033[0m")
+        i=0; while [ $i -lt 300 ]; do printf '%s\n' "$i $x"; i=$((i+1)); done; echo ready; read go
+        while [ ! -e '{}' ]; do
+            printf '%s\n' "$i $x"; i=$((i+1)); [ $((i % 5)) -ne 0 ] || sleep 0.01
+        done; echo the last line; exec sleep 60"#,
+        stop.display()
     );
     let Some((_, args)) = script(&rows, None) else {
         return;
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let scene = Scene::new("slow");
     let daemon = scene.start(&["--history", "100"]);
     let mut client = scene.attach();
     let pane = client.open(&args);
-    client.show(pane);
-    client.picture_until(pane, "the first lines", |rows| rows[23].ends_with(" line 299"));
+    client.show_as(pane, ROWS, 200);
+    client.picture_until(pane, "the first lines", |rows| {
+        rows.len() == usize::from(ROWS) && rows.iter().any(|r| r == "ready")
+    });
 
     let before = current_rss(daemon.pid());
     client.send(&ClientMsg::Paste {
@@ -36,12 +47,16 @@ fn a_slow_client_skips_frames() {
     });
     std::thread::sleep(Duration::from_secs(2));
     let after = current_rss(daemon.pid());
+    std::fs::write(&stop, "").unwrap();
     let mut frames = 0;
     client.picture_until(pane, "the last line", |rows| {
         frames += 1;
-        rows[23].ends_with(" line 10000")
+        rows.iter().any(|r| r == "the last line")
     });
+    // The first one it looked at was there before.
+    frames -= 1;
     println!("rss {before:?} {after:?}, {frames} frames");
+    assert!(frames <= FRAMES_MAX, "{frames} frames waited for the client");
     if let (Some(before), Some(after)) = (before, after) {
         let grown = after.saturating_sub(before);
         assert!(grown < GROWTH_MAX, "it has grown by {grown} bytes");
