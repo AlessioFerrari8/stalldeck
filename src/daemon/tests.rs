@@ -10,7 +10,7 @@ use super::*;
 use crate::emu::Emulator;
 use crate::frame::Frame;
 use crate::hub::testing::{needs_you_update, stats, wait_until};
-use crate::hub::{LOG_CAP, LogLevel};
+use crate::hub::{GONE, LOG_CAP, LogLevel};
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::tap::{parse_payload, write_state};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
@@ -624,7 +624,7 @@ impl TestClient {
 
     /// Returns once the daemon has handled all that was sent so far.
     fn sync(&mut self) {
-        assert!(self.ask(Request::RecentDirs).is_ok());
+        assert_eq!(self.ask(nothing()), Err(GONE.into()));
     }
 }
 
@@ -652,6 +652,12 @@ fn temp() -> String {
 
 fn ids(panes: &[PaneMeta]) -> Vec<PaneId> {
     panes.iter().map(|p| p.id).collect()
+}
+
+/// A request that changes nothing, about a pane that never was. Its answer shows that all before it
+/// was carried out.
+fn nothing() -> Request {
+    Request::Close { pane: 0 }
 }
 
 fn rename(pane: PaneId, name: &str) -> Request {
@@ -1179,7 +1185,7 @@ fn an_alert_reaches_every_client_and_the_next_one_finds_it_in_the_log() {
     });
     let mut late = TestClient::attach(&daemon);
     assert_eq!(attached(&mut late).1, ["layout odd"]);
-    let id = late.request(Request::RecentDirs);
+    let id = late.request(nothing());
     late.recv_until("the answer, with no alert before it", |msg| match msg {
         DaemonMsg::Alert(entry) => panic!("old news: {entry:?}"),
         DaemonMsg::Reply { id: of, .. } => (of == id).then_some(()),
@@ -1395,7 +1401,7 @@ fn what_a_dropped_client_had_sent_is_not_carried_out() {
     let pane = client.shell();
     daemon.with_hub(|_, audience| {
         // Its thread is stuck with the first request, so the second one waits in the socket.
-        client.request(Request::RecentDirs);
+        client.request(nothing());
         client.request(rename(pane, "too late"));
         audience.member(0).expect("a member").close();
     });
@@ -1433,7 +1439,7 @@ fn an_alert_that_a_panic_left_untold_is_told_once() {
     assert!(panicked.is_err());
     let mut late = TestClient::attach(&daemon);
     assert_eq!(attached(&mut late).1, ["left over"]);
-    let asked = late.request(Request::RecentDirs);
+    let asked = late.request(nothing());
     late.recv_until("the answer, with no alert before it", |msg| match msg {
         DaemonMsg::Alert(entry) => panic!("old news: {entry:?}"),
         DaemonMsg::Reply { id, .. } => (id == asked).then_some(()),
@@ -1898,14 +1904,6 @@ fn a_late_report_leaves_a_client_its_own_focus() {
     a.view(Some(exited), false, true);
     assert_eq!(saved(&mut a), 1, "its own focus, not the one of the other client");
     assert_eq!(ids(&daemon.panes()), [other, new]);
-}
-
-#[test]
-fn recent_folders_are_offered() {
-    let daemon = daemon();
-    let mut client = TestClient::attach(&daemon);
-    client.shell();
-    assert_eq!(client.ask(Request::RecentDirs), Ok(ReplyBody::Dirs(vec![temp()])));
 }
 
 // Screens.
@@ -3136,10 +3134,8 @@ fn an_exited_pane_keeps_the_daemon() {
     let Some(pane) = client.run("exit 4") else {
         return;
     };
-    client.recv_until("the exit code", |msg| match msg {
-        DaemonMsg::Panes(panes) => panes.iter().any(|p| p.exit_code == Some(4)).then_some(()),
-        _ => None,
-    });
+    // The list that has it can come before the answer to the start.
+    client.panes_until("the exit code", |panes| panes.iter().any(|p| p.exit_code == Some(4)));
     drop(client);
     wait_until("it to leave", || daemon.threads.running() == 3);
     assert!(!daemon.is_ending());

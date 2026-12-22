@@ -1,6 +1,7 @@
 //! stalldeck: run several AI coding agents in one terminal, with live stats for each.
 
 pub mod app;
+pub mod client;
 pub mod context;
 pub mod ctl;
 pub mod daemon;

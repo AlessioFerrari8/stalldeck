@@ -1,21 +1,17 @@
 //! `stalldeck ls` and `stalldeck kill-server`: clients without a deck, which ask the daemon something
 //! and leave. Neither starts a daemon.
 
-use crate::hub::{LedgerEntry, plain, summary};
+use crate::client::{Effect, End, Incoming, Link, Opened, Remote, no_answer};
+use crate::hub::plain;
 use crate::model::{project_name, table};
 use crate::platform::{self, SocketId};
-use crate::proto::{
-    ClientMsg, DaemonMsg, Depth, FRAME_MAX, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, PaneMeta, Request,
-    StatsView, TermCaps, decode, read_frame, write_frame,
-};
+use crate::proto::{DaemonMsg, Depth, PaneMeta, Request, TermCaps};
 use crate::pty::Kind;
 use crate::runtime::{self, LEAVING, Place, RETRY, looked_in, no_daemon};
-use crate::transport::Conn;
-use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeMap;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,131 +23,57 @@ const END: Duration = Duration::from_secs(10);
 /// The longest answer to a question that is read, in bytes.
 const TYPED_MAX: u64 = 1024;
 
-/// A connection to a daemon.
-struct Link<'a> {
-    place: &'a Place,
-    conn: Conn,
-    /// Which socket it was made to. `None` when that was gone right after.
-    socket: Option<SocketId>,
-    /// The daemon's process, once it has welcomed this client.
-    pid: Option<u32>,
-    /// What the daemon sends, from a thread that reads it: a read has no time limit of its own. The
-    /// thread does not read on before the last message was taken, so what waits while a user thinks
-    /// about an answer waits in the daemon, which keeps only the newest of it.
-    inbox: Receiver<Vec<u8>>,
-}
+/// No pane is shown on this terminal, so its colours do not matter.
+const TERM: TermCaps = TermCaps {
+    depth: Depth::Mono,
+    ink: (255, 255, 255),
+    background: (0, 0, 0),
+};
 
-impl Drop for Link<'_> {
-    fn drop(&mut self) {
-        self.conn.interrupt();
+/// Attaches to the daemon at `place`, which has `answer` to say yes. `None` when there is none, also
+/// when there was one that is leaving: it is gone then, and nobody has taken its place.
+fn open(place: &Place, answer: Duration) -> Result<Option<Link>> {
+    if !place.is_there()? {
+        return Ok(None);
     }
-}
-
-impl<'a> Link<'a> {
-    /// Attaches to the daemon at `place`, which has `answer` to say yes. `None` when there is none, also
-    /// when there was one that is leaving: it is gone then, and nobody has taken its place.
-    fn open(place: &'a Place, answer: Duration) -> Result<Option<Link<'a>>> {
-        if !place.is_there()? {
-            return Ok(None);
-        }
-        let until = Instant::now() + END;
-        while let Some(conn) = place.find_daemon(LEAVING)? {
-            let mut link = Link::over(place, conn)?;
-            // A daemon that is leaving can have answered and closed the connection already.
-            let _ = write_frame(&link.conn, &hello());
-            let Some(answer) = link.next(answer)? else {
-                return Err(link.closed());
-            };
-            match decode(&answer)? {
-                HandshakeAnswer::Welcome { pid, .. } => {
-                    link.pid = Some(pid);
-                    return Ok(Some(link));
-                }
-                HandshakeAnswer::Refused { reason } => bail!("{}", plain(&reason, FRAME_MAX)),
-                HandshakeAnswer::Leaving => {
-                    let limit = until.saturating_duration_since(Instant::now());
-                    if wait_until_gone(place, link.socket, limit)? == Now::Nobody {
-                        break;
-                    }
+    let until = Instant::now() + END;
+    while let Some(conn) = place.find_daemon(LEAVING)? {
+        match Link::open(conn, place.socket(), TERM, answer, Arc::default())? {
+            Opened::Attached(link) => return Ok(Some(link)),
+            Opened::Leaving(socket) => {
+                let limit = until.saturating_duration_since(Instant::now());
+                if wait_until_gone(place, socket, limit)? == Now::Nobody {
+                    break;
                 }
             }
         }
-        Ok(None)
     }
-
-    /// Has a thread read what the daemon sends on `conn`.
-    fn over(place: &'a Place, conn: Conn) -> Result<Link<'a>> {
-        let socket = platform::socket_id(place.socket());
-        let (tell, inbox) = sync_channel(0);
-        let reader = conn.clone();
-        let read = move || {
-            while let Ok(body) = read_frame(&reader, FRAME_MAX) {
-                if tell.send(body).is_err() {
-                    return;
-                }
-            }
-        };
-        thread::Builder::new()
-            .spawn(read)
-            .context("cannot start a thread to read from the daemon")?;
-        Ok(Link {
-            place,
-            conn,
-            socket,
-            pid: None,
-            inbox,
-        })
-    }
-
-    /// The next body, or `None` when the daemon has closed the connection.
-    fn next(&self, limit: Duration) -> Result<Option<Vec<u8>>> {
-        match self.inbox.recv_timeout(limit) {
-            Ok(body) => Ok(Some(body)),
-            Err(RecvTimeoutError::Disconnected) => Ok(None),
-            Err(RecvTimeoutError::Timeout) => {
-                bail!("the daemon does not answer ({})", looked_in(self.place.socket()))
-            }
-        }
-    }
-
-    fn recv(&self, limit: Duration) -> Result<Option<DaemonMsg>> {
-        let body = self.next(limit)?;
-        Ok(body.map(|body| decode(&body)).transpose()?)
-    }
-
-    fn closed(&self) -> anyhow::Error {
-        let looked_in = looked_in(self.place.socket());
-        anyhow::anyhow!("the daemon closed the connection ({looked_in})")
-    }
+    Ok(None)
 }
 
-/// The first message. No pane is shown on this terminal, so its colours do not matter.
-fn hello() -> Hello {
-    Hello {
-        proto: PROTO_MAJOR,
-        minor: PROTO_MINOR,
-        client: env!("CARGO_PKG_VERSION").into(),
-        term: TermCaps {
-            depth: Depth::Mono,
-            ink: (255, 255, 255),
-            background: (0, 0, 0),
-        },
-    }
+/// What comes next, which has to come within `limit`.
+fn next(link: &mut Link, place: &Place, limit: Duration) -> Result<Incoming> {
+    link.recv(limit).ok_or_else(|| no_answer(place.socket()))
+}
+
+/// The error for a connection that ended too early.
+fn ended(place: &Place, end: &End) -> anyhow::Error {
+    anyhow!("{end} ({})", looked_in(place.socket()))
 }
 
 /// Prints the panes of the daemon at `place`. That there is no daemon is an error.
 pub fn ls(place: &Place, out: &mut dyn Write) -> Result<()> {
-    let Some(link) = Link::open(place, ANSWER)? else {
+    let Some(mut link) = open(place, ANSWER)? else {
         bail!(no_daemon(place.socket()));
     };
     let panes = loop {
-        match link.recv(ANSWER)? {
-            Some(DaemonMsg::Panes(panes)) => break panes,
-            Some(_) => {}
-            None => return Err(link.closed()),
+        match next(&mut link, place, ANSWER)? {
+            Incoming::Msg(DaemonMsg::Panes(panes)) => break panes,
+            Incoming::End(end) => return Err(ended(place, &end)),
+            _ => {}
         }
     };
-    let _ = write_frame(&link.conn, &ClientMsg::Detach);
+    link.detach(ANSWER);
     // Whoever reads the list may have had enough of it (`stalldeck ls | head -1`).
     let _ = out.write_all(list(&panes).as_bytes());
     Ok(())
@@ -189,30 +111,31 @@ fn list(panes: &[PaneMeta]) -> String {
 /// and takes the answer from `input`. Returns whether that daemon is gone, which is so too when there was
 /// none: whoever asks for this wants that.
 pub fn kill_server(place: &Place, yes: bool, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
-    let Some(mut link) = Link::open(place, ANSWER)? else {
+    let Some(mut link) = open(place, ANSWER)? else {
         let _ = writeln!(out, "{}", no_daemon(place.socket()));
         return Ok(true);
     };
-    let mut ledger = BTreeMap::new();
-    let mut running = 0;
-    // The first messages end with the limits.
+    let mut remote = Remote::new();
     loop {
-        match link.recv(ANSWER)?.ok_or_else(|| link.closed())? {
-            DaemonMsg::Panes(panes) => running = panes.iter().filter(|p| !p.exited).count(),
-            DaemonMsg::Stats(stats) => ledger = ledger_of(stats),
-            DaemonMsg::Limits(_) => break,
-            _ => {}
+        match next(&mut link, place, ANSWER)? {
+            // The first messages end with the limits.
+            Incoming::Msg(DaemonMsg::Limits(_)) => break,
+            Incoming::End(end) => return Err(ended(place, &end)),
+            incoming => {
+                remote.take(incoming);
+            }
         }
     }
+    let running = remote.panes.iter().filter(|p| !p.state.exited).count();
     if running > 0 && !yes {
         if !confirm(running, input, out)? {
             writeln!(out, "nothing was ended")?;
             return Ok(false);
         }
-        // Nothing was read while the user was asked. The daemon may have dropped this client for that,
+        // Only a little was read while the user was asked. The daemon may have dropped this client for that,
         // have ended, or be another one by now. The old connection is let go of only after this: a
         // daemon whose panes were closed meanwhile stays as long as it has a client.
-        match Link::open(place, ANSWER)? {
+        match open(place, ANSWER)? {
             Some(next) if next.pid == link.pid => link = next,
             Some(_) => {
                 writeln!(
@@ -223,34 +146,33 @@ pub fn kill_server(place: &Place, yes: bool, input: &mut dyn BufRead, out: &mut 
             }
             // It has ended by itself, which is as good.
             None => {
-                let _ = write_summary(out, &summary(&ledger));
+                let _ = write_summary(out, &remote.summary());
                 let _ = writeln!(out, "daemon stopped");
                 return Ok(true);
             }
         }
     }
-    end(&link, ledger, out)?;
+    end(place, link, remote, END, out)?;
     Ok(true)
 }
 
-/// Has the daemon end, waits until it is gone, and prints what its sessions cost, of which `ledger` is the
-/// last that is known.
-fn end(link: &Link, mut ledger: BTreeMap<String, LedgerEntry>, out: &mut dyn Write) -> Result<()> {
-    let kill = ClientMsg::Req {
-        id: 1,
-        req: Request::KillServer,
-    };
-    let told = write_frame(&link.conn, &kill);
-    while let Some(msg) = link.recv(END)? {
-        match msg {
-            DaemonMsg::Stats(stats) => ledger = ledger_of(stats),
-            DaemonMsg::Reply { result: Err(e), .. } => bail!("the daemon goes on: {e}"),
+/// Has the daemon end, waits until it is gone, for which it has `limit`, and prints what its sessions cost.
+/// `remote` is what is known of it so far.
+fn end(place: &Place, mut link: Link, mut remote: Remote, limit: Duration, out: &mut dyn Write) -> Result<()> {
+    let (_, kill) = remote.request(Request::KillServer);
+    // `finish` says what came of it.
+    let _ = link.send(kill);
+    loop {
+        match remote.take(next(&mut link, place, END)?) {
+            Some(Effect::Reply { result: Err(e), .. }) => bail!("the daemon goes on: {e}"),
+            Some(Effect::End(_)) => break,
             _ => {}
         }
     }
+    let told = link.finish(END);
     // Before the wait: whatever comes of it, nothing else will print them.
-    let _ = write_summary(out, &summary(&ledger));
-    if let Err(e) = wait_until_gone(link.place, link.socket, END) {
+    let _ = write_summary(out, &remote.summary());
+    if let Err(e) = wait_until_gone(place, link.socket, limit) {
         told.context("the daemon could not be told to end")?;
         return Err(e);
     }
@@ -288,14 +210,6 @@ fn wait_until_gone(place: &Place, socket: Option<SocketId>, limit: Duration) -> 
     }
 }
 
-fn ledger_of(stats: StatsView) -> BTreeMap<String, LedgerEntry> {
-    stats
-        .ledger
-        .into_iter()
-        .map(|(key, entry)| (key, entry.into()))
-        .collect()
-}
-
 /// Asks whether to end `running` programs. Only a yes is one: not an empty line, nor no line at all.
 fn confirm(running: usize, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
     let (programs, them) = if running == 1 {
@@ -328,8 +242,11 @@ pub fn write_summary(out: &mut dyn Write, summary: &[String]) -> std::io::Result
 mod tests {
     use super::*;
     use crate::platform::testing::{Endpoint, endpoint, in_thread, mode_of, set_mode};
-    use crate::proto::{LedgerView, LimitsView, PaneId, WireKind};
-    use crate::transport::Listener;
+    use crate::proto::{
+        ClientMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId, StatsView,
+        WireKind, decode, read_frame, write_frame,
+    };
+    use crate::transport::{Conn, Listener};
     use chrono::{TimeZone, Utc};
     use std::io::BufReader;
     use std::path::PathBuf;
@@ -505,7 +422,7 @@ mod tests {
             let _ = held.recv();
             drop(conn);
         });
-        let refused = Link::open(&daemon.place, Duration::from_millis(100)).err().unwrap();
+        let refused = open(&daemon.place, Duration::from_millis(100)).err().unwrap();
         let dir = daemon.place.socket().parent().unwrap().display();
         assert_eq!(
             refused.to_string(),
@@ -643,6 +560,53 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_refuses_to_end_says_why() {
+        let daemon = scripted_at_the_door(|door| {
+            let conn = door.welcome(1);
+            tell(&conn, &first(1.0));
+            let ClientMsg::Req { id, .. } = decode(&read_frame(&conn, FRAME_MAX).unwrap()).unwrap() else {
+                panic!("it is asked nothing");
+            };
+            let result = Err("not now".into());
+            tell(&conn, &[DaemonMsg::Reply { id, result }]);
+            // It is still there, and the client does not wait for it.
+            assert!(read_frame(&conn, FRAME_MAX).is_err());
+        });
+        let (done, out) = kill(&daemon, true, "");
+        assert_eq!(done.unwrap_err().to_string(), "the daemon goes on: not now");
+        assert_eq!(out, "");
+        daemon.done.recv_timeout(SOON).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_could_not_be_told_to_end_is_an_error_that_says_so() {
+        let (let_go, held) = channel::<()>();
+        let (left, gone) = channel();
+        let daemon = scripted(move |conn| {
+            read_frame(&conn, FRAME_MAX).unwrap();
+            write_frame(&conn, &welcome(1)).unwrap();
+            tell(&conn, &[costs(&[("site", None, 1.0)])]);
+            drop(conn);
+            left.send(()).unwrap();
+            // It goes on without this client.
+            let _ = held.recv();
+        });
+        let link = open(&daemon.place, SOON).unwrap().unwrap();
+        gone.recv_timeout(SOON).unwrap();
+        let mut out = Vec::new();
+        let limit = Duration::from_millis(100);
+        let refused = end(&daemon.place, link, Remote::new(), limit, &mut out).unwrap_err();
+        assert_eq!(refused.to_string(), "the daemon could not be told to end");
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with("$1.00\n"),
+            "the costs come all the same, and no more: {out}"
+        );
+        drop(let_go);
+        daemon.done.recv_timeout(SOON).unwrap();
+    }
+
+    #[test]
     fn a_daemon_that_has_been_replaced_is_gone() {
         let (let_go, held) = channel::<()>();
         let daemon = scripted_at_the_door(move |door| {
@@ -659,6 +623,20 @@ mod tests {
         assert!(from.elapsed() < END / 2, "{:?}", from.elapsed());
         assert!(out.contains("$1.00\n") && out.ends_with("daemon stopped\n"), "{out}");
         drop(let_go);
+        daemon.done.recv_timeout(SOON).unwrap();
+    }
+
+    /// Its socket can still be there for a moment, and whoever connected again would be sent away again.
+    #[test]
+    fn who_is_told_that_a_daemon_leaves_does_not_come_back_to_it() {
+        let daemon = scripted_at_the_door(|door| {
+            let conn = door.next();
+            write_frame(&conn, &HandshakeAnswer::Leaving).unwrap();
+            thread::sleep(Duration::from_millis(150));
+            door.remove();
+        });
+        let refused = ls(&daemon.place, &mut Vec::new()).unwrap_err();
+        assert_eq!(refused.to_string(), no_daemon(daemon.place.socket()));
         daemon.done.recv_timeout(SOON).unwrap();
     }
 

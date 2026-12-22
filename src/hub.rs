@@ -26,7 +26,7 @@ use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
 use crate::screen::Screen;
-use crate::stats::{PaneInfo, Polling, Stats, Update};
+use crate::stats::{self, PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
@@ -109,13 +109,13 @@ impl LedgerEntry {
 }
 
 /// The ledger's entries, by `Session::key()`, in the order their sessions were first seen.
-fn rows(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<&LedgerEntry> {
+pub(crate) fn rows(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<&LedgerEntry> {
     let mut rows: Vec<&LedgerEntry> = ledger.values().collect();
     rows.sort_by_key(|e| e.first_seen);
     rows
 }
 
-fn totals(ledger: &BTreeMap<String, LedgerEntry>) -> (f64, u64) {
+pub(crate) fn totals(ledger: &BTreeMap<String, LedgerEntry>) -> (f64, u64) {
     ledger.values().fold((0.0, 0), |(cost, tokens), e| {
         (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
     })
@@ -968,28 +968,10 @@ impl Hub {
         }
     }
 
-    /// Directories worth offering for a new pane: those of the open panes and of every session
-    /// seen in the last poll, the most recently active first, each once. A pane counts from its
-    /// session's last activity, or from its start before it has one. Some may be gone by now:
-    /// `existing_dirs` picks the ones to show.
+    /// Directories worth offering for a new pane (see [`stats::recent_dirs`]).
     pub fn recent_dirs(&self) -> Vec<PathBuf> {
-        let mut seen: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
-        let mut note = |dir: &Path, at: DateTime<Utc>| match seen.iter_mut().find(|(d, _)| d == dir) {
-            Some(e) => e.1 = e.1.max(at),
-            None => seen.push((dir.to_path_buf(), at)),
-        };
-        for p in &self.panes {
-            let at = self.session(p).map_or(p.spawned_at, |s| s.last_activity);
-            note(&p.cwd, at);
-        }
-        if let Some(u) = &self.update {
-            for s in &u.snapshot.sessions {
-                note(&s.cwd, s.last_activity);
-            }
-        }
-        // Stable: equal times keep the order above, panes first.
-        seen.sort_by_key(|e| std::cmp::Reverse(e.1));
-        seen.into_iter().map(|(d, _)| d).collect()
+        let panes = self.panes.iter().map(|p| (p.id, p.cwd.as_path(), p.spawned_at));
+        stats::recent_dirs(panes, self.update.as_ref())
     }
 
     /// The ledger's entries in the order their sessions were first seen.
@@ -1003,8 +985,7 @@ impl Hub {
     }
 
     pub fn session(&self, pane: &Pane) -> Option<&Session> {
-        let u = self.update.as_ref()?;
-        u.links.get(&pane.id).and_then(|&i| u.snapshot.sessions.get(i))
+        self.update.as_ref()?.session(pane.id)
     }
 
     /// Cost and tokens of every session this deck has run, closed panes included. The cost

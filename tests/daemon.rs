@@ -129,7 +129,10 @@ fn kill_server_asks_while_programs_run() {
         assert!(ran.out.contains("1 program is still running"), "{what}: {ran:?}");
         assert!(!ran.out.contains("daemon stopped"), "{what}: {ran:?}");
         assert!(daemon.is_alive(), "{what}");
-        assert_eq!(client.ask(Request::RecentDirs).err(), None, "{what}: it still serves");
+        assert!(
+            client.ask(Request::Close { pane: 0 }).is_err(),
+            "{what}: it still answers"
+        );
     }
     assert!(client.panes.iter().all(|p| !p.exited), "{:?}", client.panes);
     let ran = scene.output(scene.stalldeck(&["kill-server"]), "y\n");

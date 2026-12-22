@@ -6,7 +6,7 @@
 use super::Shared;
 use super::client::Client;
 use super::sender::BUSY_PAUSE;
-use crate::hub::{GONE, Hub, Launch, LogLevel, View, clean_name, existing_dirs};
+use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name};
 use crate::layout::{self, SavedPane};
 use crate::platform;
 use crate::proto::{ClientMsg, PaneId, ReplyBody, Request, UiState, WireKind};
@@ -151,10 +151,6 @@ impl Shared {
                 env,
                 size,
             } => self.load_layout(client, &name, resume, &ClientEnv::new(env), clamp(size)),
-            Request::RecentDirs => {
-                let dirs = self.with_hub(|hub, _| hub.recent_dirs());
-                Ok(ReplyBody::Dirs(existing_dirs(dirs).iter().map(|d| lossy(d)).collect()))
-            }
             Request::KillServer => Ok(ReplyBody::Done),
         }
     }
@@ -211,10 +207,7 @@ impl Shared {
 
     fn save_layout(&self, client: &Client, name: &str) -> Result<ReplyBody> {
         let dir = self.layouts_dir(name)?;
-        let layout = self.with_hub(|hub, audience| {
-            let UiState { focus, grid, sidebar } = audience.view_of(client.id);
-            hub.snapshot(View { focus, grid, sidebar })
-        });
+        let layout = self.with_hub(|hub, audience| hub.snapshot(audience.view_of(client.id).into()));
         let file = layout::save(&dir, name, &layout)?;
         Ok(ReplyBody::Saved(lossy(&file)))
     }

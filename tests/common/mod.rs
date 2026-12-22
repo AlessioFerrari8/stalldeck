@@ -5,17 +5,19 @@
 //! What the integration tests need from the system. The library's own is
 //! `platform::testing`, which only its unit tests can see.
 
+use stalldeck::client::{Effect, End, Incoming, Link, Opened, Remote};
+use stalldeck::frame::Row;
 use stalldeck::proto::{
-    ClientMsg, DaemonMsg, Depth, FRAME_MAX, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta,
-    ReplyBody, Request, TermCaps, UiState, WireKind, decode, read_frame, write_frame,
+    ClientMsg, DaemonMsg, Depth, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind,
 };
+use stalldeck::runtime::SOCKET;
 use stalldeck::transport::Conn;
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 pub fn shell() -> &'static str {
@@ -309,72 +311,43 @@ impl Drop for Daemon<'_> {
     }
 }
 
-/// A client that speaks the protocol. It reads only when it is asked for the next message, but for one
-/// that is read ahead.
+/// The real client's link and mirror, with what a test asks of them. It reads a few messages ahead of
+/// those the test takes.
 pub struct Client {
-    conn: Conn,
-    inbox: Receiver<DaemonMsg>,
+    link: Link,
+    remote: Remote,
+    /// Whether the end has been read.
+    over: bool,
     /// The daemon's process.
     pub pid: u32,
-    asked: u32,
     /// The last list it read.
     pub panes: Vec<PaneMeta>,
-    /// The text of each row, by pane.
-    pictures: HashMap<PaneId, Vec<String>>,
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.conn.interrupt();
-    }
-}
-
-/// The first message of a client.
-pub fn hello() -> Hello {
-    Hello {
-        proto: PROTO_MAJOR,
-        minor: PROTO_MINOR,
-        client: env!("CARGO_PKG_VERSION").into(),
-        term: TermCaps {
-            depth: Depth::True,
-            ink: (255, 255, 255),
-            background: (0, 0, 0),
-        },
-    }
-}
+pub const TERM: TermCaps = TermCaps {
+    depth: Depth::True,
+    ink: (255, 255, 255),
+    background: (0, 0, 0),
+};
 
 impl Client {
     /// Says hello on `conn` and is welcomed.
     pub fn over(conn: Conn) -> Client {
-        write_frame(&conn, &hello()).unwrap();
-        let (tell, inbox) = sync_channel(0);
-        let (welcome, welcomed) = channel();
-        let reader = conn.clone();
-        std::thread::spawn(move || {
-            let answer = read_frame(&reader, FRAME_MAX).and_then(|body| decode::<HandshakeAnswer>(&body));
-            let _ = welcome.send(answer);
-            while let Ok(body) = read_frame(&reader, FRAME_MAX) {
-                if tell.send(decode(&body).expect("a message")).is_err() {
-                    return;
-                }
-            }
-        });
-        let pid = match welcomed.recv_timeout(SOON).expect("an answer") {
-            Ok(HandshakeAnswer::Welcome { pid, .. }) => pid,
-            other => panic!("not welcomed: {other:?}"),
-        };
-        Client {
-            conn,
-            inbox,
-            pid,
-            asked: 0,
-            panes: Vec::new(),
-            pictures: HashMap::new(),
+        // The path is for messages to a user.
+        match Link::open(conn, Path::new(SOCKET), TERM, SOON, Arc::default()).unwrap() {
+            Opened::Attached(link) => Client {
+                pid: link.pid,
+                link,
+                remote: Remote::new(),
+                over: false,
+                panes: Vec::new(),
+            },
+            Opened::Leaving(_) => panic!("not welcomed: it is leaving"),
         }
     }
 
     pub fn send(&self, msg: &ClientMsg) {
-        write_frame(&self.conn, msg).unwrap();
+        self.link.send(msg.clone()).unwrap();
     }
 
     /// The next message, or `None` when the daemon has closed the connection.
@@ -386,19 +359,26 @@ impl Client {
 
     /// The next message, if it comes within `limit`.
     pub fn recv_within(&mut self, limit: Duration) -> Result<DaemonMsg, RecvTimeoutError> {
-        let msg = self.inbox.recv_timeout(limit)?;
-        match &msg {
-            DaemonMsg::Panes(panes) => self.panes = panes.clone(),
-            DaemonMsg::Frame(frame) => {
-                let rows = self.pictures.entry(frame.pane).or_default();
-                rows.resize(usize::from(frame.rows), String::new());
-                for (y, row) in &frame.lines {
-                    let text: String = row.runs.iter().map(|r| r.text.as_str()).collect();
-                    rows[usize::from(*y)] = text.trim_end().into();
-                }
-            }
-            _ => {}
+        if self.over {
+            return Err(RecvTimeoutError::Disconnected);
         }
+        let msg = match self.link.recv(limit).ok_or(RecvTimeoutError::Timeout)? {
+            Incoming::Msg(msg) => msg,
+            Incoming::End(end) => {
+                self.over = true;
+                return match end {
+                    End::Bye(reason) => Ok(DaemonMsg::Bye { reason }),
+                    End::Closed => Err(RecvTimeoutError::Disconnected),
+                    End::Broken => panic!("{end}"),
+                };
+            }
+            Incoming::BrokenFrame(pane) => panic!("a picture of pane {pane} that cannot be read"),
+        };
+        if let DaemonMsg::Panes(panes) = &msg {
+            self.panes = panes.clone();
+        }
+        let effect = self.remote.apply(msg.clone());
+        assert!(!matches!(effect, Some(Effect::Resync(_))), "out of step: {msg:?}");
         Ok(msg)
     }
 
@@ -416,9 +396,8 @@ impl Client {
 
     /// Sends a request and reads until its answer.
     pub fn ask(&mut self, req: Request) -> Result<ReplyBody, String> {
-        self.asked += 1;
-        let asked = self.asked;
-        self.send(&ClientMsg::Req { id: asked, req });
+        let (asked, msg) = self.remote.request(req);
+        self.send(&msg);
         self.until("the answer", |msg| match msg {
             DaemonMsg::Reply { id, result } if *id == asked => Some(result.clone()),
             _ => None,
@@ -465,10 +444,17 @@ impl Client {
 
     /// Reads until the picture of `pane` is as `done` wants it.
     pub fn picture_until(&mut self, pane: PaneId, what: &str, mut done: impl FnMut(&[String]) -> bool) {
-        while !self.pictures.get(&pane).is_some_and(|rows| done(rows)) {
+        while !text(&self.remote, pane).is_some_and(|rows| done(&rows)) {
             self.until(what, |msg| {
                 matches!(msg, DaemonMsg::Frame(f) if f.pane == pane).then_some(())
             });
         }
     }
+}
+
+/// The text of each row of `pane`, without what is blank at its end. `None` before its first picture.
+pub fn text(remote: &Remote, pane: PaneId) -> Option<Vec<String>> {
+    let picture = remote.pane(pane)?.picture.as_ref()?;
+    let text = |row: &Row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    Some(picture.frame.lines.iter().map(|r| text(r).trim_end().into()).collect())
 }

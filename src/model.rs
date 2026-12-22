@@ -89,6 +89,16 @@ impl Status {
         }
     }
 
+    /// How an agent with this status waits for a person: its rank and since when, as far as that is
+    /// known, for `app::next_waiting`. `None` when it goes on by itself.
+    pub fn waits(&self) -> Option<(u8, Option<DateTime<Utc>>)> {
+        match self {
+            Status::NeedsYou { since, .. } => Some((self.rank(), Some(*since))),
+            Status::RateLimited { .. } => Some((self.rank(), None)),
+            Status::Working { .. } | Status::Idle | Status::Dead { .. } => None,
+        }
+    }
+
     /// Short label for the STATUS column.
     pub fn label(&self) -> &'static str {
         match self {

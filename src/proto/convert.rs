@@ -7,9 +7,10 @@
 
 use super::{
     AgentLimitsView, EventView, LedgerView, LimitsView, LogEntryView, PaneMeta, SessionView, ShownView, StatusView,
-    TokensView, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLevel, WireSource, WireWindow,
+    TokensView, UiState, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLevel, WireSource,
+    WireWindow,
 };
-use crate::hub::{LedgerEntry, LogEntry, LogLevel};
+use crate::hub::{LedgerEntry, LogEntry, LogLevel, View};
 use crate::limits::{self, AgentLimits, Shown, Source, Window};
 use crate::model::{Agent, Event, EventKind, PaneState, Session, Status, TokenUsage};
 use crate::pty::Kind;
@@ -46,6 +47,18 @@ same_cases!(WireLevel, LogLevel, [Info, Warn, Bad]);
 same_cases!(WireWindow, Window, [FiveHour, Weekly, Quota]);
 same_cases!(WireSource, Source, [StatusLine, Rollout, Session, Screen]);
 same_cases!(WireKeyKind, KeyEventKind, [Press, Repeat, Release]);
+
+impl From<View> for UiState {
+    fn from(View { focus, grid, sidebar }: View) -> UiState {
+        UiState { focus, grid, sidebar }
+    }
+}
+
+impl From<UiState> for View {
+    fn from(UiState { focus, grid, sidebar }: UiState) -> View {
+        View { focus, grid, sidebar }
+    }
+}
 
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -563,6 +576,14 @@ mod tests {
         };
         assert_eq!(LedgerView::from(&entry), wire::ledger_entry());
         assert_eq!(LedgerEntry::from(wire::ledger_entry()), entry);
+
+        // One of the two that say yes or no at a time, so that they cannot be mixed up.
+        for (grid, sidebar) in [(true, false), (false, true)] {
+            let focus = Some(7);
+            let (model, wire) = (View { focus, grid, sidebar }, UiState { focus, grid, sidebar });
+            assert_eq!(UiState::from(model), wire);
+            assert_eq!(View::from(wire), model);
+        }
     }
 
     #[test]

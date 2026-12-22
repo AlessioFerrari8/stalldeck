@@ -62,6 +62,17 @@ pub struct Run {
     pub wide: bool,
 }
 
+impl Run {
+    fn is_well_formed(&self) -> bool {
+        match (self.wide, self.width) {
+            (true, 2) | (false, 1) => !self.text.is_empty(),
+            (true, _) | (false, 0) => false,
+            // Not all of a text that is far too long is counted.
+            (false, width) => self.text.chars().take(usize::from(width) + 1).count() == usize::from(width),
+        }
+    }
+}
+
 /// One screen line. Its runs cover exactly the frame's `cols` cells.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Row {
@@ -69,6 +80,14 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether this is a row of a screen with `cols` columns, so that [`Row::cells`] can place what is in
+    /// it: every run has one of its two shapes, and together they are as wide as the screen. For a row
+    /// that comes from another process.
+    pub fn fits(&self, cols: u16) -> bool {
+        let total: u64 = self.runs.iter().map(|run| u64::from(run.width)).sum();
+        total == u64::from(cols) && self.runs.iter().all(Run::is_well_formed)
+    }
+
     /// Each drawn cell as (column, symbol, its run). A wide character is one cell at its first
     /// column; the column after it is covered and not listed.
     pub fn cells(&self) -> impl Iterator<Item = (u16, &str, &Run)> {
@@ -405,5 +424,46 @@ mod tests {
             cells,
             [(0, "a"), (1, "b"), (2, "e\u{301}"), (3, "c"), (4, "漢"), (6, "d")]
         );
+    }
+
+    #[test]
+    fn a_row_fits_only_as_wide_as_its_screen_and_with_a_character_for_each_cell() {
+        let run = |text: &str, width, wide| Run {
+            text: text.into(),
+            fg: Rgbish::Default,
+            bg: Rgbish::Default,
+            attrs: Attrs::default(),
+            width,
+            wide,
+        };
+        let fits = |runs: Vec<Run>, cols| Row { runs }.fits(cols);
+        let good = || {
+            vec![
+                run("ab", 2, false),
+                run("漢\u{301}", 2, true),
+                run("e\u{301}", 1, false),
+            ]
+        };
+        assert!(fits(good(), 5));
+        assert!(!fits(good(), 4) && !fits(good(), 6));
+        assert!(fits(vec![], 0) && !fits(vec![], 1));
+        for (odd, cols) in [
+            (run("abc", 2, false), 2),
+            (run("a", 2, false), 2),
+            (run("漢", 1, true), 1),
+            (run("漢漢漢", 3, true), 3),
+            (run("", 1, false), 1),
+            (run("", 2, true), 2),
+            (run("", 0, false), 0),
+            (run("x", 0, false), 0),
+        ] {
+            assert!(!fits(vec![odd.clone()], cols), "{odd:?}");
+        }
+        // The widths do not fit a `u16`, and what is left of them there would be 4.
+        let wide = "x".repeat(usize::from(u16::MAX));
+        assert!(!fits(vec![run(&wide, u16::MAX, false), run("abcde", 5, false)], 4));
+        // What an emulator makes of the widest cells there are does.
+        let f = frame(3, 10, "漢e\u{301}⚠\u{fe0f}\tab".as_bytes());
+        assert!(f.lines.iter().all(|row| row.fits(10) && !row.fits(9)));
     }
 }

@@ -333,13 +333,8 @@ impl Deck {
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let s = self.hub.session(p)?;
-                let rank = s.status.rank();
-                let since = match &s.status {
-                    Status::NeedsYou { since, .. } => Some(*since),
-                    _ => None,
-                };
-                (rank <= 1).then_some((i, rank, since))
+                let (rank, since) = self.hub.session(p)?.status.waits()?;
+                Some((i, rank, since))
             })
             .collect()
     }

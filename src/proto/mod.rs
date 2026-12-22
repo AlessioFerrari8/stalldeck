@@ -145,8 +145,6 @@ pub enum Request {
         env: Vec<(String, String)>,
         size: (u16, u16),
     },
-    /// Answered with [`ReplyBody::Dirs`].
-    RecentDirs,
     KillServer,
 }
 
@@ -158,8 +156,6 @@ pub enum ReplyBody {
     Pane(PaneId),
     /// The file that was written.
     Saved(String),
-    /// Directories, the most recently used first.
-    Dirs(Vec<String>),
     /// The view saved with the layout. A pane that could not be started is an alert.
     Loaded {
         ui: UiState,
@@ -208,6 +204,17 @@ pub enum DaemonMsg {
     Bye {
         reason: String,
     },
+}
+
+/// The variant of [`DaemonMsg::Frame`] in a body.
+const FRAME: u32 = 1;
+
+/// The pane that a body which does not decode was a picture of, or `None` when it was another message.
+/// A picture can be asked for again ([`ClientMsg::Resync`]), while nothing makes up for the others.
+pub fn frame_pane(body: &[u8]) -> Option<PaneId> {
+    // `pane` comes first in a `FrameMsg`.
+    let (variant, pane): (u32, PaneId) = decode(body).ok()?;
+    (variant == FRAME).then_some(pane)
 }
 
 /// The daemon's start-up options, for a client to compare with its own flags (spec §4.1).
@@ -701,7 +708,6 @@ pub(crate) mod tests {
                 env: vec![("VIRTUAL_ENV".into(), "/work/.venv".into())],
                 size: (30, 100),
             },
-            Request::RecentDirs,
             Request::KillServer,
         ]
     }
@@ -742,7 +748,6 @@ pub(crate) mod tests {
             ReplyBody::Done,
             ReplyBody::Pane(8),
             ReplyBody::Saved("/c/stalldeck/layouts/work.json".into()),
-            ReplyBody::Dirs(vec!["/work/api".into(), "/work/web".into()]),
             ReplyBody::Loaded { ui: view() },
         ]
     }
@@ -847,6 +852,25 @@ pub(crate) mod tests {
         every_variant_roundtrips(daemon_messages());
         every_variant_roundtrips(replies());
         every_variant_roundtrips(statuses());
+    }
+
+    #[test]
+    fn a_broken_picture_says_of_which_pane_it_is() {
+        for msg in daemon_messages() {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &msg).unwrap();
+            let body = read_frame(&wire[..], FRAME_MAX).unwrap();
+            let pane = match &msg {
+                DaemonMsg::Frame(frame) => Some(frame.pane),
+                _ => None,
+            };
+            assert_eq!(frame_pane(&body), pane, "{msg:?}");
+        }
+        let broken = [1, 0xac, 2, 0xff];
+        assert!(decode::<DaemonMsg>(&broken).is_err());
+        assert_eq!(frame_pane(&broken), Some(300));
+        assert_eq!(frame_pane(&[1]), None, "it does not even say that");
+        assert_eq!(frame_pane(&[]), None);
     }
 
     #[test]

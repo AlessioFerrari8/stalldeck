@@ -8,7 +8,7 @@ use crate::model;
 use crate::wake::Wake;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -36,6 +36,38 @@ pub struct Update {
     pub alerts: Vec<AlertMsg>,
     /// What the agents report about their limits, read right after the poll (spec §6.5.8).
     pub limits: Vec<Reading>,
+}
+
+impl Update {
+    /// The session that pane `pane` is linked to.
+    pub fn session(&self, pane: u64) -> Option<&model::Session> {
+        self.links.get(&pane).and_then(|&i| self.snapshot.sessions.get(i))
+    }
+}
+
+/// Directories worth offering for a new pane: those of the open `panes`, each given with its id, its
+/// folder and when it started, and of every session of the last poll, the most recently active first,
+/// each once. A pane counts from its session's last activity, or from its start before it has one.
+/// Some may be gone by now: `hub::existing_dirs` picks the ones to show.
+pub fn recent_dirs<'a>(
+    panes: impl Iterator<Item = (u64, &'a Path, DateTime<Utc>)>,
+    update: Option<&Update>,
+) -> Vec<PathBuf> {
+    let mut seen: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
+    let mut note = |dir: &Path, at: DateTime<Utc>| match seen.iter_mut().find(|(d, _)| d == dir) {
+        Some(e) => e.1 = e.1.max(at),
+        None => seen.push((dir.to_path_buf(), at)),
+    };
+    for (id, cwd, spawned_at) in panes {
+        let session = update.and_then(|u| u.session(id));
+        note(cwd, session.map_or(spawned_at, |s| s.last_activity));
+    }
+    for s in update.into_iter().flat_map(|u| &u.snapshot.sessions) {
+        note(&s.cwd, s.last_activity);
+    }
+    // Stable: equal times keep the order above, panes first.
+    seen.sort_by_key(|e| std::cmp::Reverse(e.1));
+    seen.into_iter().map(|(d, _)| d).collect()
 }
 
 /// An alert from the stats source, with the pane it is about.
