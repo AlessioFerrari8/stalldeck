@@ -5,13 +5,17 @@
 
 use super::Shared;
 use super::client::Client;
-use crate::hub::{GONE, Launch, LogLevel, View, clean_name, existing_dirs};
+use super::sender::BUSY_PAUSE;
+use crate::hub::{GONE, Hub, Launch, LogLevel, View, clean_name, existing_dirs};
 use crate::layout::{self, SavedPane};
 use crate::platform;
 use crate::proto::{ClientMsg, PaneId, ReplyBody, Request, UiState, WireKind};
-use crate::pty::Kind;
+use crate::pty::{Kind, Resize};
 use anyhow::{Context, Result, bail, ensure};
+use crossterm::event::{KeyEvent, KeyEventKind};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 /// The most arguments a client can give a program, and the most bytes in all of them: more than a
 /// person types, and far less than fits a message.
@@ -31,8 +35,24 @@ impl Shared {
     /// Does what `client` asks for. Of all messages only a request gets an answer.
     pub fn carry_out(&self, client: &Client, msg: ClientMsg) {
         match msg {
-            ClientMsg::View { panes: _, ui } => {
-                self.with_hub(|hub, audience| audience.viewed(hub, client.id, ui));
+            ClientMsg::View { panes, ui } => self.show(client, panes, ui),
+            ClientMsg::Scroll { pane, by } => {
+                if self.with_hub(|hub, _| hub.pane(pane).is_some()) {
+                    client.view().scroll(pane, by);
+                    client.look_again();
+                }
+            }
+            ClientMsg::Key { pane, key } => {
+                let key = KeyEvent::from(key);
+                // The key was typed when it went down.
+                if key.kind != KeyEventKind::Release {
+                    self.input(client, pane, |hub| hub.key(pane, key));
+                }
+            }
+            ClientMsg::Paste { pane, text } => self.input(client, pane, |hub| hub.paste(pane, &text)),
+            ClientMsg::Resync { pane } => {
+                client.view().resync(pane);
+                client.look_again();
             }
             ClientMsg::Req { id, req } => {
                 let ends = req == Request::KillServer;
@@ -42,13 +62,52 @@ impl Shared {
                     self.begin_end("the daemon was told to end");
                 }
             }
-            // Screens and input are not served, and a broadcast reaches no pane.
-            ClientMsg::Scroll { .. }
-            | ClientMsg::Key { .. }
-            | ClientMsg::Paste { .. }
-            | ClientMsg::Broadcast { .. }
-            | ClientMsg::Resync { .. }
-            | ClientMsg::Detach => {}
+            // A broadcast reaches no pane, and `Detach` ends the reading before it gets here.
+            ClientMsg::Broadcast { .. } | ClientMsg::Detach => {}
+        }
+    }
+
+    /// Has `client` be sent the pictures of `panes`, and of no others, and gives each the size it has
+    /// there. Of a pane that is listed twice the last one counts, and one that is not there is left
+    /// out.
+    fn show(&self, client: &Client, panes: Vec<(PaneId, u16, u16)>, ui: UiState) {
+        let sizes = panes.into_iter().map(|(pane, rows, cols)| (pane, clamp((rows, cols))));
+        let sizes: HashMap<PaneId, (u16, u16)> = sizes.collect();
+        let resizes: Vec<Resize> = self.with_hub(|hub, audience| {
+            audience.viewed(hub, client.id, ui);
+            let resized = hub.panes.iter_mut().filter_map(|pane| {
+                let Some(&(rows, cols)) = sizes.get(&pane.id) else {
+                    pane.unwatch(client.id);
+                    return None;
+                };
+                pane.watch(client.id, client.watcher());
+                pane.ask_size(rows, cols)
+            });
+            let resized: Vec<Resize> = resized.collect();
+            if !resized.is_empty() {
+                audience.refresh(hub);
+            }
+            resized
+        });
+        // A resize needs the pane's emulator. Those that can have it get it before the panes are
+        // looked at, which mostly saves a picture of the old size. The others hold up nobody but this
+        // client's next message, and not each other: a pane can be busy for a moment, because another
+        // client is just being sent its picture, or for long.
+        let mut busy: Vec<Resize> = resizes.into_iter().filter_map(Resize::try_carry_out).collect();
+        client.look_again();
+        while busy.len() > 1 {
+            thread::sleep(BUSY_PAUSE);
+            busy = busy.into_iter().filter_map(Resize::try_carry_out).collect();
+        }
+        busy.into_iter().for_each(Resize::carry_out);
+    }
+
+    /// Does `typed` with the Hub, and takes the client's own view of `pane` to the live screen when
+    /// there was a program to type to.
+    fn input(&self, client: &Client, pane: PaneId, typed: impl FnOnce(&mut Hub) -> bool) {
+        if self.with_hub(|hub, _| typed(hub)) {
+            client.view().to_live(pane);
+            client.look_again();
         }
     }
 

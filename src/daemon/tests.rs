@@ -1,25 +1,33 @@
 //! Daemons in this process, each on an endpoint of its own, with clients that speak the protocol.
 //! Their panes run the test shell, whatever kind they are.
 
+mod mirror;
+
+use super::client::Client;
 use super::keeper::ROUND_GAP;
+use super::sender::{BUSY_PAUSE, Sender};
 use super::*;
+use crate::emu::Emulator;
+use crate::frame::Frame;
 use crate::hub::testing::{needs_you_update, stats, wait_until};
 use crate::hub::{LOG_CAP, LogLevel};
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::tap::{parse_payload, write_state};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
-    ClientMsg, Depth, FRAME_MAX, FrameError, HandshakeAnswer, Hello, LimitsView, LogEntryView, PRE_WELCOME_MAX,
-    PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind, decode, read_frame,
-    write_frame,
+    ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView,
+    PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind,
+    decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
 use crate::stats::{AlertMsg, NullStats, Options, PaneInfo, StatsSource, Update, start_with};
 use chrono::Utc;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use mirror::{Mirror, Picture};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Barrier, Weak};
 
@@ -43,6 +51,33 @@ pub fn end_unseen(hub: &mut Hub, audience: &Audience) {
             pane.kill();
             wait_until("the program to end", || pane.exit_code().is_some());
         }
+    }
+}
+
+/// What a test has happen while a picture is made for a client, whose number the first argument is.
+#[derive(Default)]
+pub struct Hooks {
+    look: Mutex<Option<LookHook>>,
+    frame: Mutex<Option<FrameHook>>,
+}
+
+type LookHook = Box<dyn Fn(u64, PaneId) + Send>;
+type FrameHook = Box<dyn Fn(u64, &mut FrameMsg) + Send>;
+
+impl Hooks {
+    /// Runs with the emulator of the pane held.
+    pub fn look(&self, client: u64, pane: PaneId) {
+        if let Some(look) = &*lock(&self.look) {
+            look(client, pane);
+        }
+    }
+
+    /// Runs on each frame before it is written.
+    pub fn frame(&self, client: u64, mut msg: FrameMsg) -> FrameMsg {
+        if let Some(frame) = &*lock(&self.frame) {
+            frame(client, &mut msg);
+        }
+        msg
     }
 }
 
@@ -171,6 +206,93 @@ impl Running {
         self.with_hub(|_, audience| audience.members())
     }
 
+    /// The emulator of `pane`, for a test that looks at it or holds its lock.
+    fn emulator(&self, pane: PaneId) -> Arc<Mutex<Emulator>> {
+        self.with_hub(|hub, _| hub.pane(pane).expect("the pane").emu_for_test())
+    }
+
+    /// What the emulator of `pane` gives `offset` rows back, and how much history it has.
+    fn truth(&self, pane: PaneId, offset: u32) -> (Frame, u32) {
+        let emu = self.emulator(pane);
+        let emu = emu.lock().unwrap();
+        (emu.frame(offset as usize), emu.history() as u32)
+    }
+
+    fn on_look(&self, look: impl Fn(u64, PaneId) + Send + 'static) {
+        *lock(&self.hooks.look) = Some(Box::new(look));
+    }
+
+    fn on_frame(&self, frame: impl Fn(u64, &mut FrameMsg) + Send + 'static) {
+        *lock(&self.hooks.frame) = Some(Box::new(frame));
+    }
+
+    /// Waits for the first poll, whose result every client is sent without anything having happened.
+    fn polled(&self) {
+        wait_until("the first poll", || self.with_hub(|hub, _| hub.update.is_some()));
+    }
+
+    /// How many turns the sender of `client` has made, once it makes no more.
+    fn settled_turns(&self, client: u64) -> u64 {
+        let client = served(self, client);
+        let end = Instant::now() + SOON;
+        loop {
+            let turns = client.turns();
+            thread::sleep(Duration::from_millis(300));
+            if client.turns() == turns {
+                return turns;
+            }
+            assert!(Instant::now() < end, "the sender goes on");
+        }
+    }
+
+    fn rev(&self, pane: PaneId) -> u64 {
+        self.with_hub(|hub, _| hub.pane(pane).expect("the pane").rev())
+    }
+
+    /// The size `pane` has in the list, and the one its emulator has.
+    fn sizes(&self, pane: PaneId) -> [(u16, u16); 2] {
+        let listed = self.panes().into_iter().find(|p| p.id == pane).expect("the pane");
+        let frame = self.truth(pane, 0).0;
+        [(listed.rows, listed.cols), (frame.rows, frame.cols)]
+    }
+
+    /// Types `text` in `pane` as nobody's input: no client's view goes to the live screen.
+    fn feed(&self, pane: PaneId, text: &str) {
+        assert!(
+            self.with_hub(|hub, _| hub.paste(pane, text)),
+            "nothing runs in the pane"
+        );
+    }
+
+    /// Waits for the prompt of the shell in `pane`. What is typed before it has the answer come after
+    /// a prompt on the same row.
+    fn prompts(&self, pane: PaneId) {
+        let emu = self.emulator(pane);
+        wait_until("the prompt", || !emu.lock().unwrap().scan_text(0).is_empty());
+    }
+
+    /// Waits until the shell in `pane` has done all it was told. A terminal takes only so much that
+    /// its program has not read yet and drops the rest, and what is left of a line is a command too.
+    fn catches_up(&self, pane: PaneId, step: usize) {
+        self.feed(pane, &format!("printf '\\033]0;step {step}\\007'\n"));
+        self.is_titled(pane, &format!("step {step}"));
+    }
+
+    /// Waits until the program in `pane` has set `title`, without getting in the way of its output.
+    fn is_titled(&self, pane: PaneId, title: &str) {
+        let screen = self.with_hub(|hub, _| hub.pane(pane).expect("the pane").screen().clone());
+        wait_until(title, || screen.title() == title);
+    }
+
+    /// Waits until the live screen of `pane` has `row`.
+    fn prints(&self, pane: PaneId, row: &str) {
+        let emu = self.emulator(pane);
+        wait_until(row, || {
+            let emu = emu.lock().unwrap();
+            (0..usize::from(emu.frame(0).rows)).any(|y| emu.line_text(y) == row)
+        });
+    }
+
     /// Returns when the keeper has nothing more to do: it has made no round for a while.
     fn settle(&self) {
         let end = Instant::now() + SOON;
@@ -261,6 +383,8 @@ struct TestClient {
     requests: u32,
     /// The last `Panes` it read.
     panes: Vec<PaneMeta>,
+    /// What the frames it read make of the panes.
+    mirror: Mirror,
 }
 
 impl Drop for TestClient {
@@ -291,7 +415,11 @@ fn welcomed(daemon: &Running) -> Conn {
 
 impl TestClient {
     fn attach(daemon: &Running) -> TestClient {
-        let conn = welcomed(daemon);
+        TestClient::over(welcomed(daemon))
+    }
+
+    /// A client that has been welcomed on `conn`, and begins to read now.
+    fn over(conn: Conn) -> TestClient {
         let (tell, inbox) = channel();
         let reader = conn.clone();
         thread::spawn(move || {
@@ -306,6 +434,7 @@ impl TestClient {
             inbox,
             requests: 0,
             panes: Vec::new(),
+            mirror: Mirror::default(),
         }
     }
 
@@ -317,13 +446,24 @@ impl TestClient {
     fn recv(&mut self) -> Option<DaemonMsg> {
         match self.inbox.recv_timeout(SOON) {
             Ok(msg) => {
-                if let DaemonMsg::Panes(panes) = &msg {
-                    self.panes = panes.clone();
-                }
+                self.take(&msg);
                 Some(msg)
             }
             Err(RecvTimeoutError::Disconnected) => None,
             Err(RecvTimeoutError::Timeout) => panic!("nothing came"),
+        }
+    }
+
+    /// Keeps what a client keeps of `msg`.
+    fn take(&mut self, msg: &DaemonMsg) {
+        match msg {
+            DaemonMsg::Panes(panes) => self.panes = panes.clone(),
+            DaemonMsg::Frame(frame) => {
+                let known = ids(&self.panes).contains(&frame.pane);
+                assert!(known, "a frame of pane {}, which is not in the list", frame.pane);
+                self.mirror.apply(frame);
+            }
+            _ => {}
         }
     }
 
@@ -380,6 +520,13 @@ impl TestClient {
         Some(pane_of(opened))
     }
 
+    /// Opens a shell and waits until it can be typed to.
+    fn shell_of(&mut self, daemon: &Running) -> PaneId {
+        let pane = self.shell();
+        daemon.prompts(pane);
+        pane
+    }
+
     /// Opens a shell that waits for input.
     fn shell(&mut self) -> PaneId {
         let opened = self.ask(new_pane(WireKind::Shell, vec![]));
@@ -389,6 +536,70 @@ impl TestClient {
     fn view(&self, focus: Option<PaneId>, grid: bool, sidebar: bool) {
         let ui = UiState { focus, grid, sidebar };
         self.send(&ClientMsg::View { panes: vec![], ui });
+    }
+
+    /// Shows `panes` and no others, all at one size.
+    fn show(&self, panes: &[PaneId], (rows, cols): (u16, u16)) {
+        self.show_each(panes.iter().map(|&p| (p, rows, cols)).collect());
+    }
+
+    /// Shows `panes` and no others, each with its rows and columns.
+    fn show_each(&self, panes: Vec<(PaneId, u16, u16)>) {
+        let ui = UiState {
+            focus: panes.first().map(|p| p.0),
+            grid: true,
+            sidebar: true,
+        };
+        self.send(&ClientMsg::View { panes, ui });
+    }
+
+    fn scroll(&self, pane: PaneId, by: i32) {
+        self.send(&ClientMsg::Scroll { pane, by });
+    }
+
+    fn key(&self, pane: PaneId, key: KeyEvent) {
+        self.send(&ClientMsg::Key { pane, key: key.into() });
+    }
+
+    /// Types `text` and then the enter key, one key at a time.
+    fn type_line(&self, pane: PaneId, text: &str) {
+        for code in text.chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            self.key(pane, code.into());
+        }
+    }
+
+    fn paste(&self, pane: PaneId, text: &str) {
+        self.send(&ClientMsg::Paste {
+            pane,
+            text: text.into(),
+        });
+    }
+
+    /// The picture it has of `pane` by now.
+    fn picture(&self, pane: PaneId) -> Picture {
+        self.mirror.get(pane).expect("a picture of the pane").clone()
+    }
+
+    /// Reads until its picture of `pane` is as `done` wants it.
+    fn picture_until(&mut self, pane: PaneId, what: &str, mut done: impl FnMut(&Picture) -> bool) -> Picture {
+        let end = Instant::now() + SOON;
+        loop {
+            let has = self.mirror.get(pane);
+            if let Some(picture) = has.filter(|p| done(p)) {
+                return picture.clone();
+            }
+            let rows = has.map(Picture::rows);
+            assert!(Instant::now() < end, "timed out waiting for {what}: {rows:#?}");
+            assert!(self.recv().is_some(), "closed before {what}");
+        }
+    }
+
+    /// Reads until its picture of `pane` is the one the emulator gives, at the offset the picture
+    /// has.
+    fn picture_settles(&mut self, daemon: &Running, pane: PaneId) -> Picture {
+        self.picture_until(pane, "what the emulator has", |p| {
+            daemon.truth(pane, p.offset) == (p.frame.clone(), p.history)
+        })
     }
 
     /// Returns once the daemon has handled all that was sent so far.
@@ -1638,6 +1849,960 @@ fn recent_folders_are_offered() {
     assert_eq!(client.ask(Request::RecentDirs), Ok(ReplyBody::Dirs(vec![temp()])));
 }
 
+// Screens.
+
+#[test]
+fn attach_gets_panes_and_a_full_frame() {
+    let daemon = daemon();
+    let mut first = TestClient::attach(&daemon);
+    let Some(pane) = first.run("printf 'one\\ntwo'; sleep 30") else {
+        return;
+    };
+    daemon.prints(pane, "two");
+    let mut client = TestClient::attach(&daemon);
+    client.sync();
+    assert_eq!(ids(&client.panes), [pane]);
+    assert!(client.mirror.get(pane).is_none(), "it has not said what it shows");
+    client.show(&[pane], SIZE);
+    let picture = client.picture_until(pane, "a frame", |_| true);
+    assert!(picture.full);
+    assert_eq!(picture.size(), SIZE);
+    assert_eq!(picture.rows()[..3], ["one", "two", ""]);
+    assert_eq!((picture.frame.cursor, picture.offset), (Some((1, 3)), 0));
+    first.sync();
+    assert!(first.mirror.get(pane).is_none(), "nor has the other one");
+}
+
+#[test]
+fn two_clients_see_the_same_pane() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let pane = clients[0].shell_of(&daemon);
+    for client in &clients {
+        client.show(&[pane], SIZE);
+    }
+    clients[1].type_line(pane, "echo both");
+    let pictures = clients.each_mut().map(|client| {
+        client.picture_until(pane, "the row", |p| p.has("both"));
+        client.picture_settles(&daemon, pane)
+    });
+    assert_eq!(pictures[0].frame, pictures[1].frame);
+}
+
+#[test]
+fn detach_keeps_the_pane_running() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("i=0; while :; do i=$((i+1)); echo $i; sleep 0.01; done") else {
+        return;
+    };
+    let count = |client: &mut TestClient, from: u32| {
+        client.show(&[pane], SIZE);
+        let picture = client.picture_until(pane, "the counter", |p| p.last().parse().is_ok_and(|n: u32| n > from));
+        picture.last().parse::<u32>().unwrap()
+    };
+    let before = count(&mut client, 5);
+    drop(client);
+    wait_until("it to leave", || daemon.members() == 0);
+    let mut again = TestClient::attach(&daemon);
+    again.sync();
+    assert_eq!(ids(&again.panes), [pane]);
+    // And it goes on counting.
+    count(&mut again, before);
+}
+
+/// Prints 50 numbered lines, and one more for each line it reads.
+const NUMBERED: &str = "stty -echo; seq -f 'line %g' 50; i=50; while read x; do i=$((i+1)); echo line $i; done";
+
+#[test]
+fn a_scrolled_view_stays_on_its_text_over_the_wire() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run(NUMBERED) else { return };
+    client.show(&[pane], (10, 40));
+    client.picture_until(pane, "the lines", |p| p.has("line 50"));
+    client.scroll(pane, 10);
+    let before = client.picture_until(pane, "the step", |p| p.offset > 0);
+    // The rows 42 to 50 and the empty one with the cursor, ten rows up.
+    assert_eq!((before.offset, before.top().as_str()), (10, "line 32"));
+    assert_eq!(before.frame.cursor, None);
+    for printed in 1..=30 {
+        daemon.feed(pane, "\n");
+        // Every picture on the way, not only the last one.
+        let picture = client.picture_until(pane, "the offset to grow", |p| {
+            assert_eq!(p.rows(), before.rows(), "at {} rows back", p.offset);
+            p.offset == 10 + printed
+        });
+        assert_eq!(picture.history, before.history + printed);
+    }
+}
+
+#[test]
+fn a_step_moves_only_the_view_of_its_client() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = clients[0].run(NUMBERED) else {
+        return;
+    };
+    for client in &mut clients {
+        client.show(&[pane], (10, 40));
+        client.picture_until(pane, "the lines", |p| p.has("line 50"));
+    }
+    let [scrolled, other] = &mut clients;
+    scrolled.scroll(pane, i32::MAX);
+    let top = scrolled.picture_until(pane, "the oldest row", |p| p.offset > 0);
+    assert_eq!((top.offset, top.top().as_str()), (top.history, "line 1"));
+    // One down counts from the oldest row, however far up the step before went.
+    scrolled.scroll(pane, -1);
+    scrolled.picture_until(pane, "a step down", |p| {
+        p.offset == top.offset - 1 && p.top() == "line 2"
+    });
+    // What the pane prints next is on the live screen of the other one, and on no screen of this.
+    daemon.feed(pane, "\n");
+    let live = other.picture_until(pane, "the next line", |p| {
+        assert_eq!(p.offset, 0);
+        p.has("line 51")
+    });
+    assert_eq!(live.offset, 0);
+    let still = scrolled.picture_until(pane, "the offset to grow", |p| p.offset == top.offset);
+    assert!(still.top() == "line 2" && !still.has("line 51"));
+    scrolled.scroll(pane, i32::MIN);
+    scrolled.picture_until(pane, "the live screen", |p| p.offset == 0 && p.has("line 51"));
+}
+
+#[test]
+fn a_pane_shown_again_gets_only_what_changed() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("stty -echo; echo ready; while read x; do echo more; done") else {
+        return;
+    };
+    let other = client.shell_of(&daemon);
+    client.show(&[pane, other], SIZE);
+    daemon.prints(pane, "ready");
+    let before = client.picture_settles(&daemon, pane);
+    client.show(&[other], SIZE);
+    client.sync();
+    daemon.feed(pane, "\n");
+    daemon.prints(pane, "more");
+    // Something the client does see has come after it.
+    client.type_line(other, "echo seen");
+    client.picture_until(other, "a row of the other pane", |p| p.has("seen"));
+    assert_eq!(
+        client.picture(pane).seq,
+        before.seq,
+        "nothing of a pane it does not show"
+    );
+    client.show(&[pane, other], SIZE);
+    let after = client.picture_until(pane, "the row it missed", |p| p.has("more"));
+    assert_eq!((after.seq, after.full, after.sent), (before.seq + 1, false, 1));
+    assert_eq!(after.rows()[..2], ["ready", "more"]);
+}
+
+#[test]
+fn resync_gets_a_full_frame() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("printf ready; sleep 30") else {
+        return;
+    };
+    client.show(&[pane], SIZE);
+    client.picture_until(pane, "the text", |p| p.has("ready"));
+    // Nothing else is on its way that has the sender look at the pane.
+    daemon.settled_turns(0);
+    client.sync();
+    daemon.settled_turns(0);
+    let before = client.picture(pane);
+    client.send(&ClientMsg::Resync { pane });
+    client.send(&ClientMsg::Resync { pane: 99 });
+    let after = client.picture_until(pane, "the next frame", |p| p.seq > before.seq);
+    assert!(after.full && after.seq == before.seq + 1);
+    assert_eq!(after.frame, before.frame);
+    client.sync();
+    thread::sleep(2 * view::LOOK_GAP);
+    client.sync();
+    assert_eq!(client.picture(pane).seq, after.seq, "it is sent once");
+}
+
+#[test]
+fn a_restarted_pane_is_shown_by_its_new_id() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(old) = client.run("echo old; exit 0") else {
+        return;
+    };
+    client.show(&[old], SIZE);
+    client.picture_until(old, "the old one", |p| p.has("old"));
+    client.panes_until("the exit", |panes| panes[0].exited);
+    let new = pane_of(client.ask(restart(old)));
+    assert_ne!(new, old);
+    let last = client.picture(old).seq;
+    daemon.prompts(new);
+    // It types to the new one before it shows it.
+    client.type_line(new, "echo new");
+    daemon.prints(new, "new");
+    client.sync();
+    assert!(client.mirror.get(new).is_none(), "it still shows the old one");
+    client.show(&[old, new], (30, 90));
+    client.picture_until(new, "the new one", |p| p.has("new") && p.size() == (30, 90));
+    client.sync();
+    assert_eq!(client.picture(old).seq, last, "the old id is left out");
+    assert_eq!(daemon.panes()[0].rows, 30);
+}
+
+#[test]
+fn frames_of_a_closed_pane_stop_with_the_list_that_has_it_no_more() {
+    let daemon = daemon();
+    let mut watching = TestClient::attach(&daemon);
+    let mut closing = TestClient::attach(&daemon);
+    for _ in 0..25 {
+        let Some(flooding) = closing.run("while :; do echo $((i+=1)); done") else {
+            return;
+        };
+        watching.panes_until("the pane", |panes| ids(panes) == [flooding]);
+        watching.show(&[flooding], SIZE);
+        watching.picture_until(flooding, "a frame", |_| true);
+        closing.ask(Request::Close { pane: flooding }).unwrap();
+        // That a frame is of a pane in the list is checked for each one that is read.
+        watching.panes_until("the list without it", <[_]>::is_empty);
+        watching.sync();
+    }
+}
+
+// Input.
+
+#[test]
+fn input_is_echoed_in_a_frame() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let pane = client.shell_of(&daemon);
+    client.show(&[pane], SIZE);
+    client.type_line(pane, "echo hi");
+    // The line that was typed has more on it.
+    client.picture_until(pane, "the answer", |p| p.has("hi"));
+}
+
+/// Shows what it reads, spelled out by `cat -v`, once its screen says `ready`.
+const SPELLED: &str = "stty raw -echo; printf 'ready '; exec cat -v";
+
+#[test]
+fn a_key_release_types_nothing() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run(&format!("seq 50; {SPELLED}")) else {
+        return;
+    };
+    client.show(&[pane], (10, 40));
+    client.picture_until(pane, "the program", |p| p.last() == "ready");
+    client.scroll(pane, 5);
+    client.picture_until(pane, "the step", |p| p.offset == 5);
+    let of = |c, kind| {
+        let mut key = KeyEvent::from(KeyCode::Char(c));
+        key.kind = kind;
+        key
+    };
+    client.key(pane, of('a', KeyEventKind::Release));
+    client.sync();
+    daemon.feed(pane, "b");
+    daemon.prints(pane, "ready b");
+    client.sync();
+    assert_eq!(client.picture(pane).offset, 5, "nor does it move the view");
+    client.key(pane, of('c', KeyEventKind::Press));
+    client.key(pane, of('c', KeyEventKind::Release));
+    client.key(pane, of('d', KeyEventKind::Repeat));
+    client.picture_until(pane, "the others", |p| p.offset == 0 && p.has("ready bcd"));
+}
+
+#[test]
+fn a_paste_is_bracketed_by_the_panes_mode() {
+    let script = "stty raw -echo; printf 'ready '; head -c 3 | cat -v; printf ' \\033[?2004hset '; exec cat -v";
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run(script) else { return };
+    client.show(&[pane], SIZE);
+    client.picture_until(pane, "the program", |p| p.has("ready"));
+    client.paste(pane, "a\nb");
+    client.picture_until(pane, "the mode", |p| p.has("ready a^Mb set"));
+    client.paste(pane, "a\nb");
+    client.picture_until(pane, "the second paste", |p| p.has("ready a^Mb set ^[[200~a^Mb^[[201~"));
+}
+
+#[test]
+fn typing_brings_the_typists_view_back_to_the_live_screen() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = clients[0].run(NUMBERED) else {
+        return;
+    };
+    for client in &mut clients {
+        client.show(&[pane], (10, 40));
+        client.picture_until(pane, "the lines", |p| p.has("line 50"));
+    }
+    let [typist, other] = &mut clients;
+    other.scroll(pane, 7);
+    let held = other.picture_until(pane, "the step", |p| p.offset == 7);
+    for (printed, input) in (1..).zip(["key", "paste"]) {
+        typist.scroll(pane, 7);
+        typist.picture_until(pane, "the step", |p| p.offset == 7);
+        match input {
+            "key" => typist.key(pane, KeyCode::Enter.into()),
+            _ => typist.paste(pane, "\n"),
+        }
+        let line = format!("line {}", 50 + printed);
+        typist.picture_until(pane, "the live screen", |p| p.offset == 0 && p.has(&line));
+        other.picture_until(pane, "the offset to grow", |p| {
+            assert_eq!(p.rows(), held.rows(), "the other one's view stays");
+            p.offset == 7 + printed
+        });
+    }
+}
+
+#[test]
+fn input_to_a_pane_that_is_gone_or_has_exited_does_nothing() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("seq 50; exit 0") else {
+        return;
+    };
+    client.show(&[pane], (10, 40));
+    client.panes_until("the exit", |panes| panes[0].exited);
+    // Seven rows from what it has seen, which is to be the end.
+    client.picture_settles(&daemon, pane);
+    client.scroll(pane, 7);
+    let before = client.picture_until(pane, "the step", |p| p.offset == 7);
+    for pane in [pane, 99] {
+        client.key(pane, KeyCode::Enter.into());
+        client.paste(pane, "x");
+        client.scroll(99, 3);
+    }
+    client.sync();
+    thread::sleep(2 * view::LOOK_GAP);
+    client.sync();
+    assert_eq!(client.picture(pane).seq, before.seq, "its view stays where it is");
+    assert!(client.mirror.get(99).is_none());
+}
+
+// Sizes.
+
+/// Answers each line it reads with the line and the size its terminal has.
+const SIZES: &str = "stty -echo; echo ready; while read x; do echo $x $(stty size); done";
+
+#[test]
+fn a_view_resizes_the_program_too() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run(SIZES) else { return };
+    let unknown = pane + 1;
+    // Asked for, and given: within 2 and 1000, the last one if there are two, and none for a pane
+    // that is not there.
+    let views = [
+        (vec![(pane, 30, 100)], (30, 100)),
+        (vec![(unknown, 5, 5), (pane, 1, 5000)], (2, 1000)),
+        (vec![(pane, 7, 7), (pane, 40, 0), (pane, 20, 60)], (20, 60)),
+        (vec![(pane, u16::MAX, 0)], (1000, 2)),
+        (vec![(pane, 12, 34)], (12, 34)),
+    ];
+    for (view, (rows, cols)) in views {
+        client.show_each(view);
+        client.picture_until(pane, "the size", |p| p.size() == (rows, cols));
+        client.panes_until("the size in the list", |panes| {
+            (panes[0].rows, panes[0].cols) == (rows, cols)
+        });
+        assert_eq!(daemon.sizes(pane), [(rows, cols); 2]);
+    }
+    daemon.feed(pane, "now\n");
+    client.picture_until(pane, "the program's answer", |p| p.has("now 12 34"));
+    assert!(client.mirror.get(unknown).is_none());
+}
+
+#[test]
+fn the_last_view_decides_the_size() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = clients[0].run(SIZES) else { return };
+    // The same view again counts as well: it is the last one that gave the pane a size.
+    for (who, size) in [(0, (20, 60)), (1, (30, 90)), (0, (20, 60)), (1, (30, 90))] {
+        clients[who].show(&[pane], size);
+        for client in &mut clients[..=who] {
+            client.picture_until(pane, "the size", |p| p.size() == size);
+        }
+        assert_eq!(daemon.sizes(pane), [size; 2]);
+    }
+    // One that shows nothing gives no size.
+    clients[0].show(&[], SIZE);
+    clients[0].sync();
+    assert_eq!(daemon.sizes(pane), [(30, 90); 2]);
+}
+
+#[test]
+fn two_clients_resizing_at_once_agree_at_the_end() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = clients[0].run(SIZES) else { return };
+    let emu = daemon.emulator(pane);
+    for round in 0..100 {
+        let sizes = [(10 + round % 7, 40 + round), (20 + round % 5, 50 + round)];
+        // In every other round both find the emulator busy, and get it one after the other.
+        let held = (round % 2 == 0).then(|| emu.lock().unwrap());
+        thread::scope(|scope| {
+            for (client, size) in clients.iter_mut().zip(sizes) {
+                scope.spawn(move || client.show(&[pane], size));
+            }
+        });
+        if held.is_some() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(held);
+        clients.iter_mut().for_each(TestClient::sync);
+        let [listed, given] = daemon.sizes(pane);
+        assert!(sizes.contains(&listed), "round {round}: {listed:?}");
+        assert_eq!(given, listed, "round {round}");
+        daemon.feed(pane, &format!("r{round}\n"));
+        let (rows, cols) = listed;
+        let answer = format!("r{round} {rows} {cols}");
+        for client in &mut clients {
+            client.picture_until(pane, "the program's answer", |p| p.size() == listed && p.has(&answer));
+        }
+    }
+}
+
+#[test]
+fn a_new_size_is_in_the_list_at_once() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let pane = clients[0].shell_of(&daemon);
+    clients.iter_mut().for_each(TestClient::sync);
+    let emu = daemon.emulator(pane);
+    // As long as the emulator is busy nothing happens on the pane that anybody is woken for.
+    let held = emu.lock().unwrap();
+    for (who, size) in [(0, (30, 90)), (1, SIZE)] {
+        clients[who].show(&[pane], size);
+        for client in &mut clients {
+            client.panes_until("the size", |panes| (panes[0].rows, panes[0].cols) == size);
+        }
+    }
+    drop(held);
+    clients.iter_mut().for_each(TestClient::sync);
+    assert_eq!(daemon.sizes(pane), [SIZE; 2]);
+}
+
+// Busy panes, floods, and clients that do not read.
+
+#[test]
+fn a_busy_pane_does_not_stall_the_others() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let [busy, other, hidden] = [(); 3].map(|()| clients[0].shell_of(&daemon));
+    for client in &mut clients {
+        client.show(&[busy, other], SIZE);
+        client.picture_until(busy, "the busy one", |_| true);
+        client.picture_until(other, "the other one", |_| true);
+    }
+    let [emu, momentary] = [busy, other].map(|pane| daemon.emulator(pane));
+    let held = emu.lock().unwrap();
+    let held_for_a_moment = momentary.lock().unwrap();
+    let from = Instant::now();
+    daemon.feed(busy, "echo late\n");
+    // The size of the busy one has to wait. That of the other one, which is only busy for now, does
+    // not wait for it, nor does the first picture of one that keeps its size.
+    let (rows, cols) = SIZE;
+    clients[0].show_each(vec![(busy, 30, 90), (other, 30, 90), (hidden, rows, cols)]);
+    clients[0].picture_until(hidden, "the one that was hidden", |_| true);
+    drop(held_for_a_moment);
+    let mut round = 0;
+    while from.elapsed() < Duration::from_secs(1) {
+        round += 1;
+        let asked = Instant::now();
+        clients[1].sync();
+        assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
+        daemon.feed(other, &format!("echo round {round}\n"));
+        for client in &mut clients {
+            client.picture_until(other, "a row of the other one", |p| {
+                p.size() == (30, 90) && p.has(&format!("round {round}"))
+            });
+        }
+    }
+    assert_eq!(clients[0].picture(busy).size(), SIZE);
+    drop(held);
+    for client in &mut clients {
+        client.picture_until(busy, "the busy one", |p| p.size() == (30, 90) && p.has("late"));
+    }
+    assert_eq!(daemon.sizes(busy), [(30, 90); 2]);
+}
+
+/// A client, number 77, that no thread serves: its test does what they would.
+fn unserved(daemon: &Running) -> Client {
+    let at = endpoint();
+    let listener = Listener::bind(at.path()).unwrap();
+    let its_end = Conn::connect(at.path()).unwrap();
+    in_thread(move || while read_frame(&its_end, FRAME_MAX).is_ok() {});
+    let conn = listener.accept().unwrap();
+    let watch = daemon.reaper.watch(77, conn.clone(), Instant::now() + SOON);
+    let client = Client::new(77, conn, watch.unwrap(), channel().0);
+    client.said_hello();
+    client
+}
+
+#[test]
+fn nothing_is_kept_of_a_pane_that_is_not_there() {
+    let daemon = daemon();
+    let mut other = TestClient::attach(&daemon);
+    let pane = other.shell();
+    // Its sender would sweep it up, but may be in the middle of a write for long.
+    let client = unserved(&daemon);
+    for asked in [pane, 98, 99] {
+        daemon.carry_out(&client, ClientMsg::Scroll { pane: asked, by: 3 });
+        daemon.carry_out(&client, ClientMsg::Resync { pane: asked });
+        let text = "x".into();
+        daemon.carry_out(&client, ClientMsg::Paste { pane: asked, text });
+    }
+    assert_eq!(client.view().known(), [pane]);
+}
+
+#[test]
+fn the_first_pane_that_can_be_looked_at_says_when() {
+    let daemon = daemon();
+    let mut other = TestClient::attach(&daemon);
+    let panes = [(); 3].map(|()| other.shell_of(&daemon));
+    let client = unserved(&daemon);
+    daemon.with_hub(|hub, _| hub.panes.iter().for_each(|p| p.watch(77, client.watcher())));
+    let mut sender = Sender::new(&daemon, &client);
+    let emu = daemon.emulator(panes[1]);
+    let _held = emu.lock().unwrap();
+    let end = Instant::now() + SOON;
+    for rows in (2..12).step_by(2).cycle() {
+        // The first and the last pane are drawn, and have changed again when it is too early for the
+        // next time. The one between them is busy, which is over sooner. They are small, for all of it
+        // to take less than that time.
+        let change = |rows| daemon.with_hub(|hub, _| [0, 2].map(|i| hub.panes[i].resize(rows, 10)));
+        change(rows);
+        let from = Instant::now();
+        sender.draw().unwrap();
+        change(rows + 1);
+        let again = sender.draw().unwrap().expect("a time to look again");
+        let latest = Instant::now() + BUSY_PAUSE;
+        if latest < from + view::LOOK_GAP {
+            assert!(again <= latest, "{:?} late", again - latest);
+            return;
+        }
+        // This thread was held up for too long to tell the two apart.
+        assert!(Instant::now() < end, "it never takes less than {:?}", view::LOOK_GAP);
+        thread::sleep(view::LOOK_GAP);
+    }
+}
+
+/// A program that prints without pause until `stop` is there, and then its last line.
+fn flood(stop: &Path) -> String {
+    let line = "x".repeat(60);
+    let stop = stop.display();
+    format!("i=0; while [ ! -e '{stop}' ]; do i=$((i+1)); echo $i {line}; done; printf 'the end'; sleep 30")
+}
+
+#[test]
+fn a_flooding_pane_still_gets_drawn() {
+    let dir = TempDir::new("flood");
+    let stop = dir.path().join("stop");
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run(&flood(&stop)) else { return };
+    client.show(&[pane], SIZE);
+    let first = client.picture_until(pane, "a frame", |_| true).seq;
+    let from = Instant::now();
+    let last = client.picture_until(pane, "a second of it", |_| from.elapsed() >= Duration::from_secs(1));
+    let (frames, took) = (last.seq - first, from.elapsed());
+    // One more than fits: the first of them may have waited for this to begin.
+    let most = took.as_secs_f64() * 60.0 + 1.0;
+    assert!(frames >= 5 && frames as f64 <= most, "{frames} frames in {took:?}");
+    std::fs::write(&stop, "").unwrap();
+    client.picture_until(pane, "the last line", |p| p.last() == "the end");
+    client.picture_settles(&daemon, pane);
+}
+
+#[test]
+fn an_idle_sender_is_not_woken() {
+    let daemon = daemon();
+    daemon.polled();
+    let mut client = TestClient::attach(&daemon);
+    let panes = [(); 2].map(|()| client.shell_of(&daemon));
+    client.show(&panes, SIZE);
+    for pane in panes {
+        client.picture_until(pane, "the prompt", |p| !p.last().is_empty());
+    }
+    daemon.settle();
+    let turns = daemon.settled_turns(0);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(served(&daemon, 0).turns(), turns);
+    // And it is not asleep for good.
+    client.type_line(panes[1], "echo awake");
+    client.picture_until(panes[1], "the answer", |p| p.has("awake"));
+}
+
+#[test]
+fn a_pane_is_watched_by_those_who_show_it() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let panes = [(); 2].map(|()| clients[0].shell_of(&daemon));
+    let watched = |client: u64| {
+        let by = |pane| daemon.with_hub(|hub, _| hub.pane(pane).unwrap().is_watched_by(client));
+        panes.map(by)
+    };
+    let [one, other] = &mut clients;
+    one.show(&panes, SIZE);
+    one.sync();
+    assert_eq!([watched(0), watched(1)], [[true, true], [false, false]]);
+    other.show(&panes[..1], SIZE);
+    other.sync();
+    one.show(&panes[1..], SIZE);
+    one.sync();
+    assert_eq!([watched(0), watched(1)], [[false, true], [true, false]]);
+    let [one, _other] = clients;
+    drop(one);
+    wait_until("it to leave", || daemon.members() == 1);
+    assert_eq!([watched(0), watched(1)], [[false, false], [true, false]]);
+}
+
+#[test]
+fn a_flood_does_not_spin_the_sender() {
+    let dir = TempDir::new("spin");
+    let daemon = daemon();
+    daemon.polled();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(flooding) = clients[0].run(&flood(&dir.path().join("stop"))) else {
+        return;
+    };
+    let quiet = clients[1].shell_of(&daemon);
+    let [watching, elsewhere] = &mut clients;
+    watching.show(&[flooding, quiet], SIZE);
+    watching.picture_until(flooding, "a frame", |_| true);
+    elsewhere.show(&[quiet], SIZE);
+    elsewhere.picture_until(quiet, "the prompt", |p| !p.last().is_empty());
+    let unmoved = daemon.settled_turns(1);
+    let before = served(&daemon, 0).turns();
+    let rev = daemon.rev(flooding);
+    let from = Instant::now();
+    // On a loaded machine there are fewer changes in a second than on another.
+    watching.picture_until(flooding, "a second of it, and enough of it", |_| {
+        from.elapsed() >= Duration::from_secs(1) && daemon.rev(flooding) >= rev + 200
+    });
+    let turns = (served(&daemon, 0).turns() - before) as f64 / from.elapsed().as_secs_f64();
+    assert!(turns <= 8.0 * 60.0, "{turns} turns a second");
+    assert_eq!(served(&daemon, 1).turns(), unmoved, "one that does not show it");
+}
+
+#[test]
+fn a_client_that_never_reads_gets_the_latest_picture_at_last() {
+    const LINES: u32 = 5000;
+    // Little history, which saves most of the work.
+    let daemon = start(quiet(), SOON, |hub| hub.history = 100);
+    let mut other = TestClient::attach(&daemon);
+    // Rows so long that a few pictures of them fill a socket, over a second or so.
+    let script = format!(
+        "x=$(printf '%0150d' 0); i=0; while [ $i -lt {LINES} ]; do i=$((i+1)); echo $i $x; \
+         [ $((i % 50)) = 0 ] && sleep 0.01; done; printf '\\033]0;printed\\007'; sleep 30"
+    );
+    let stuck = welcomed(&daemon);
+    let Some(pane) = other.run(&script) else { return };
+    let ui = UiState {
+        focus: None,
+        grid: false,
+        sidebar: true,
+    };
+    let panes = vec![(pane, 100, 200)];
+    write_frame(&stuck, &ClientMsg::View { panes, ui }).unwrap();
+    let last = format!("{LINES} {}", "0".repeat(150));
+    daemon.is_titled(pane, "printed");
+    // It reads on.
+    let mut late = TestClient::over(stuck);
+    let picture = late.picture_until(pane, "the last line", |p| p.last() == last);
+    assert!(picture.seq < 30, "{} frames", picture.seq);
+    late.picture_settles(&daemon, pane);
+    late.sync();
+    assert!(daemon.reports.try_recv().is_err(), "it was not dropped");
+}
+
+#[test]
+fn a_panic_while_drawing_leaves_other_clients_served() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let pane = clients[0].shell_of(&daemon);
+    let [broken, other] = &mut clients;
+    other.show(&[pane], SIZE);
+    other.picture_until(pane, "the pane", |_| true);
+    // While it has the emulator, which is everybody's.
+    daemon.on_look(|client, _| assert_ne!(client, 0, "asked for by a test"));
+    broken.show(&[pane], SIZE);
+    broken.drain();
+    assert_eq!(daemon.reported(), dropped(0, Why::Panicked));
+    wait_until("it to leave", || daemon.members() == 1);
+    other.type_line(pane, "echo still here");
+    other.picture_until(pane, "the answer", |p| p.has("still here"));
+    assert!(!daemon.panes()[0].exited, "the pane goes on as well");
+    let mut next = TestClient::attach(&daemon);
+    next.show(&[pane], SIZE);
+    next.picture_until(pane, "the pane", |p| p.has("still here"));
+    assert!(daemon.reports.try_recv().is_err(), "it is reported once");
+}
+
+#[test]
+fn a_frame_too_large_is_reported_once_and_dropped() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    // Writes each word it reads over the one before.
+    let Some(pane) = client.run("stty -echo; printf one; while read x; do printf '\\033[H%s' $x; done") else {
+        return;
+    };
+    let other = client.shell_of(&daemon);
+    daemon.prints(pane, "one");
+    // As if the pictures of the pane took more than a message holds, for as long as they say `one`.
+    let made = Arc::new(AtomicU64::new(0));
+    let count = made.clone();
+    daemon.on_frame(move |_, frame| {
+        if frame.pane == pane {
+            count.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, row)) = frame.lines.first_mut()
+                && row.runs[0].text.starts_with("one")
+            {
+                row.runs[0].text = "x".repeat(FRAME_MAX);
+            }
+        }
+    });
+    client.show(&[pane, other], SIZE);
+    let skipped = Report::MessageSkipped {
+        client: 0,
+        message: "Frame",
+    };
+    assert_eq!(daemon.reported(), skipped);
+    // The others go on, and it is not made again as long as it stays the same.
+    client.type_line(other, "echo fine");
+    client.picture_until(other, "the other pane", |p| p.has("fine"));
+    thread::sleep(3 * view::LOOK_GAP);
+    client.sync();
+    assert_eq!(made.load(Ordering::Relaxed), 1);
+    assert!(client.mirror.get(pane).is_none());
+    // Asked for again it is made again, and refused without another word.
+    client.send(&ClientMsg::Resync { pane });
+    wait_until("the second one", || made.load(Ordering::Relaxed) == 2);
+    client.sync();
+    assert!(daemon.reports.try_recv().is_err(), "it is reported once");
+    // The next one tells the client that it misses some, so that it asks for a whole one. They are
+    // read past the mirror, which would not take them.
+    let next = || loop {
+        match client.inbox.recv_timeout(SOON).expect("the next frame") {
+            DaemonMsg::Frame(frame) if frame.pane == pane => return (frame.seq, frame.full),
+            _ => {}
+        }
+    };
+    daemon.feed(pane, "two\n");
+    assert_eq!(next(), (3, false));
+    // It still has no whole one, and is not told again that one was too large.
+    daemon.feed(pane, "one\n");
+    wait_until("the fourth one", || made.load(Ordering::Relaxed) == 4);
+    daemon.feed(pane, "six\n");
+    assert_eq!(next(), (5, false));
+    assert!(daemon.reports.try_recv().is_err(), "it is reported once");
+    client.send(&ClientMsg::Resync { pane });
+    assert_eq!(next(), (6, true));
+    // From here on it would be something new.
+    daemon.feed(pane, "one\n");
+    assert_eq!(daemon.reported(), skipped);
+}
+
+#[test]
+fn a_message_does_not_wait_for_all_the_frames() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let mut panes = Vec::new();
+    for _ in 0..4 {
+        let Some(pane) = client.run("printf ready; sleep 30") else {
+            return;
+        };
+        daemon.prints(pane, "ready");
+        panes.push(pane);
+    }
+    let member = Arc::downgrade(&served(&daemon, 0));
+    // Something is queued for it at each of its first frames, as it is made.
+    daemon.on_frame(move |_, frame| {
+        if let Some(client) = member.upgrade()
+            && frame.seq == 1
+        {
+            client.reply(1000 + frame.pane as u32, Ok(ReplyBody::Done));
+        }
+    });
+    client.show(&panes, SIZE);
+    let mut heard = Vec::new();
+    client.recv_until("all of them", |msg| {
+        match msg {
+            DaemonMsg::Frame(frame) if frame.seq == 1 => heard.push(frame.pane),
+            DaemonMsg::Reply { id, .. } => heard.push(u64::from(id)),
+            _ => {}
+        }
+        (heard.len() == 8).then_some(())
+    });
+    let expected: Vec<u64> = panes.iter().flat_map(|&p| [p, 1000 + p]).collect();
+    assert_eq!(heard, expected);
+}
+
+#[test]
+fn a_pane_whose_screen_broke_is_left_alone() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let [broken, broken_too, other] = [(); 3].map(|()| client.shell_of(&daemon));
+    for pane in [broken, broken_too] {
+        let emu = daemon.emulator(pane);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _held = emu.lock().unwrap();
+            panic!("{PANIC}");
+        }));
+        assert!(panicked.is_err() && emu.is_poisoned());
+    }
+    client.show(&[broken, broken_too, other], (30, 90));
+    // Nobody waits for them to be free to give them their size.
+    client.sync();
+    client.picture_until(other, "the other pane", |p| {
+        p.size() == (30, 90) && !p.last().is_empty()
+    });
+    // It is not a busy one, which would be tried again and again.
+    let turns = daemon.settled_turns(0);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(served(&daemon, 0).turns(), turns);
+    assert!(client.mirror.get(broken).is_none());
+}
+
+#[test]
+fn what_is_kept_of_a_closed_pane_is_dropped() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let panes = [(); 3].map(|()| client.shell_of(&daemon));
+    client.show(&panes, SIZE);
+    for pane in panes {
+        client.picture_until(pane, "the pane", |_| true);
+    }
+    let known = || {
+        let mut known = served(&daemon, 0).view().known();
+        known.sort_unstable();
+        known
+    };
+    // One of them is not shown when it is closed. What it is about stays until then.
+    client.show(&panes[1..], SIZE);
+    client.sync();
+    assert_eq!(known(), panes);
+    client.ask(Request::Close { pane: panes[0] }).unwrap();
+    client.ask(Request::Close { pane: panes[1] }).unwrap();
+    wait_until("both to be forgotten", || known() == [panes[2]]);
+}
+
+// All of it together.
+
+/// Numbers that look random and are the same for the same seed.
+struct Dice(u64);
+
+impl Dice {
+    /// One of `0..sides`.
+    fn roll(&mut self, sides: u64) -> u64 {
+        // SplitMix64.
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % sides
+    }
+}
+
+/// What the shells of [`traffic`] are told to print: text, screens of it, colours, wide characters,
+/// jumps of the cursor, a cleared screen and the alternate one.
+const OUTPUT: [&str; 10] = [
+    "echo short",
+    "seq 40",
+    "seq -f 'a longer line, so that it wraps on a narrow screen: %g' 12",
+    "printf '\\033[3;4Hthere\\033[1;1Hhere'",
+    "printf '\\033[2J\\033[H'",
+    "printf '\\033[31mred \\033[1;44mbold\\033[0m plain\\n'",
+    "printf '\\346\\274\\242\\345\\255\\227 wide\\n'",
+    "printf '\\033[?1049h'; seq 5",
+    "printf '\\033[?1049l'",
+    "printf '\\033[?25l'; seq 3; printf '\\033[?25h'",
+];
+
+/// Two clients and two panes, and a few hundred steps of whatever can happen to them. In the end each
+/// client has the picture that the pane's emulator gives at the offset the client is at.
+fn traffic(seed: u64) {
+    let mut dice = Dice(seed);
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let panes = [(); 2].map(|()| clients[0].shell_of(&daemon));
+    for step in 0..400 {
+        let pane = panes[dice.roll(2) as usize];
+        let client = &mut clients[dice.roll(2) as usize];
+        let size = |dice: &mut Dice| (2 + dice.roll(40) as u16, 2 + dice.roll(100) as u16);
+        match dice.roll(12) {
+            0..=3 => daemon.feed(pane, &format!("{}\n", OUTPUT[dice.roll(10) as usize])),
+            4 => {
+                // In one piece: of a line typed key by key, one that is fed in between leaves a part.
+                client.paste(pane, "echo pasted");
+                client.key(pane, KeyCode::Enter.into());
+            }
+            5 | 6 => client.scroll(pane, dice.roll(61) as i32 - 30),
+            7 => client.scroll(pane, [i32::MAX, i32::MIN][dice.roll(2) as usize]),
+            8 | 9 => {
+                let mut shown: Vec<_> = panes.iter().filter(|_| dice.roll(4) > 0).copied().collect();
+                shown.sort_by_key(|_| dice.roll(2));
+                let sized = shown.into_iter().map(|pane| {
+                    let (rows, cols) = size(&mut dice);
+                    (pane, rows, cols)
+                });
+                client.show_each(sized.collect());
+            }
+            10 => client.send(&ClientMsg::Resync { pane }),
+            _ => thread::sleep(Duration::from_millis(dice.roll(8))),
+        }
+        if step % 50 == 49 {
+            clients.iter_mut().for_each(TestClient::sync);
+            panes.iter().for_each(|&pane| daemon.catches_up(pane, step));
+        }
+    }
+    for client in &clients {
+        client.show(&panes, (6 + dice.roll(20) as u16, 30 + dice.roll(60) as u16));
+    }
+    clients.iter_mut().for_each(TestClient::sync);
+    for pane in panes {
+        // The normal screen again, which has a history. The marks are not in what is typed for them.
+        daemon.feed(pane, "printf '\\033[?1049l\\033[2J\\033[H'; seq 60; echo al''most\n");
+        daemon.prints(pane, "almost");
+        for (client, offset) in clients.iter().zip([0, 7]) {
+            client.scroll(pane, i32::MIN);
+            client.scroll(pane, offset);
+        }
+    }
+    clients.iter_mut().for_each(TestClient::sync);
+    for pane in panes {
+        daemon.feed(pane, "seq 9; echo qui''et\n");
+        daemon.prints(pane, "quiet");
+    }
+    for (client, scrolled) in clients.iter_mut().zip([false, true]) {
+        for pane in panes {
+            let picture = client.picture_settles(&daemon, pane);
+            assert_eq!(picture.offset > 0, scrolled, "{} rows back", picture.offset);
+        }
+    }
+    for pane in panes {
+        let [listed, given] = daemon.sizes(pane);
+        assert_eq!(listed, given);
+        daemon.feed(pane, "echo $(stty size)\n");
+        daemon.prints(pane, &format!("{} {}", listed.0, listed.1));
+    }
+}
+
+#[test]
+fn random_traffic_leaves_every_client_with_the_right_picture() {
+    let now = Utc::now().timestamp_subsec_nanos();
+    for seed in [2611, u64::from(now)] {
+        if let Err(panic) = catch_unwind(|| traffic(seed)) {
+            let what = panic.downcast_ref::<String>().map_or("", String::as_str);
+            panic!("with seed {seed}: {what}");
+        }
+    }
+}
+
 // The end.
 
 #[test]
@@ -1720,4 +2885,49 @@ fn kill_server_says_bye_and_ends_the_daemon() {
     daemon.daemon.wait();
     assert!(daemon.panes().is_empty());
     assert!(!Path::new(daemon.at.path()).exists());
+}
+
+#[test]
+fn shutdown_during_a_flood_ends_every_thread() {
+    let dir = TempDir::new("flooded-end");
+    // Little history: to re-wrap a lot of it takes longer than is waited for at the end.
+    let daemon = start(quiet(), SOON, |hub| hub.history = 100);
+    let mut reading = TestClient::attach(&daemon);
+    let stuck = welcomed(&daemon);
+    let script = flood(&dir.path().join("stop"));
+    let (Some(one), Some(two)) = (reading.run(&script), reading.run(&script)) else {
+        return;
+    };
+    let ui = UiState {
+        focus: None,
+        grid: true,
+        sidebar: true,
+    };
+    reading.show(&[one, two], SIZE);
+    for pane in [one, two] {
+        reading.picture_until(pane, "a frame", |_| true);
+    }
+    // Large enough for its sender to be in the middle of one for good before long.
+    let panes = vec![(one, 200, 500), (two, 200, 500)];
+    write_frame(&stuck, &ClientMsg::View { panes, ui }).unwrap();
+    wait_until("its size", || daemon.sizes(two) == [(200, 500); 2]);
+    daemon.settled_turns(1);
+    // The other one goes on with pictures that take no time to make.
+    reading.show(&[one, two], SIZE);
+    for pane in [one, two] {
+        wait_until("the small size", || daemon.sizes(pane) == [SIZE; 2]);
+        let before = reading.picture(pane).seq;
+        reading.picture_until(pane, "small frames", |p| p.size() == SIZE && p.seq > before + 3);
+    }
+    let from = Instant::now();
+    daemon.daemon.shutdown();
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(daemon.threads.running(), 0);
+    assert_eq!(Arc::strong_count(&daemon.daemon.shared), 1, "no thread has it");
+    let last = reading.drain().pop();
+    assert!(
+        matches!(last, Some(DaemonMsg::Bye { .. })),
+        "nothing follows it: {last:?}"
+    );
 }

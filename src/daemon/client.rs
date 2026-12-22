@@ -1,18 +1,23 @@
 //! One client, as the threads that serve it and whoever has something to tell it share it.
 
+use super::lock;
 use super::outbox::{Outbox, Pushed};
 use super::reaper::Watch;
 use super::report::{Report, Why};
-use crate::proto::{DaemonMsg, FRAME_MAX, FrameError, ReplyBody, encoded_len, write_frame};
+use super::view::ClientView;
+use crate::proto::{DaemonMsg, FRAME_MAX, ReplyBody, encoded_len};
+use crate::pty::Watcher;
 use crate::transport::Conn;
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 pub struct Client {
     /// The number of its connection, which no other one gets.
     pub id: u64,
     pub conn: Conn,
-    outbox: Outbox,
+    /// By itself in an `Arc` since the panes it shows tell it when they have changed.
+    pub outbox: Arc<Outbox>,
+    view: Mutex<ClientView>,
     watch: Watch,
     reports: Sender<Report>,
 }
@@ -22,7 +27,8 @@ impl Client {
         Client {
             id,
             conn,
-            outbox: Outbox::default(),
+            outbox: Arc::default(),
+            view: Mutex::default(),
             watch,
             reports,
         }
@@ -72,17 +78,25 @@ impl Client {
         self.conn.interrupt();
     }
 
-    /// Writes what is queued, until there will be no more or the connection fails. For the sender's
-    /// thread: nobody else may write then.
-    pub fn write_all(&self) {
-        while let Some(msg) = self.outbox.next() {
-            match write_frame(&self.conn, &*msg) {
-                Ok(()) => {}
-                // Nothing of it was written, so the next one can be.
-                Err(FrameError::TooLarge | FrameError::Encode(_)) => self.report_skipped(&msg),
-                Err(_) => return,
-            }
-        }
+    /// What it has of the panes and how far up it has scrolled them, for both its threads. The sender
+    /// holds it while it copies a screen out and compares it: never wait for it with the Hub locked.
+    pub fn view(&self) -> MutexGuard<'_, ClientView> {
+        lock(&self.view)
+    }
+
+    /// Has the sender look at the panes: what the client wants to see of them has changed.
+    pub fn look_again(&self) {
+        self.outbox.changed();
+    }
+
+    /// For the panes it shows, to tell its sender when they have changed.
+    pub fn watcher(&self) -> Weak<dyn Watcher> {
+        Arc::<Outbox>::downgrade(&self.outbox)
+    }
+
+    #[cfg(test)]
+    pub fn turns(&self) -> u64 {
+        self.outbox.turns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn report_dropped(&self, why: Why) {
@@ -90,7 +104,8 @@ impl Client {
         let _ = self.reports.send(Report::ClientDropped { client, why });
     }
 
-    fn report_skipped(&self, msg: &DaemonMsg) {
+    /// `msg` fits no frame, and it goes without.
+    pub fn report_skipped(&self, msg: &DaemonMsg) {
         let client = self.id;
         let message = name(msg);
         let _ = self.reports.send(Report::MessageSkipped { client, message });

@@ -3,6 +3,12 @@
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+/// Takes a lock whose holders leave nothing half done, so that one a thread panicked with is taken as
+/// it is.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Raised whenever something changed, for any number of threads to wait on. It counts and is never
 /// taken down, so a thread that noticed a change does not hide it from the others.
 ///
@@ -16,19 +22,19 @@ pub struct Wake {
 
 impl Wake {
     pub fn raise(&self) {
-        *self.lock() += 1;
+        *lock(&self.raised) += 1;
         self.moved.notify_all();
     }
 
     /// How many times it has been raised.
     pub fn count(&self) -> u64 {
-        *self.lock()
+        *lock(&self.raised)
     }
 
     /// Waits until the count is not `seen`, or until `until` has come. Returns whether the count
     /// has moved.
     pub fn wait(&self, seen: u64, until: Option<Instant>) -> bool {
-        let mut raised = self.lock();
+        let mut raised = lock(&self.raised);
         while *raised == seen {
             raised = match until {
                 None => self.moved.wait(raised).unwrap_or_else(PoisonError::into_inner),
@@ -43,11 +49,6 @@ impl Wake {
             };
         }
         true
-    }
-
-    /// Nobody can leave the count half-changed, so a panic under the lock means nothing here.
-    fn lock(&self) -> MutexGuard<'_, u64> {
-        self.raised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

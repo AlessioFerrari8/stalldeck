@@ -48,18 +48,22 @@ impl Keeper {
     fn round(&mut self, shared: &Shared) -> Option<Instant> {
         #[cfg(test)]
         shared.rounds.raise();
-        shared.with_hub(|hub, audience| {
+        let (now, utc, local) = (Instant::now(), Utc::now(), Local::now().offset().fix());
+        let scans = shared.with_hub(|hub, audience| {
             #[cfg(test)]
             assert!(
                 !hub.panes
                     .iter()
                     .any(|p| p.name.as_deref() == Some(super::tests::PANIC_ROUND))
             );
-            let now = Instant::now();
             if hub.poll_stats() {
                 audience.refresh_stats(hub);
             }
-            hub.scan_screens(now, Utc::now(), Local::now().offset().fix());
+            hub.due_scans(now)
+        });
+        let scanned = scans.into_iter().filter_map(|scan| scan.read(utc, local)).collect();
+        shared.with_hub(|hub, audience| {
+            hub.end_scans(scanned, now, utc);
             audience.refresh(hub);
             #[cfg(test)]
             super::tests::end_unseen(hub, audience);

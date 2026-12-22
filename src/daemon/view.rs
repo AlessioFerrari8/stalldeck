@@ -109,6 +109,11 @@ impl ClientView {
         self.panes.remove(&pane);
     }
 
+    /// The panes something is kept of, shown at the moment or not.
+    pub fn known(&self) -> Vec<PaneId> {
+        self.panes.keys().copied().collect()
+    }
+
     /// When to look at a pane: `now`, later when the cap holds it back, or `None` while nothing
     /// has moved since the last look.
     pub fn due(&self, pane: PaneId, glance: Glance, now: Instant) -> Option<Instant> {

@@ -83,7 +83,11 @@ impl Shared {
             client.report_dropped(why);
         }
         client.close();
-        self.with_hub(|_, audience| audience.leave(client.id));
+        self.with_hub(|hub, audience| {
+            audience.leave(client.id);
+            // Those that print would notice by themselves that it is gone, the silent ones would not.
+            hub.panes.iter().for_each(|pane| pane.unwatch(client.id));
+        });
     }
 
     /// The handshake, then what the client sends, until either side ends it. The error is why the
@@ -117,9 +121,9 @@ impl Shared {
             return Ok(());
         }
         // Only now: from here on nobody else writes to the connection.
-        let sent = client.clone();
+        let (shared, sent) = (self.clone(), client.clone());
         self.threads
-            .spawn(format!("client-{}-out", client.id), move || write_to(&sent))
+            .spawn(format!("client-{}-out", client.id), move || shared.send_to(&sent))
             .map_err(|_| Why::NoThread)?;
 
         while let Some(body) = message(read_frame(&client.conn, FRAME_MAX))? {
@@ -146,15 +150,6 @@ impl Shared {
             taken
         })
     }
-}
-
-/// The sender thread of `client`.
-fn write_to(client: &Client) {
-    if catch_unwind(AssertUnwindSafe(|| client.write_all())).is_err() {
-        client.report_dropped(Why::Panicked);
-    }
-    // The reader is most likely waiting for the client. What was written can still be read there.
-    client.close();
 }
 
 /// The body that was read, `None` when the connection is over. After an error the stream is out of

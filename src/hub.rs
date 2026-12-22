@@ -25,6 +25,7 @@ use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
+use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
 use anyhow::{Context, Result, anyhow, bail};
@@ -227,6 +228,38 @@ impl Launch {
     /// §6.5.5), or a reason why not.
     fn plan(&self) -> Plan {
         launch::plan(&self.tap, self.start.kind, &self.cwd, &self.args)
+    }
+}
+
+/// The screen of an agent's pane that is due to be read for limit messages (spec §6.5.7).
+pub struct Scan {
+    pane: u64,
+    agent: Agent,
+    /// The pane's revision, from before the screen is read.
+    rev: u64,
+    screen: Screen,
+}
+
+/// What a [`Scan`] found, for [`Hub::end_scans`].
+pub struct Scanned {
+    pane: u64,
+    agent: Agent,
+    rev: u64,
+    readings: Vec<Reading>,
+}
+
+impl Scan {
+    /// Copies the text out of the screen and matches it. It takes a while, so it is not for a thread
+    /// that holds the Hub's lock. `None` when the screen is busy, which is not waited for. `utc` dates
+    /// the readings, and a time without a zone is in `local`.
+    pub fn read(self, utc: DateTime<Utc>, local: FixedOffset) -> Option<Scanned> {
+        let text = self.screen.try_read(|emu| emu.scan_text(SCAN_ROWS))?;
+        Some(Scanned {
+            pane: self.pane,
+            agent: self.agent,
+            rev: self.rev,
+            readings: banner::scan(self.agent, &text, utc, local),
+        })
     }
 }
 
@@ -667,33 +700,56 @@ impl Hub {
         changed
     }
 
-    /// Reads the limit messages on the agents' screens (spec §6.5.7). A pane of an agent is
-    /// scanned when its screen changed and at least `SCAN_EVERY` after its last scan; its text
-    /// is copied out without waiting for its lock (a busy or exited pane waits for the next
-    /// round) and matched after the lock is gone. `now` paces the scans, `utc` dates the
-    /// readings, and a time without a zone is in `local`. Readings whose window is over go.
+    /// Reads the limit messages on the agents' screens in one go. Only for a Hub that no other thread
+    /// waits for; see `due_scans`.
     pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
+        let scans = self.due_scans(now).into_iter();
+        let scanned = scans.filter_map(|scan| scan.read(utc, local)).collect();
+        self.end_scans(scanned, now, utc);
+    }
+
+    /// The first step of reading the limit messages on the agents' screens (spec §6.5.7): the ones to
+    /// be read by now. A pane of an agent is scanned when its screen changed and at least
+    /// `SCAN_EVERY` after its last scan. Then comes [`Scan::read`] for each, and `end_scans`.
+    pub fn due_scans(&mut self, now: Instant) -> Vec<Scan> {
         self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
-        let mut found = Vec::new();
-        for pane in &self.panes {
-            let Some(agent) = pane.kind.agent() else { continue };
+        let scan = |pane: &Pane| {
+            let agent = pane.kind.agent().filter(|_| !pane.exited())?;
             let rev = pane.rev();
-            if let Some(&(last, at)) = self.scans.get(&pane.id)
-                && (last == rev || now.saturating_duration_since(at) < SCAN_EVERY)
-            {
-                continue;
+            let waits = |&(last, at): &(u64, Instant)| last == rev || now.saturating_duration_since(at) < SCAN_EVERY;
+            if self.scans.get(&pane.id).is_some_and(waits) {
+                return None;
             }
-            let Some(text) = pane.try_scan_text(SCAN_ROWS) else {
-                continue;
-            };
-            self.scans.insert(pane.id, (rev, now));
+            Some(Scan {
+                pane: pane.id,
+                agent,
+                rev,
+                screen: pane.screen().clone(),
+            })
+        };
+        self.panes.iter().filter_map(scan).collect()
+    }
+
+    /// The last step of `due_scans`: keeps what was found, and lets go of the readings whose window is
+    /// over. A pane that is not among `scanned`, having been busy, is due again in the next round.
+    /// `now` is when the scans were due.
+    pub fn end_scans(&mut self, scanned: Vec<Scanned>, now: Instant, utc: DateTime<Utc>) {
+        let mut found = Vec::new();
+        for Scanned {
+            pane,
+            agent,
+            rev,
+            readings,
+        } in scanned
+        {
+            self.scans.insert(pane, (rev, now));
             #[cfg(test)]
             {
                 self.scans_done += 1;
             }
-            let seen = self.seen.entry(pane.id).or_default();
-            for reading in banner::scan(agent, &text, utc, local) {
+            let seen = self.seen.entry(pane).or_default();
+            for reading in readings {
                 let Some(reset) = reading.resets_at else { continue };
                 if stale_repeat(seen, &reading, reset) {
                     continue;
@@ -713,7 +769,7 @@ impl Hub {
         self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
     }
 
-    /// When `scan_screens` has something to do next, for who does not call it all the time: a screen
+    /// When `due_scans` has something to do next, for who does not call it all the time: a screen
     /// changed too soon after its last scan, or was busy when its turn came. `now` means at once, and
     /// `None` not before some screen changes.
     pub fn scan_due(&self, now: Instant) -> Option<Instant> {
@@ -2259,6 +2315,28 @@ mod tests {
         h.scan_screens(t0, Utc::now(), rome());
         assert_eq!(h.scans_done, 1);
         stop(&mut h);
+    }
+
+    #[test]
+    fn a_screen_is_read_without_the_hub() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, &format!("{GEMINI_HIT}; sleep 30")) else {
+            return;
+        };
+        shows(&h, i, "Access resets");
+        let (now, utc) = (Instant::now(), at("2026-12-10T10:00:00Z"));
+        let scans = h.due_scans(now);
+        assert_eq!(scans.len(), 1);
+        // Whatever happens to the Hub meanwhile, the end of the pane as well.
+        stop(&mut h);
+        h.panes.clear();
+        let scanned: Vec<Scanned> = scans.into_iter().filter_map(|scan| scan.read(utc, rome())).collect();
+        assert_eq!(scanned.len(), 1);
+        h.end_scans(scanned, now, utc);
+        assert_eq!(h.screen.len(), 1, "the message was there");
+        assert_eq!(h.scan_due(now), None);
+        assert!(h.due_scans(now).is_empty());
+        assert!(h.scans.is_empty() && h.seen.is_empty(), "the pane is forgotten");
     }
 
     #[test]

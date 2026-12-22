@@ -1,0 +1,191 @@
+//! The thread that writes to a client: the messages that are queued for it, and between them the
+//! pictures of the panes it shows.
+//!
+//! A picture is made when the sender has come to it and goes out at once, so there is never more
+//! than one: a client that reads slowly, whose sender waits in a write, misses those in between.
+
+use super::Shared;
+use super::client::Client;
+use super::outbox::Next;
+use super::report::Why;
+use super::view::Glance;
+use crate::proto::{DaemonMsg, FrameError, FrameMsg, PaneId, write_frame};
+use crate::screen::Screen;
+use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+
+/// How long to leave a pane alone whose emulator was busy. Nobody tells when it is free again. Less
+/// than the pane's reader waits for who has asked for a turn.
+pub const BUSY_PAUSE: Duration = Duration::from_millis(3);
+
+/// The connection is over: nothing more can be written.
+#[derive(Debug)]
+pub struct Over;
+
+/// A pane the client shows, as the Hub had it a moment ago.
+struct Shown {
+    pane: PaneId,
+    glance: Glance,
+    screen: Screen,
+}
+
+/// What came of looking at a pane.
+enum Look {
+    /// The client has it as it is.
+    Same,
+    /// It is too early, or the emulator is busy.
+    Later(Instant),
+    New(FrameMsg),
+}
+
+/// What writes to one client.
+pub struct Sender<'a> {
+    shared: &'a Shared,
+    client: &'a Client,
+    /// The panes whose picture was too large to be sent and has not been sent whole since. That is
+    /// reported once and not for each change of such a picture.
+    too_large: HashSet<PaneId>,
+}
+
+impl Shared {
+    /// The sender thread of `client`.
+    pub fn send_to(&self, client: &Client) {
+        let mut sender = Sender::new(self, client);
+        if catch_unwind(AssertUnwindSafe(|| sender.run())).is_err() {
+            client.report_dropped(Why::Panicked);
+        }
+        // The reader is most likely waiting for the client. What was written can still be read there.
+        client.close();
+    }
+}
+
+impl<'a> Sender<'a> {
+    pub fn new(shared: &'a Shared, client: &'a Client) -> Sender<'a> {
+        Sender {
+            shared,
+            client,
+            too_large: HashSet::new(),
+        }
+    }
+
+    /// Until there will be nothing more to send, or the connection is over.
+    fn run(&mut self) {
+        let mut until = None;
+        loop {
+            let done = match self.client.outbox.next(until) {
+                Next::Write(msg) => self.write(&msg).map(|sent| {
+                    if !sent {
+                        self.client.report_skipped(&msg);
+                    }
+                }),
+                Next::Look => self.draw().map(|again| until = again),
+                Next::End => Err(Over),
+            };
+            if done.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Writes `msg`, and returns whether it could be: one that fits no frame is left out. Nothing of
+    /// it was written then, so the next one can be.
+    fn write(&self, msg: &DaemonMsg) -> Result<bool, Over> {
+        match write_frame(&self.client.conn, msg) {
+            Ok(()) => Ok(true),
+            Err(FrameError::TooLarge | FrameError::Encode(_)) => Ok(false),
+            Err(_) => Err(Over),
+        }
+    }
+
+    /// Sends what is new on the panes the client shows. Returns when the first of those that could not
+    /// be looked at now can be, or `None` when there is no need to before something happens.
+    pub fn draw(&mut self) -> Result<Option<Instant>, Over> {
+        let mut again = Vec::new();
+        for shown in self.shown() {
+            // The messages go first, and they are not to wait for the rest of the panes. It also
+            // means that no picture of a pane goes out after the list that has it no more: that list
+            // was queued after the pane was found in the Hub.
+            if self.client.outbox.is_urgent() {
+                return Ok(Some(Instant::now()));
+            }
+            match self.look(&shown) {
+                Look::Same => {}
+                Look::Later(at) => again.push(at),
+                Look::New(frame) => self.send(frame)?,
+            }
+        }
+        Ok(again.into_iter().min())
+    }
+
+    /// The panes the client shows. What was kept of panes that are closed goes, whether they were
+    /// shown or not.
+    fn shown(&mut self) -> Vec<Shown> {
+        // Asked before the Hub is: a pane that is opened from here on is not taken for a closed one.
+        let known = self.client.view().known();
+        let (shown, closed) = self.shared.with_hub(|hub, _| {
+            let shown = hub.panes.iter().filter(|p| p.is_watched_by(self.client.id));
+            let shown = shown.map(|p| Shown {
+                pane: p.id,
+                glance: Glance {
+                    rev: p.rev(),
+                    size: p.size(),
+                    others_size: false,
+                },
+                screen: p.screen().clone(),
+            });
+            let closed = known.into_iter().filter(|&id| hub.pane(id).is_none());
+            (shown.collect(), closed.collect::<Vec<_>>())
+        });
+        for pane in closed {
+            self.client.view().forget(pane);
+            self.too_large.remove(&pane);
+        }
+        shown
+    }
+
+    /// Makes the picture that brings the client up to date with a pane. Waits for no emulator.
+    fn look(&self, shown: &Shown) -> Look {
+        // One that a panic left broken has no more pictures, and is not to be taken for a busy one.
+        if shown.screen.is_broken() {
+            return Look::Same;
+        }
+        let now = Instant::now();
+        let mut view = self.client.view();
+        match view.due(shown.pane, shown.glance, now) {
+            None => return Look::Same,
+            Some(at) if at > now => return Look::Later(at),
+            Some(_) => {}
+        }
+        let view = &mut *view;
+        let look = shown.screen.try_read(move |emu| {
+            #[cfg(test)]
+            self.shared.hooks.look(self.client.id, shown.pane);
+            view.look(shown.pane, shown.glance, emu)
+        });
+        // From here on the emulator is free, and the comparison is made.
+        let Some(look) = look else {
+            shown.screen.ask_for_a_turn();
+            return Look::Later(now + BUSY_PAUSE);
+        };
+        look.diff(now).map_or(Look::Same, Look::New)
+    }
+
+    /// Writes `frame`. One that is too large is dropped, and the client taken to have it: made again
+    /// it would be as large, at every turn. The next one that is sent does not follow on what the
+    /// client has, so that it asks for a whole one, by which time the pane may show something else.
+    fn send(&mut self, frame: FrameMsg) -> Result<(), Over> {
+        #[cfg(test)]
+        let frame = self.shared.hooks.frame(self.client.id, frame);
+        let (pane, full) = (frame.pane, frame.full);
+        let msg = DaemonMsg::Frame(frame);
+        if !self.write(&msg)? {
+            if self.too_large.insert(pane) {
+                self.client.report_skipped(&msg);
+            }
+        } else if full {
+            self.too_large.remove(&pane);
+        }
+        Ok(())
+    }
+}

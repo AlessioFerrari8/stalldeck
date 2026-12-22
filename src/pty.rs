@@ -5,16 +5,16 @@ use crate::frame::Frame;
 use crate::model::{Agent, PaneState};
 use crate::platform;
 use crate::screen::Screen;
-use crate::wake::Wake;
+use crate::wake::{Wake, lock};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 /// Lines of history a pane keeps when `--history` is not given. At 200 columns a full history
@@ -86,6 +86,112 @@ impl Kind {
     }
 }
 
+/// Who is told of what changes on the panes it watches. Every change of a screen wakes whoever waits
+/// for the [`Wake`] that all panes share; this is for who is only after some of them.
+pub trait Watcher: Send + Sync {
+    /// The screen of a pane has changed. Called by the thread that changed it, often thousands of
+    /// times a second: it is not to wait for anything.
+    fn changed(&self);
+}
+
+/// How others learn that a pane's screen has changed.
+struct Changes {
+    /// Bumped after each change, by the reader thread and by a resize; read without any lock.
+    rev: AtomicU64,
+    /// The one all panes share.
+    wake: Arc<Wake>,
+    /// Those who watch this pane, each under a number of its own.
+    watchers: Mutex<Vec<(u64, Weak<dyn Watcher>)>>,
+}
+
+impl Changes {
+    fn new(wake: Arc<Wake>) -> Changes {
+        Changes {
+            rev: AtomicU64::new(0),
+            wake,
+            watchers: Mutex::default(),
+        }
+    }
+
+    /// To be called after the change: a look in between then costs one more look, and no change is
+    /// missed.
+    fn tell(&self) {
+        self.rev.fetch_add(1, Ordering::Release);
+        self.wake.raise();
+        lock(&self.watchers).retain(|(_, watcher)| {
+            let there = watcher.upgrade();
+            there.iter().for_each(|w| w.changed());
+            there.is_some()
+        });
+    }
+}
+
+/// The size a pane is wanted to have, and the one it has.
+struct Sizing {
+    /// Changed only by [`Pane::ask_size`]. Taken last of all locks, to copy it in or out.
+    wanted: Mutex<(u16, u16)>,
+    /// The pty, with the size that the program and the emulator have been given. Taken with the
+    /// emulator held, so whoever looks at that finds the two of one size.
+    pty: Mutex<(Box<dyn MasterPty + Send>, (u16, u16))>,
+}
+
+/// A size a pane was asked to take and may not have yet. Asking takes no time; to carry it out takes
+/// the emulator, which the reader thread can hold for long while a program floods its screen. So it
+/// is a step of its own, for a thread that does not hold the lock the pane is behind.
+#[must_use = "until it is carried out the pane keeps its old size"]
+pub struct Resize {
+    screen: Screen,
+    sizing: Arc<Sizing>,
+    changes: Arc<Changes>,
+}
+
+impl Resize {
+    /// Waits for the emulator, then gives the pane the size that is wanted by then. That may be one
+    /// asked for later than this: of several threads that resize a pane at once, each at whatever
+    /// moment it gets the emulator, the last one leaves it at the size that was asked for last.
+    pub fn carry_out(self) {
+        if self.screen.change(|emu| self.fit(emu)) == Some(true) {
+            self.changes.tell();
+        }
+    }
+
+    /// As `carry_out`, but gives itself back at once when the emulator is busy, to be tried again a
+    /// few milliseconds later.
+    pub fn try_carry_out(self) -> Option<Resize> {
+        match self.screen.try_change(|emu| self.fit(emu)) {
+            // It will never be free again.
+            None if self.screen.is_broken() => {}
+            None => {
+                self.screen.ask_for_a_turn();
+                return Some(self);
+            }
+            Some(true) => self.changes.tell(),
+            Some(false) => {}
+        }
+        None
+    }
+
+    /// Returns whether there was anything to do. Output the program wrote for the old size is fed
+    /// either before both change or after (re-wrapped by the emulator), never in between.
+    fn fit(&self, emu: &mut Emulator) -> bool {
+        let mut pty = lock(&self.sizing.pty);
+        let (master, given) = &mut *pty;
+        let (rows, cols) = *lock(&self.sizing.wanted);
+        if *given == (rows, cols) {
+            return false;
+        }
+        let _ = master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        emu.resize(rows, cols);
+        *given = (rows, cols);
+        true
+    }
+}
+
 pub struct Pane {
     pub id: u64,
     pub kind: Kind,
@@ -105,21 +211,17 @@ pub struct Pane {
     pub scroll: usize,
     /// The emulator's [`Emulator::pushed`] when the last frame was built.
     pushed: u64,
-    /// The screen, fed by the reader thread. Its lock is also held while the pty is resized, so
-    /// the program's size and the screen's never disagree for a reader or a draw.
+    /// The screen, fed by the reader thread.
     screen: Screen,
     /// Bytes for the program, written to the pty by a thread of its own: what the user types,
     /// and the replies to the program's terminal queries, in the order they come.
     input: Sender<Vec<u8>>,
-    master: Box<dyn MasterPty + Send>,
+    sizing: Arc<Sizing>,
     child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
-    /// Bumped after each change of the screen, by the reader thread and by `resize`; read without
-    /// any lock.
-    rev: Arc<AtomicU64>,
+    changes: Arc<Changes>,
     /// Exit code, kept once the program has been reaped.
     exit: Option<u32>,
-    size: (u16, u16),
     /// Runs when the pane is dropped, for a test of what a slow drop holds up.
     #[cfg(test)]
     pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
@@ -168,8 +270,11 @@ impl Pane {
         let (input, queued) = mpsc::channel::<Vec<u8>>();
         let screen = Screen::new(Emulator::new(rows, cols, history));
         let exited = Arc::new(AtomicBool::new(false));
-        let rev = Arc::new(AtomicU64::new(0));
-        let reader_rev = rev.clone();
+        let changes = Arc::new(Changes::new(wake));
+        let sizing = Sizing {
+            wanted: Mutex::new((rows, cols)),
+            pty: Mutex::new((pair.master, (rows, cols))),
+        };
 
         // From here on an error drops the pane, which kills the program.
         let pane = Pane {
@@ -185,19 +290,18 @@ impl Pane {
             pushed: 0,
             screen: screen.clone(),
             input: input.clone(),
-            master: pair.master,
+            sizing: Arc::new(sizing),
             child,
             exited: exited.clone(),
-            rev,
+            changes: changes.clone(),
             exit: None,
-            size: (rows, cols),
             #[cfg(test)]
             on_drop: None,
         };
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(reader, &screen, &input, &wake, &exited, &reader_rev))
+            .spawn(move || reader_thread(reader, &screen, &input, &exited, &changes))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -228,32 +332,45 @@ impl Pane {
         let _ = self.input.send(bytes.to_vec());
     }
 
-    /// Resizes the pty and the emulated screen. No-op when the size is unchanged.
+    /// Resizes the pty and the emulated screen, which it waits for. No-op when the size is
+    /// unchanged.
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        let (rows, cols) = (rows.max(2), cols.max(2));
-        if (rows, cols) == self.size {
-            return;
+        if let Some(resize) = self.ask_size(rows, cols) {
+            resize.carry_out();
         }
-        self.size = (rows, cols);
-        // Output the program wrote for the old size is fed either before both change or after
-        // (re-wrapped by the emulator), never in between.
-        self.screen.change(|emu| {
-            let _ = self.master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
-            emu.resize(rows, cols);
-        });
-        // A resize re-wraps and cuts rows, and one back to the old size does not undo it. Bumped
-        // after the change: a look in between then costs one more look, and no change is missed.
-        self.rev.fetch_add(1, Ordering::Release);
     }
 
-    /// The rows and columns it was last given.
+    /// Sets the size the pane is to have, without waiting for its screen. `None` when that is the one
+    /// asked for last, which it has or is about to get.
+    pub fn ask_size(&mut self, rows: u16, cols: u16) -> Option<Resize> {
+        let size = (rows.max(2), cols.max(2));
+        let before = std::mem::replace(&mut *lock(&self.sizing.wanted), size);
+        (before != size).then(|| Resize {
+            screen: self.screen.clone(),
+            sizing: self.sizing.clone(),
+            changes: self.changes.clone(),
+        })
+    }
+
+    /// The rows and columns it was last asked to have.
     pub fn size(&self) -> (u16, u16) {
-        self.size
+        *lock(&self.sizing.wanted)
+    }
+
+    /// Has `watcher` told of every change of the screen from now on, as number `who`, in place of
+    /// the one that had this number.
+    pub fn watch(&self, who: u64, watcher: Weak<dyn Watcher>) {
+        let mut watchers = lock(&self.changes.watchers);
+        watchers.retain(|(id, _)| *id != who);
+        watchers.push((who, watcher));
+    }
+
+    pub fn unwatch(&self, who: u64) {
+        lock(&self.changes.watchers).retain(|(id, _)| *id != who);
+    }
+
+    pub fn is_watched_by(&self, who: u64) -> bool {
+        lock(&self.changes.watchers).iter().any(|(id, _)| *id == who)
     }
 
     pub fn exited(&self) -> bool {
@@ -288,7 +405,7 @@ impl Pane {
             pid: self.pid,
             exited,
             exit_code: if exited { self.exit_code() } else { None },
-            size: self.size,
+            size: self.size(),
             history: u32::try_from(self.history()).unwrap_or(u32::MAX),
             last_session: self.last_session.clone(),
             spawned_at: self.spawned_at,
@@ -316,7 +433,12 @@ impl Pane {
     /// The screen's revision, which changes whenever the program's output or a resize changes
     /// it. Read without any lock, so it is cheap to poll.
     pub fn rev(&self) -> u64 {
-        self.rev.load(Ordering::Acquire)
+        self.changes.rev.load(Ordering::Acquire)
+    }
+
+    /// The screen, to be cloned by who looks at it without the lock the pane is behind.
+    pub fn screen(&self) -> &Screen {
+        &self.screen
     }
 
     /// The pane's text (see [`Emulator::scan_text`]), or `None` when the program has exited or
@@ -371,19 +493,17 @@ fn reader_thread(
     reader: Box<dyn Read + Send>,
     screen: &Screen,
     input: &Sender<Vec<u8>>,
-    wake: &Wake,
     exited: &AtomicBool,
-    rev: &AtomicU64,
+    changes: &Changes,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, wake, rev)));
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, changes)));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
     if read.is_ok() {
         screen.change(Emulator::flush_sync);
     }
     exited.store(true, Ordering::Release);
-    rev.fetch_add(1, Ordering::Release);
-    wake.raise();
+    changes.tell();
 }
 
 /// Chunks of output read but not yet parsed. With 16 KiB reads this bounds what a slow parser
@@ -397,13 +517,7 @@ const CHUNKS_IN_FLIGHT: usize = 8;
 /// as the timeout, then parses. It never writes to the pty: replies to the program's queries go
 /// through the writer's queue, because a write waits once the program stops reading, and the
 /// program's output must keep being drained.
-fn read_output(
-    mut reader: Box<dyn Read + Send>,
-    screen: &Screen,
-    input: &Sender<Vec<u8>>,
-    wake: &Wake,
-    rev: &AtomicU64,
-) {
+fn read_output(mut reader: Box<dyn Read + Send>, screen: &Screen, input: &Sender<Vec<u8>>, changes: &Changes) {
     let (chunks, output) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
     // The read thread ends at the end of the output, on a read error, or once this loop is
     // gone and a send fails. If it panics its sender drops, and the loop ends as at the end.
@@ -440,10 +554,14 @@ fn read_output(
             None => output.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let replies = match next {
-            Ok(chunk) => screen.change(|emu| {
-                emu.feed(&chunk);
-                emu.take_replies()
-            }),
+            Ok(chunk) => {
+                // Somebody else may want it, and would hardly get it while the program goes on.
+                screen.give_a_turn();
+                screen.change(|emu| {
+                    emu.feed(&chunk);
+                    emu.take_replies()
+                })
+            }
             // A synchronized update the program never ended: show what it holds.
             Err(RecvTimeoutError::Timeout) => screen.change(|emu| {
                 emu.flush_sync();
@@ -455,8 +573,7 @@ fn read_output(
         for reply in replies {
             let _ = input.send(reply);
         }
-        rev.fetch_add(1, Ordering::Release);
-        wake.raise();
+        changes.tell();
     }
 }
 
@@ -537,7 +654,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let s = screen.clone();
         std::thread::spawn(move || {
-            read_output(Box::new(reader), &s, &input, &Wake::default(), &AtomicU64::new(0));
+            read_output(Box::new(reader), &s, &input, &Changes::new(Arc::default()));
             let _ = done.send(());
         });
         feed(&mut writer, &screen);
@@ -560,9 +677,10 @@ mod tests {
         }
         let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
-        let (wake, exited, rev) = (Wake::default(), AtomicBool::new(false), AtomicU64::new(0));
+        let (wake, exited) = (Arc::new(Wake::default()), AtomicBool::new(false));
+        let changes = Changes::new(wake.clone());
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &wake, &exited, &rev));
+            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &exited, &changes));
         });
         assert!(exited.load(Ordering::Acquire));
         assert!(wake.count() > 0);
@@ -685,6 +803,154 @@ mod tests {
         pane.resize(7, 33);
         let text = wait_for(&mut pane, "7 33");
         assert!(text.contains("7 33"), "screen: {text:?}");
+    }
+
+    /// The size of the pane's emulator, and the one its program sees.
+    fn given(pane: &Pane) -> [(u16, u16); 2] {
+        let frame = pane.screen().read(|emu| emu.frame(0)).unwrap();
+        let seen = lock(&pane.sizing.pty).0.get_size().unwrap();
+        [(frame.rows, frame.cols), (seen.rows, seen.cols)]
+    }
+
+    #[test]
+    fn a_size_is_asked_for_while_the_screen_is_busy_and_given_after_it() {
+        let Some((mut pane, _)) = run("read x; stty size; sleep 30", None) else {
+            return;
+        };
+        let emu = pane.emu_for_test();
+        let held = emu.lock().unwrap();
+        let resize = pane.ask_size(7, 33).expect("another size");
+        assert_eq!(pane.size(), (7, 33));
+        let rev = pane.rev();
+        assert!(pane.ask_size(7, 33).is_none(), "it is on its way");
+        let resize = resize.try_carry_out().expect("the screen is busy");
+        drop(held);
+        assert_eq!(given(&pane), [(10, 40); 2]);
+        // The reader thread may be the one that has it now, for a moment.
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut left = Some(resize);
+        while let Some(resize) = left {
+            assert!(Instant::now() < end, "the screen stays busy");
+            left = resize.try_carry_out();
+        }
+        assert_eq!((given(&pane), pane.rev()), ([(7, 33); 2], rev + 1));
+        pane.write(b"\r");
+        let text = wait_for(&mut pane, "7 33");
+        assert!(text.contains("7 33"), "screen: {text:?}");
+    }
+
+    #[test]
+    fn who_asks_for_a_turn_gets_it_in_a_flood() {
+        let script = format!("while :; do echo {}; done", "x".repeat(60));
+        let Some((mut pane, _)) = run(&script, None) else {
+            return;
+        };
+        wait_for(&mut pane, "x");
+        // Who only tries finds the emulator free once in a hundred times.
+        let tries_for = |turn: &mut dyn FnMut() -> bool| {
+            let (mut turns, mut tries) = (0, 0);
+            while turns < 20 {
+                tries += 1;
+                turns += i32::from(turn());
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            tries
+        };
+        let looks = tries_for(&mut || {
+            let looked = pane.screen().try_read(|_| ()).is_some();
+            if !looked {
+                pane.screen().ask_for_a_turn();
+            }
+            looked
+        });
+        let (mut left, mut rows) = (None, 10);
+        let resizes = tries_for(&mut || {
+            rows += 1;
+            let resize = left.take().or_else(|| pane.ask_size(rows, 40));
+            left = resize.and_then(Resize::try_carry_out);
+            left.is_none()
+        });
+        assert!(
+            looks <= 300 && resizes <= 300,
+            "{looks} and {resizes} tries for 20 turns"
+        );
+    }
+
+    #[test]
+    fn a_pane_has_at_least_two_rows_and_two_columns() {
+        let Some((mut pane, _)) = run("exec sleep 30", None) else {
+            return;
+        };
+        pane.resize(0, 1);
+        assert_eq!((pane.size(), given(&pane)), ((2, 2), [(2, 2); 2]));
+    }
+
+    #[test]
+    fn whoever_comes_last_with_a_resize_gives_the_size_asked_for_last() {
+        let Some((mut pane, _)) = run("exec sleep 30", None) else {
+            return;
+        };
+        for (n, first_goes_first) in (1..).zip([true, false]) {
+            let first = pane.ask_size(20 + n, 50).unwrap();
+            let last = pane.ask_size(30 + n, 90).unwrap();
+            let (one, other) = if first_goes_first { (first, last) } else { (last, first) };
+            let before = pane.rev();
+            one.carry_out();
+            assert_eq!(given(&pane), [(30 + n, 90); 2]);
+            let after = pane.rev();
+            assert_ne!(after, before);
+            other.carry_out();
+            assert_eq!(given(&pane), [(30 + n, 90); 2]);
+            assert_eq!(
+                (pane.size(), pane.rev()),
+                ((30 + n, 90), after),
+                "nothing was left to do"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watcher_is_told_of_its_pane_until_it_is_taken_off() {
+        #[derive(Default)]
+        struct Count(AtomicU64);
+        impl Watcher for Count {
+            fn changed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let Some((mut pane, wake)) = run("read x; echo out; read x", None) else {
+            return;
+        };
+        let counts: [Arc<Count>; 2] = Default::default();
+        let told = || counts.each_ref().map(|c| c.0.load(Ordering::Relaxed));
+        let weak = |i: usize| -> Weak<dyn Watcher> { Arc::downgrade(&counts[i]) as Weak<dyn Watcher> };
+        pane.watch(1, weak(0));
+        pane.watch(1, weak(0));
+        pane.watch(2, weak(1));
+        assert_eq!(told(), [0, 0]);
+        let (raised, rev) = (wake.count(), pane.rev());
+        pane.resize(5, 20);
+        assert_eq!(told(), [1, 1], "a resize, and each is told once");
+        assert_eq!(wake.count(), raised + 1);
+
+        pane.unwatch(2);
+        assert_eq!([1, 2].map(|who| pane.is_watched_by(who)), [true, false]);
+        pane.write(b"\r");
+        wait_for(&mut pane, "out");
+        assert!(told()[0] > 1);
+        pane.write(b"\r");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !pane.exited() || told()[0] != pane.rev() - rev {
+            assert!(Instant::now() < end, "every change is told, and the end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(told()[1], 1, "it was taken off");
+        // One that is gone is forgotten the next time there is something to tell.
+        let gone = Arc::new(Count::default());
+        pane.watch(3, Arc::downgrade(&gone) as Weak<dyn Watcher>);
+        drop(gone);
+        pane.resize(6, 20);
+        assert!(!pane.is_watched_by(3) && pane.is_watched_by(1));
     }
 
     #[test]

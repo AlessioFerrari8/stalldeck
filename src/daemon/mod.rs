@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | `accept` | takes connections and checks whose they are | `accept` | a connection; at the end the daemon connects to itself |
 //! | `client-N`, one per connection | the handshake, then carries out what the client sends | a read | bytes; its connection being interrupted |
-//! | `client-N-out`, one per client | writes the client's queue | its [`outbox`] | something queued; the outbox being closed |
+//! | `client-N-out`, one per client | writes the client's queue, then the pictures of the panes it shows ([`sender`]) | its [`outbox`], or the time when a pane may be looked at again | something queued; a change of a pane it shows, unless it waits for that time; the outbox being closed |
 //! | `reaper` | ends the connections that were silent too long or have too much waiting, and at the end all that are left | the next time that is up, if any | a new connection, one to end or one that ended; the end |
 //! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit, an exit code | the [`Wake`] of the panes, or the time when a scan or an exit code is due | a pane that comes or goes, its output or exit, a poll; the end |
 //! | `stats` ([`crate::stats`]) | polls the transcripts | its interval | the interval; the end |
@@ -17,11 +17,25 @@
 //! Each pane has threads of its own besides (see [`crate::pty`]). When nothing happens none of them
 //! wakes up but `stats`.
 //!
-//! **Locks**, in the order they are taken: the [`Hub`], the [`Audience`], then one of a client's
-//! outbox, the Reaper's and a [`Wake`]'s, which are held for a few lines and never together with
-//! each other. The first two are only ever taken by [`Shared::with_hub`], which tells the clients
-//! what has changed before it lets go of them. No thread writes to a client, starts or ends a
-//! program or touches a file while it holds one. Every lock is recovered after a panic.
+//! **Locks**, in the order they are taken:
+//!
+//! 1. the [`Hub`], then the [`Audience`], both only ever by [`Shared::with_hub`], which tells the
+//!    clients what has changed before it lets go of them;
+//! 2. a client's [`view`](client::Client::view), which its reader and its sender share;
+//! 3. a pane's emulator ([`crate::screen`]);
+//! 4. those that are held for a few lines: what the screen publishes and who wants a turn with it, a
+//!    pane's sizes, its watchers and after them a client's outbox, the Reaper's and a [`Wake`]'s.
+//!
+//! The Hub's lock is what everybody waits for, so nobody who has it waits for one that can be held
+//! for long. Those are the second and the third: a program that floods its screen has the emulator
+//! taken nearly all the time, and a client's view is held while a screen is copied and compared. Who
+//! needs them takes from the Hub what it has to know (the pane's [`Screen`](crate::screen::Screen)
+//! is a handle that can be cloned), lets go of it, and then waits. A sender does not wait for an
+//! emulator either, since it has other panes to draw; only a resize does, on the thread of the client
+//! that asked for it.
+//!
+//! No thread writes to a client, starts or ends a program or touches a file while it holds any of
+//! them. Every lock is recovered after a panic but an emulator's, which is given up with its pane.
 //!
 //! **The end** begins with [`Shared::begin_end`] on any thread, and is carried out by the one that
 //! is in [`Daemon::wait`]. That one starts a thread which waits for `stats`, so that all can be
@@ -35,6 +49,7 @@ mod outbox;
 mod reaper;
 mod report;
 mod requests;
+mod sender;
 mod threads;
 pub mod view;
 
@@ -46,14 +61,14 @@ pub use report::{Report, Why};
 use crate::hub::{Hub, lock_hub};
 use crate::proto::{DaemonMsg, DaemonOpts};
 use crate::transport::{Conn, Listener};
-use crate::wake::Wake;
+use crate::wake::{Wake, lock};
 use anyhow::{Context, Result};
 use audience::Audience;
 use reaper::Reaper;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use threads::Threads;
@@ -117,6 +132,8 @@ impl Daemon {
             reports: config.reports,
             #[cfg(test)]
             rounds: Wake::default(),
+            #[cfg(test)]
+            hooks: tests::Hooks::default(),
         });
         let daemon = Daemon {
             shared,
@@ -178,6 +195,8 @@ struct Shared {
     /// Raised by each round of the keeper.
     #[cfg(test)]
     rounds: Wake,
+    #[cfg(test)]
+    hooks: tests::Hooks,
 }
 
 impl Shared {
@@ -251,10 +270,4 @@ impl Shared {
             }
         });
     }
-}
-
-/// Takes a lock of the daemon's own. A thread that panicked with one leaves nothing half done in it
-/// that the next one could not go on from.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
