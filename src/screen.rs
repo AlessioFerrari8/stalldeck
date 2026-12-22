@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// How long the reader puts off its next change for somebody else who wants the emulator.
-const TURN_WITHIN: Duration = Duration::from_millis(10);
+pub(crate) const TURN_WITHIN: Duration = Duration::from_millis(10);
 
 /// A handle on one pane's emulator. A clone is another handle on the same one.
 #[derive(Clone)]

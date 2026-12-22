@@ -168,6 +168,8 @@ impl<'a> Sender<'a> {
             shown.screen.ask_for_a_turn();
             return Look::Later(now + BUSY_PAUSE);
         };
+        #[cfg(test)]
+        self.shared.hooks.looked(self.client.id, shown.pane);
         look.diff(now).map_or(Look::Same, Look::New)
     }
 

@@ -482,6 +482,9 @@ impl Drop for Pane {
         if let Some(on_drop) = self.on_drop.take() {
             on_drop();
         }
+        // What the program leaves running can hold the pty open and print on. The reader thread goes on
+        // with it, and is not to wake those who showed the pane for each piece.
+        lock(&self.changes.watchers).clear();
         let _ = self.child.kill();
     }
 }

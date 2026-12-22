@@ -20,6 +20,7 @@ use crate::proto::{
     decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
+use crate::screen::TURN_WITHIN;
 use crate::stats::{AlertMsg, NullStats, Options, PaneInfo, StatsSource, Update, start_with};
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -58,6 +59,7 @@ pub fn end_unseen(hub: &mut Hub, audience: &Audience) {
 #[derive(Default)]
 pub struct Hooks {
     look: Mutex<Option<LookHook>>,
+    looked: Mutex<Option<LookHook>>,
     frame: Mutex<Option<FrameHook>>,
 }
 
@@ -69,6 +71,13 @@ impl Hooks {
     pub fn look(&self, client: u64, pane: PaneId) {
         if let Some(look) = &*lock(&self.look) {
             look(client, pane);
+        }
+    }
+
+    /// Runs right after a look, as soon as the emulator of the pane is free.
+    pub fn looked(&self, client: u64, pane: PaneId) {
+        if let Some(looked) = &*lock(&self.looked) {
+            looked(client, pane);
         }
     }
 
@@ -220,6 +229,10 @@ impl Running {
 
     fn on_look(&self, look: impl Fn(u64, PaneId) + Send + 'static) {
         *lock(&self.hooks.look) = Some(Box::new(look));
+    }
+
+    fn on_looked(&self, looked: impl Fn(u64, PaneId) + Send + 'static) {
+        *lock(&self.hooks.looked) = Some(Box::new(looked));
     }
 
     fn on_frame(&self, frame: impl Fn(u64, &mut FrameMsg) + Send + 'static) {
@@ -2000,6 +2013,32 @@ fn a_pane_shown_again_gets_only_what_changed() {
 }
 
 #[test]
+fn what_is_printed_right_after_a_look_is_not_missed() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("printf ready; sleep 30") else {
+        return;
+    };
+    daemon.prints(pane, "ready");
+    daemon.settle();
+    // The terminal echoes one letter in one piece. A second change would have the sender look once
+    // more whatever it took the first one for.
+    let shared = Arc::downgrade(&daemon.daemon.shared);
+    let printed = AtomicBool::new(false);
+    daemon.on_looked(move |_, _| {
+        if !printed.swap(true, Ordering::Relaxed) {
+            let shared = shared.upgrade().expect("a daemon that is served");
+            let rev = || shared.with_hub(|hub, _| hub.pane(pane).expect("the pane").rev());
+            let before = rev();
+            shared.with_hub(|hub, _| hub.paste(pane, "Q"));
+            wait_until("the change", || rev() > before);
+        }
+    });
+    client.show(&[pane], SIZE);
+    client.picture_until(pane, "the change", |p| p.last() == "readyQ");
+}
+
+#[test]
 fn resync_gets_a_full_frame() {
     let daemon = daemon();
     let mut client = TestClient::attach(&daemon);
@@ -2154,6 +2193,39 @@ fn typing_brings_the_typists_view_back_to_the_live_screen() {
             assert_eq!(p.rows(), held.rows(), "the other one's view stays");
             p.offset == 7 + printed
         });
+    }
+}
+
+#[test]
+fn typing_to_a_silent_program_brings_back_the_view_of_that_pane_only() {
+    let silent = "stty -echo; seq 50; printf up; sleep 30";
+    let daemon = daemon();
+    daemon.polled();
+    let mut client = TestClient::attach(&daemon);
+    let (Some(pane), Some(other)) = (client.run(silent), client.run(silent)) else {
+        return;
+    };
+    client.show(&[pane, other], (10, 40));
+    for shown in [pane, other] {
+        client.picture_until(shown, "the program", |p| p.last() == "up");
+    }
+    client.scroll(other, 7);
+    client.picture_until(other, "the step", |p| p.offset == 7);
+    for (steps, input) in (1..).zip(["key", "paste"]) {
+        client.scroll(pane, 7);
+        client.picture_until(pane, "the step", |p| p.offset == 7);
+        // Nothing else is on its way that has the sender look at the panes.
+        daemon.settle();
+        daemon.settled_turns(0);
+        match input {
+            "key" => client.key(pane, KeyCode::Char('a').into()),
+            _ => client.paste(pane, "a"),
+        }
+        client.picture_until(pane, "the live screen", |p| p.offset == 0);
+        // The next step in the other one counts from where that was left.
+        client.scroll(other, 1);
+        let step = client.picture_until(other, "one more step", |p| p.offset != 6 + steps);
+        assert_eq!(step.offset, 7 + steps);
     }
 }
 
@@ -2391,6 +2463,30 @@ fn the_first_pane_that_can_be_looked_at_says_when() {
     }
 }
 
+#[test]
+fn a_busy_pane_is_asked_for_a_turn() {
+    let daemon = daemon();
+    let mut other = TestClient::attach(&daemon);
+    let pane = other.shell_of(&daemon);
+    let client = unserved(&daemon);
+    let screen = daemon.with_hub(|hub, _| {
+        let pane = hub.pane(pane).expect("the pane");
+        pane.watch(77, client.watcher());
+        pane.screen().clone()
+    });
+    let emu = daemon.emulator(pane);
+    let _held = emu.lock().unwrap();
+    // Takes down what may have been asked for before.
+    screen.give_a_turn();
+    let again = Sender::new(&daemon, &client).draw().unwrap();
+    assert!(again.is_some(), "it is to be tried again");
+    // The reader puts its next change off for it: without that it would find the pane busy each time
+    // while the program floods its screen.
+    let from = Instant::now();
+    screen.give_a_turn();
+    assert!(from.elapsed() >= TURN_WITHIN, "{:?}", from.elapsed());
+}
+
 /// A program that prints without pause until `stop` is there, and then its last line.
 fn flood(stop: &Path) -> String {
     let line = "x".repeat(60);
@@ -2487,6 +2583,28 @@ fn a_flood_does_not_spin_the_sender() {
     let turns = (served(&daemon, 0).turns() - before) as f64 / from.elapsed().as_secs_f64();
     assert!(turns <= 8.0 * 60.0, "{turns} turns a second");
     assert_eq!(served(&daemon, 1).turns(), unmoved, "one that does not show it");
+}
+
+#[test]
+fn what_a_closed_pane_left_running_wakes_nobody() {
+    let dir = TempDir::new("left-over");
+    let daemon = daemon();
+    daemon.polled();
+    let mut client = TestClient::attach(&daemon);
+    // The loop does not end with the pane and holds its pty open. It ends with the folder, or when
+    // nobody is left who reads what it prints.
+    let there = dir.path().display();
+    let script = format!("(trap '' HUP; while [ -e '{there}' ] && echo out; do :; done) & sleep 30");
+    let Some(pane) = client.run(&script) else { return };
+    client.show(&[pane], SIZE);
+    client.picture_until(pane, "its output", |p| p.has("out"));
+    let screen = daemon.with_hub(|hub, _| hub.pane(pane).expect("the pane").screen().clone());
+    client.ask(Request::Close { pane }).unwrap();
+    let turns = daemon.settled_turns(0);
+    let pushed = || screen.read(Emulator::pushed).expect("a screen that is not broken");
+    let before = pushed();
+    wait_until("it to print on", || pushed() > before + 100);
+    assert_eq!(served(&daemon, 0).turns(), turns);
 }
 
 #[test]
