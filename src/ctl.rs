@@ -668,7 +668,8 @@ mod tests {
             let late = door.next();
             write_frame(&late, &HandshakeAnswer::Leaving).unwrap();
             let next = door.replaced();
-            tell(&next.welcome(2), &first(1.0));
+            // `ls` leaves once it has the panes: whatever came after them could find nobody there.
+            tell(&next.welcome(2), &[DaemonMsg::Panes(vec![pane(1)])]);
         });
         let from = Instant::now();
         let mut out = Vec::new();
