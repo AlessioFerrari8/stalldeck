@@ -25,15 +25,17 @@ impl Shared {
     pub fn accept(self: &Arc<Self>, listener: Listener) {
         let places = Place::new(());
         let mut failing = false;
-        for client in 0.. {
+        let mut client = 0;
+        let conn = loop {
             let conn = listener.accept();
             if self.is_ending() {
-                break;
+                break conn;
             }
             match conn {
                 Ok(conn) => {
                     failing = false;
                     self.take(client, conn, &places);
+                    client += 1;
                 }
                 Err(e) => {
                     if !failing {
@@ -43,9 +45,18 @@ impl Shared {
                     self.end.wait(0, Some(Instant::now() + ACCEPT_PAUSE));
                 }
             }
-        }
+        };
         // Before the listener goes: nobody is to find a socket that does not answer (spec §4.3).
         let _ = std::fs::remove_file(&self.socket);
+        // Those who found it before that are told, too. The connection that woke this thread up is one
+        // of them, and does not mind.
+        let mut late = conn.ok();
+        while let Some(conn) = late {
+            if conn.peer_is_me() {
+                let _ = write_frame(&conn, &HandshakeAnswer::Leaving);
+            }
+            late = listener.accept_waiting();
+        }
     }
 
     /// Gives `conn` a thread of its own, or closes it without a word.
@@ -62,6 +73,8 @@ impl Shared {
         let place = places.clone();
         let hello_by = Instant::now() + self.deadlines.hello;
         let Some(watch) = self.reaper.watch(client, conn.clone(), hello_by) else {
+            // The end has just begun.
+            let _ = write_frame(&conn, &HandshakeAnswer::Leaving);
             return;
         };
         let served = Arc::new(Client::new(client, conn, watch, self.reports.clone()));
@@ -83,11 +96,15 @@ impl Shared {
             client.report_dropped(why);
         }
         client.close();
-        self.with_hub(|hub, audience| {
+        let leaving = self.with_hub(|hub, audience| {
             audience.leave(client.id);
             // Those that print would notice by themselves that it is gone, the silent ones would not.
             hub.panes.iter().for_each(|pane| pane.unwatch(client.id));
+            self.leave_if_empty(hub, audience)
         });
+        if leaving {
+            self.wake_for_the_end();
+        }
     }
 
     /// The handshake, then what the client sends, until either side ends it. The error is why the
@@ -109,6 +126,7 @@ impl Shared {
 
         // Before `Welcome` goes out: a daemon that is ending welcomes nobody.
         if !self.attach(client) {
+            let _ = write_frame(&client.conn, &HandshakeAnswer::Leaving);
             return Ok(());
         }
         let welcome = HandshakeAnswer::Welcome {

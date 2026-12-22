@@ -132,6 +132,18 @@ fn opts() -> DaemonOpts {
 
 /// Starts a daemon whose stats are `stats`, after `set` had its way with the Hub.
 fn start(stats: Stats, hello: Duration, set: impl FnOnce(&mut Hub)) -> Running {
+    let deadlines = Deadlines {
+        hello,
+        // What has to be quick is measured where it is tested.
+        threads: SOON,
+        // Nor does a daemon end because a test takes its time.
+        first_client: Duration::from_secs(3600),
+        ..Deadlines::default()
+    };
+    start_within(deadlines, stats, set)
+}
+
+fn start_within(deadlines: Deadlines, stats: Stats, set: impl FnOnce(&mut Hub)) -> Running {
     let Stats { stats, wake } = stats;
     let mut hub = Hub::new(stats, wake);
     hub.program = Some(testing::shell().into());
@@ -142,12 +154,7 @@ fn start(stats: Stats, hello: Duration, set: impl FnOnce(&mut Hub)) -> Running {
         socket: at.path().to_path_buf(),
         hub,
         opts: opts(),
-        deadlines: Deadlines {
-            hello,
-            // What has to be quick is measured where it is tested.
-            threads: SOON,
-            ..Deadlines::default()
-        },
+        deadlines,
         reports,
     });
     Running {
@@ -890,10 +897,11 @@ fn attaching_misses_no_alert_and_repeats_none() {
     // An alert is told once, so unlike a list of panes no later one makes up for it.
     raise(&daemon, 0);
     let mut raised = 0;
+    let mut stay = None;
     for _ in 0..15 {
-        let (clients, last) = attach_among_alerts(&daemon, raised);
+        let (mut clients, last) = attach_among_alerts(&daemon, raised);
         raised = last;
-        for mut client in clients {
+        for client in &mut clients {
             let mut heard = client.recv_until("Attached", |msg| match msg {
                 DaemonMsg::Attached { log, .. } => log.last().map(number),
                 _ => None,
@@ -907,6 +915,8 @@ fn attaching_misses_no_alert_and_repeats_none() {
                 heard = next;
             }
         }
+        // They stay until the next ones are there: the daemon would leave with them.
+        stay.replace(clients);
     }
 }
 
@@ -2952,14 +2962,263 @@ fn shutdown_ends_every_thread() {
     assert!(Conn::connect(daemon.at.path()).is_err());
 }
 
+/// Says hello on `conn`, and gives the answer, or `None` when it was closed without one.
+fn greet(conn: &Conn) -> Option<HandshakeAnswer> {
+    // A daemon that has closed it may have answered before.
+    let _ = write_frame(conn, &hello(PROTO_MAJOR, PROTO_MINOR));
+    next_frame(conn).ok().map(|answer| decode(&answer).unwrap())
+}
+
+/// Deadlines that leave a client that is slow on a loaded machine the time to say hello at the end.
+fn patient() -> Deadlines {
+    Deadlines {
+        hello: SOON,
+        bye: SOON,
+        threads: 2 * SOON,
+        ..Deadlines::default()
+    }
+}
+
 #[test]
-fn nobody_is_taken_once_the_end_has_begun() {
+fn a_connection_to_a_leaving_daemon_gets_leaving() {
+    let daemon = start_within(patient(), quiet(), |_| {});
+    let last = TestClient::attach(&daemon);
+    let late = connect(&daemon);
+    wait_until("it to be taken", || daemon.threads.running() == 6);
+    last.send(&ClientMsg::Detach);
+    wait_until("the daemon to leave", || daemon.is_ending());
+    assert_eq!(greet(&late), Some(HandshakeAnswer::Leaving));
+    assert_closed(&late);
+    daemon.daemon.wait();
+    assert!(!daemon.at.path().exists());
+}
+
+#[test]
+fn linger_zero_exits_on_the_last_transition() {
+    let limit = Duration::from_secs(10);
+    let [early, late] = [Duration::ZERO, limit];
+    let ends = |panes, clients, had_client, since| is_over(panes, clients, had_client, since, limit);
+    assert!(ends(0, 0, true, early));
+    // Somebody is there, or something to look at. A program that has exited leaves its pane.
+    for (panes, clients) in [(1, 0), (0, 1), (2, 3)] {
+        assert!(!ends(panes, clients, true, late), "{panes} panes, {clients} clients");
+    }
+    // The one that started it may be on its way.
+    assert!(!ends(0, 0, false, early));
+    assert!(!ends(0, 0, false, limit - Duration::from_millis(1)));
+    assert!(ends(0, 0, false, late));
+    assert_eq!(Deadlines::default().first_client, limit);
+}
+
+#[test]
+fn a_daemon_without_a_pane_ends_when_its_last_client_leaves() {
     let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    // No time makes it end, only one that leaves.
+    let pane = clients[0].shell();
+    clients[0].ask(Request::Close { pane }).unwrap();
+    clients[0].send(&ClientMsg::Detach);
+    wait_until("one to leave", || {
+        daemon.with_hub(|_, audience| audience.clients()) == 1
+    });
+    assert!(!daemon.is_ending());
+    clients[1].sync();
+    // One that vanishes has left as well.
+    drop(clients);
+    daemon.daemon.wait();
+    assert!(!daemon.at.path().exists());
+    assert_eq!(daemon.reported(), Report::Ended);
+}
+
+#[test]
+fn who_attaches_learns_how_much_history_there_is() {
+    let daemon = daemon();
+    let mut first = TestClient::attach(&daemon);
+    let Some(pane) = first.run("i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo $i; done; exec sleep 60") else {
+        return;
+    };
+    daemon.prints(pane, "90");
+    // Printing is no news, so those who are attached are not told.
+    let mut next = TestClient::attach(&daemon);
+    next.sync();
+    assert_eq!(next.panes[0].history, daemon.truth(pane, 0).1);
+    assert!(next.panes[0].history > 60);
+}
+
+#[test]
+fn an_exited_pane_keeps_the_daemon() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("exit 4") else {
+        return;
+    };
+    client.recv_until("the exit code", |msg| match msg {
+        DaemonMsg::Panes(panes) => panes.iter().any(|p| p.exit_code == Some(4)).then_some(()),
+        _ => None,
+    });
+    drop(client);
+    wait_until("it to leave", || daemon.threads.running() == 3);
+    assert!(!daemon.is_ending());
+    let mut again = TestClient::attach(&daemon);
+    again.sync();
+    assert_eq!(ids(&again.panes), [pane]);
+}
+
+#[test]
+fn who_never_attached_ends_only_a_daemon_that_waited_long() {
+    let within = |first_client| Deadlines {
+        first_client,
+        ..patient()
+    };
+    for (first_client, ends) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
+        let daemon = start_within(within(first_client), quiet(), |_| {});
+        assert!(!daemon.is_ending(), "nobody has come yet");
+        let stranger = connect(&daemon);
+        wait_until("it to be taken", || daemon.threads.running() == 4);
+        stranger.interrupt();
+        if ends {
+            daemon.daemon.wait();
+        } else {
+            wait_until("it to leave", || daemon.threads.running() == 3);
+            assert!(!daemon.is_ending());
+        }
+    }
+}
+
+#[test]
+fn a_program_that_is_being_started_keeps_the_daemon() {
+    let (reached, starting) = channel();
+    let (go_on, held) = channel::<()>();
+    let held = Mutex::new(held);
+    let hold = move || {
+        reached.send(()).unwrap();
+        let _ = lock(&held).recv();
+    };
+    let daemon = start(quiet(), SOON, |hub| hub.on_spawn = Some(Arc::new(hold)));
+    let mut client = TestClient::attach(&daemon);
+    client.request(new_pane(WireKind::Shell, vec![]));
+    starting.recv_timeout(SOON).expect("the start of the program");
+    // The one that asked for it is gone, and is told nothing more. Another one comes and goes.
+    drop(client);
+    wait_until("nobody to be told", || {
+        raise(&daemon, 1);
+        daemon.members() == 0
+    });
+    TestClient::attach(&daemon).send(&ClientMsg::Detach);
+    wait_until("it to leave", || daemon.with_hub(|_, audience| audience.clients()) == 1);
+    assert!(!daemon.is_ending());
+    drop(go_on);
+    wait_until("the pane", || daemon.panes().len() == 1);
+    wait_until("both to leave", || daemon.threads.running() == 3);
+    assert!(!daemon.is_ending());
+}
+
+#[test]
+fn who_comes_as_the_last_one_leaves_is_served_or_told() {
+    let (mut served, mut told) = (0, 0);
+    for round in 0..60 {
+        let daemon = start_within(patient(), quiet(), |_| {});
+        let last = TestClient::attach(&daemon);
+        let next = connect(&daemon);
+        wait_until("it to be taken", || daemon.threads.running() == 6);
+        let (both, leaving) = (Barrier::new(2), &last.conn);
+        let answer = thread::scope(|scope| {
+            scope.spawn(|| {
+                both.wait();
+                write_frame(leaving, &ClientMsg::Detach).unwrap();
+            });
+            both.wait();
+            thread::sleep(Duration::from_micros(20 * round));
+            greet(&next)
+        });
+        match answer {
+            Some(HandshakeAnswer::Leaving) => {
+                told += 1;
+                daemon.daemon.wait();
+            }
+            Some(HandshakeAnswer::Welcome { .. }) => {
+                served += 1;
+                wait_until("the other one to leave", || daemon.threads.running() == 5);
+                assert!(!daemon.is_ending());
+                let _ = next_frame(&next).expect("its first message");
+            }
+            other => panic!("neither served nor told: {other:?}"),
+        }
+    }
+    assert_eq!(served + told, 60);
+}
+
+#[test]
+fn a_connection_to_a_daemon_that_was_stopped_gets_leaving() {
+    let daemon = start_within(patient(), quiet(), |_| {});
     let late = connect(&daemon);
     wait_until("it to be taken", || daemon.threads.running() == 4);
     daemon.begin_end("a test is over");
-    let _ = write_frame(&late, &hello(PROTO_MAJOR, PROTO_MINOR));
-    assert!(next_frame(&late).is_err(), "it was welcomed");
+    assert_eq!(greet(&late), Some(HandshakeAnswer::Leaving));
+}
+
+#[test]
+fn who_was_not_accepted_yet_at_the_end_gets_leaving() {
+    let daemon = daemon();
+    // A listener that nobody has accepted from, in place of the daemon's own.
+    let at = endpoint();
+    let listener = Listener::bind(at.path()).unwrap();
+    let late = [(); 3].map(|()| Conn::connect(at.path()).unwrap());
+    daemon.begin_end("a test is over");
+    daemon.daemon.shared.accept(listener);
+    for conn in &late {
+        assert_eq!(greet(conn), Some(HandshakeAnswer::Leaving));
+        assert_closed(conn);
+    }
+}
+
+#[test]
+fn who_is_accepted_as_the_end_begins_gets_leaving() {
+    let daemon = daemon();
+    // The first thing the end does that an accepted connection meets.
+    daemon.reaper.end(Instant::now() + SOON);
+    let late = connect(&daemon);
+    assert_eq!(greet(&late), Some(HandshakeAnswer::Leaving));
+    assert_closed(&late);
+}
+
+#[test]
+fn a_pane_that_starts_after_the_end_is_refused_and_ended() {
+    let dir = TempDir::new("late-pane");
+    let (started, ended) = (dir.path().join("started"), dir.path().join("ended"));
+    let script = format!(
+        "trap 'echo > {}; exit' HUP; echo > {}; while [ -e {} ]; do sleep 0.05; done",
+        ended.display(),
+        started.display(),
+        dir.path().display()
+    );
+    let Some((_, args)) = testing::script(&script, None) else {
+        return;
+    };
+    let (reached, starting) = channel();
+    let (go_on, held) = channel::<()>();
+    let held = Mutex::new(held);
+    let hold = move || {
+        reached.send(()).unwrap();
+        let _ = lock(&held).recv();
+    };
+    let deadlines = Deadlines {
+        threads: Duration::from_millis(400),
+        ..Deadlines::default()
+    };
+    let daemon = start_within(deadlines, quiet(), |hub| hub.on_spawn = Some(Arc::new(hold)));
+    let mut client = TestClient::attach(&daemon);
+    client.request(new_pane(WireKind::Shell, args));
+    starting.recv_timeout(SOON).expect("the start of the program");
+    daemon.daemon.shutdown();
+    assert!(matches!(daemon.reported(), Report::ThreadsLeft(_)));
+    assert!(!started.exists());
+    drop(go_on);
+    wait_until("the thread to end", || daemon.threads.running() == 0);
+    assert!(daemon.panes().is_empty());
+    if started.exists() {
+        wait_until("the program to be told to end", || ended.exists());
+    }
 }
 
 #[test]

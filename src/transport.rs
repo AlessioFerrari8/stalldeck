@@ -18,7 +18,7 @@
 
 use crate::platform;
 use interprocess::local_socket::traits::{Listener as _, Stream as _};
-use interprocess::local_socket::{self, GenericFilePath, ToFsName};
+use interprocess::local_socket::{self, GenericFilePath, ListenerNonblockingMode, ToFsName};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -40,12 +40,20 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Conn> {
         self.0.accept().map(Conn::new)
     }
+
+    /// A client that has connected already, or `None`: does not wait for one. For a daemon that takes
+    /// no more, since afterwards `accept` does not wait either.
+    pub fn accept_waiting(&self) -> Option<Conn> {
+        self.0.set_nonblocking(ListenerNonblockingMode::Accept).ok()?;
+        self.accept().ok()
+    }
 }
 
 /// Why there is no connection to a daemon.
 #[derive(Debug)]
 pub enum ConnectError {
-    /// No daemon listens at the path, or not yet: one can be started.
+    /// No daemon listens at the path, or not yet: one can be started. Its text does not say where that
+    /// is, which a user has to be told: what they read is [`crate::runtime::no_daemon`].
     NotThere,
     /// Anything else, with the path in its text. Starting a daemon would not help.
     Other(io::Error),

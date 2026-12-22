@@ -108,6 +108,52 @@ impl LedgerEntry {
     }
 }
 
+/// The ledger's entries, by `Session::key()`, in the order their sessions were first seen.
+fn rows(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<&LedgerEntry> {
+    let mut rows: Vec<&LedgerEntry> = ledger.values().collect();
+    rows.sort_by_key(|e| e.first_seen);
+    rows
+}
+
+fn totals(ledger: &BTreeMap<String, LedgerEntry>) -> (f64, u64) {
+    ledger.values().fold((0.0, 0), |(cost, tokens), e| {
+        (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
+    })
+}
+
+/// A ledger as text, one aligned line per session (agent, project, model, tokens, cost) and a total
+/// line; empty when no session was ever linked. Here the Hub's own is printed, and by a client the one
+/// the daemon sent.
+pub fn summary(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<String> {
+    let rows = rows(ledger);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut table: Vec<[String; 5]> = rows
+        .iter()
+        .map(|e| {
+            [
+                e.kind.label().to_string(),
+                // The name of a folder can be anything.
+                plain(&e.label(), usize::MAX),
+                fmt::model(e.model.as_deref()),
+                format!("{} tok", fmt::tokens(e.tokens)),
+                fmt::cost(e.cost),
+            ]
+        })
+        .collect();
+    let (cost, tokens) = totals(ledger);
+    let sessions = if rows.len() == 1 { "session" } else { "sessions" };
+    table.push([
+        "total".into(),
+        format!("{} {sessions}", rows.len()),
+        String::new(),
+        format!("{} tok", fmt::tokens(tokens)),
+        fmt::cost(Some(cost)),
+    ]);
+    fmt::table(&table, &[3, 4])
+}
+
 /// What a client has to react to, in the order it happened. The rest of the Hub is state, which it
 /// can read at any time.
 #[derive(Debug, Clone, PartialEq)]
@@ -942,61 +988,12 @@ impl Hub {
 
     /// The ledger's entries in the order their sessions were first seen.
     pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
-        let mut rows: Vec<&LedgerEntry> = self.ledger.values().collect();
-        rows.sort_by_key(|e| e.first_seen);
-        rows
+        rows(&self.ledger)
     }
 
-    /// The ledger as text, one aligned line per session (agent, project, model, tokens, cost)
-    /// and a total line; empty when no session was ever linked. Printed when the deck ends.
+    /// The ledger as text (see [`summary`]), printed when the deck ends.
     pub fn summary(&self) -> Vec<String> {
-        let rows = self.ledger_rows();
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        let mut table: Vec<[String; 5]> = rows
-            .iter()
-            .map(|e| {
-                [
-                    e.kind.label().to_string(),
-                    e.label(),
-                    fmt::model(e.model.as_deref()),
-                    format!("{} tok", fmt::tokens(e.tokens)),
-                    fmt::cost(e.cost),
-                ]
-            })
-            .collect();
-        let (cost, tokens) = self.totals();
-        let sessions = if rows.len() == 1 { "session" } else { "sessions" };
-        table.push([
-            "total".into(),
-            format!("{} {sessions}", rows.len()),
-            String::new(),
-            format!("{} tok", fmt::tokens(tokens)),
-            fmt::cost(Some(cost)),
-        ]);
-        let width = |c: usize| table.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
-        let w: Vec<usize> = (0..5).map(width).collect();
-        table
-            .iter()
-            .map(|r| {
-                format!(
-                    "{:<a$}  {:<b$}  {:<c$}  {:>d$}  {:>e$}",
-                    r[0],
-                    r[1],
-                    r[2],
-                    r[3],
-                    r[4],
-                    a = w[0],
-                    b = w[1],
-                    c = w[2],
-                    d = w[3],
-                    e = w[4]
-                )
-                .trim_end()
-                .to_string()
-            })
-            .collect()
+        summary(&self.ledger)
     }
 
     pub fn session(&self, pane: &Pane) -> Option<&Session> {
@@ -1007,9 +1004,7 @@ impl Hub {
     /// Cost and tokens of every session this deck has run, closed panes included. The cost
     /// leaves out sessions whose model has no known price.
     pub fn totals(&self) -> (f64, u64) {
-        self.ledger.values().fold((0.0, 0), |(cost, tokens), e| {
-            (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
-        })
+        totals(&self.ledger)
     }
 }
 
@@ -1043,7 +1038,7 @@ pub fn clean_name(s: &str) -> Option<String> {
 
 /// `text` for people to read: without control characters, which a terminal it is printed on would
 /// obey, and cut to `max` characters.
-fn plain(text: &str, max: usize) -> String {
+pub(crate) fn plain(text: &str, max: usize) -> String {
     let mut shown = text.chars().filter(|c| !c.is_control());
     let mut out: String = shown.by_ref().take(max).collect();
     if shown.next().is_some() {

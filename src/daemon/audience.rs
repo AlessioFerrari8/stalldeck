@@ -4,6 +4,7 @@ use super::client::Client;
 use crate::hub::{Hub, HubEvent};
 use crate::proto::{DaemonMsg, DaemonOpts, LogEntryView, PaneId, PaneMeta, StatsView, UiState};
 use chrono::Utc;
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 /// The clients that are attached, and the whole states as they were last sent.
@@ -15,6 +16,11 @@ use std::sync::{Arc, Weak};
 /// with what was sent would not tell it when such a state goes back to the older one.
 pub struct Audience {
     members: Vec<Member>,
+    /// Every client that attached and whose thread has not let go of it yet: one that is not told
+    /// anything any more may still have a request that is being carried out.
+    attached: HashSet<u64>,
+    /// Whether any client has ever attached.
+    had_client: bool,
     /// The view the next client starts from: the last one any client reported, or a layout brought.
     ui: UiState,
     panes: Arc<DaemonMsg>,
@@ -40,6 +46,8 @@ impl Audience {
         hub.take_events();
         Audience {
             members: Vec::new(),
+            attached: HashSet::new(),
+            had_client: false,
             ui: UiState {
                 focus: hub.panes.first().map(|p| p.id),
                 grid: false,
@@ -56,6 +64,7 @@ impl Audience {
     pub fn join(&mut self, hub: &mut Hub, client: &Arc<Client>, opts: &DaemonOpts) {
         // What a thread that panicked had left to tell is in the log by now, and no news to this one.
         self.tell(hub);
+        self.count_history(hub);
         let attached = DaemonMsg::Attached {
             ui: self.ui,
             log: hub.log.iter().map(LogEntryView::from).collect(),
@@ -71,6 +80,20 @@ impl Audience {
             client: client.clone(),
             ui: None,
         });
+        self.attached.insert(client.id);
+        self.had_client = true;
+    }
+
+    /// Has the panes that are sent to the next client say how much history there is by now. The others
+    /// are not told, as that comes with the frames, but one that only lists the panes gets none.
+    fn count_history(&mut self, hub: &mut Hub) {
+        let mut told = self.told_panes().to_vec();
+        for state in hub.pane_states() {
+            if let Some(pane) = told.iter_mut().find(|p| p.id == state.id) {
+                pane.history = PaneMeta::from(&state).history;
+            }
+        }
+        self.panes = Arc::new(DaemonMsg::Panes(told));
     }
 
     /// The panes as every client has them by now, but for how much history each has.
@@ -92,8 +115,19 @@ impl Audience {
         member.map(|m| m.client.clone())
     }
 
+    /// The thread that served `client` is done with it, whether it ever attached or not.
     pub fn leave(&mut self, client: u64) {
         self.members.retain(|m| m.client.id != client);
+        self.attached.remove(&client);
+    }
+
+    /// How many clients are attached.
+    pub fn clients(&self) -> usize {
+        self.attached.len()
+    }
+
+    pub fn had_client(&self) -> bool {
+        self.had_client
     }
 
     /// Tells every client what happened in the Hub since the last time.

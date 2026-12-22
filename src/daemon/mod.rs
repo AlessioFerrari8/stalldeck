@@ -37,15 +37,21 @@
 //! No thread writes to a client, starts or ends a program or touches a file while it holds any of
 //! them. Every lock is recovered after a panic but an emulator's, which is given up with its pane.
 //!
-//! **The end** begins with [`Shared::begin_end`] on any thread, and is carried out by the one that
-//! is in [`Daemon::wait`]. That one starts a thread which waits for `stats`, so that all can be
-//! waited for with one limit, and then one for each pane that is left, to end its program.
+//! **The end** begins with [`Shared::begin_end`] on any thread, or by itself when a client leaves a
+//! daemon without panes ([`Shared::leave_if_empty`]), and is carried out by the thread that is in
+//! [`Daemon::wait`]. That one starts a thread which waits for `stats`, so that all can be waited for
+//! with one limit, and then one for each pane that is left, to end its program.
+//!
+//! **The process** around it is in [`process`]: the lock that makes it the only one, what it is
+//! started with, and its [`log`].
 
 mod audience;
 mod client;
 mod conn;
 mod keeper;
+pub mod log;
 mod outbox;
+pub mod process;
 mod reaper;
 mod report;
 mod requests;
@@ -95,6 +101,8 @@ pub struct Deadlines {
     pub bye: Duration,
     /// At the end, for the threads, before they are left behind. Longer than `bye`.
     pub threads: Duration,
+    /// For the client that started it to attach, before others that come and go make it leave.
+    pub first_client: Duration,
 }
 
 impl Default for Deadlines {
@@ -103,6 +111,7 @@ impl Default for Deadlines {
             hello: Duration::from_secs(5),
             bye: Duration::from_millis(300),
             threads: Duration::from_secs(1),
+            first_client: Duration::from_secs(10),
         }
     }
 }
@@ -127,6 +136,7 @@ impl Daemon {
             reaper: Arc::new(Reaper::new(config.reports.clone())),
             threads: Arc::default(),
             opts: config.opts,
+            started: Instant::now(),
             deadlines: config.deadlines,
             socket: config.socket,
             reports: config.reports,
@@ -189,6 +199,7 @@ struct Shared {
     reaper: Arc<Reaper>,
     threads: Arc<Threads>,
     opts: DaemonOpts,
+    started: Instant,
     deadlines: Deadlines,
     socket: PathBuf,
     reports: Sender<Report>,
@@ -226,6 +237,25 @@ impl Shared {
         self.end.count() > 0
     }
 
+    /// Begins the end if nothing is left to stay for, to be asked with the Hub locked when a client has
+    /// left: a pane is closed only by one that is attached, so nothing else leaves a daemon empty. A
+    /// client that attaches does so under the same lock: it is counted here, or finds that the end has
+    /// begun. Returns whether it has just begun, and then `wake_for_the_end` is to follow.
+    fn leave_if_empty(&self, hub: &Hub, audience: &Audience) -> bool {
+        let leaves = !self.is_ending()
+            && is_over(
+                hub.panes.len(),
+                audience.clients(),
+                audience.had_client(),
+                self.started.elapsed(),
+                self.deadlines.first_client,
+            );
+        if leaves {
+            self.end.raise();
+        }
+        leaves
+    }
+
     /// Begins the end, unless it has begun: no client is taken any more, those there are get `Bye`
     /// with `reason` as their last message, and every thread is woken to find out. Returns at once.
     fn begin_end(&self, reason: &str) {
@@ -237,18 +267,23 @@ impl Shared {
             }
             first
         });
-        if !first {
-            return;
+        if first {
+            self.wake_for_the_end();
         }
+    }
+
+    /// Has every thread find out that the end has begun.
+    fn wake_for_the_end(&self) {
         self.wake.raise();
         self.reaper.end(Instant::now() + self.deadlines.bye);
-        // Nothing else ends a blocked `accept`. If it fails there is no socket any more, and the
-        // thread is one of those left behind.
+        // Nothing else ends a blocked `accept`. If it fails, because the socket is gone or there is no
+        // file descriptor to be had, the thread is one of those left behind, and the socket that may
+        // still be there is removed by the process.
         let _ = Conn::connect(&self.socket);
     }
 
-    /// Waits for what `begin_end` began, then ends the programs. A request that was being carried out
-    /// may still have opened a pane, so they go after the threads.
+    /// Waits for what `begin_end` began, then ends the programs. No pane goes in once the end has
+    /// begun, so those are all there are.
     fn finish(&self) {
         let stats = self.with_hub(|hub, _| hub.end_stats());
         if let Some(stats) = stats {
@@ -269,5 +304,14 @@ impl Shared {
                 let _ = thread::Builder::new().spawn_scoped(scope, move || drop(pane));
             }
         });
+        self.report(Report::Ended);
     }
+}
+
+/// Whether a daemon ends when a client has just left it with `panes` and `clients` (spec §4.3, with no
+/// time to linger). A pane whose program has exited counts, since what it shows can still be read. Until
+/// a first client has attached, only a daemon that has waited `first_client` for it ends: before that the
+/// one that started it may still be on its way.
+fn is_over(panes: usize, clients: usize, had_client: bool, since_start: Duration, first_client: Duration) -> bool {
+    panes == 0 && clients == 0 && (had_client || since_start >= first_client)
 }

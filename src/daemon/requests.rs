@@ -22,6 +22,9 @@ use std::thread;
 const ARGS_MAX: usize = 1000;
 const ARGS_BYTES_MAX: usize = 128 << 10;
 
+/// What a client is answered whose pane comes too late.
+const ENDING: &str = "the daemon is ending";
+
 /// The size a client asks for, within what a pane can have.
 fn clamp((rows, cols): (u16, u16)) -> (u16, u16) {
     (rows.clamp(2, 1000), cols.clamp(2, 1000))
@@ -178,9 +181,18 @@ impl Shared {
 
     /// The slow step of a start and then the last one. By the time it returns every client has been
     /// told of the pane, so an answer that names it comes after the list that has it.
+    ///
+    /// Once the end has begun no pane goes in: the panes are ended only once, and one that came after
+    /// that would have a program nobody ends. It is ended here, when it is dropped.
     fn start(&self, launch: Launch) -> Result<PaneId> {
-        let started = launch.spawn();
-        let (id, left_over) = self.with_hub(|hub, _| hub.insert(started));
+        let mut started = Some(launch.spawn());
+        let inserted = self.with_hub(|hub, _| {
+            let in_time = started.take_if(|_| !self.is_ending());
+            in_time.map(|started| hub.insert(started))
+        });
+        let Some((id, left_over)) = inserted else {
+            bail!(ENDING);
+        };
         drop(left_over);
         id
     }
@@ -224,7 +236,7 @@ impl Shared {
         let mut focus = None;
         for (at, saved) in layout.panes.iter().enumerate() {
             if self.is_ending() {
-                bail!("the daemon is ending");
+                bail!(ENDING);
             }
             match self.start_saved(name, saved, resume, size) {
                 Ok(id) if at <= layout.focus || focus.is_none() => focus = Some(id),

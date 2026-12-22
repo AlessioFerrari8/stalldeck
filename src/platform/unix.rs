@@ -12,6 +12,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -147,15 +148,44 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     check_private_dir(path, my_euid())
 }
 
-/// The checks of [`ensure_private_dir`], without creating anything.
+/// The checks of [`ensure_private_dir`], without creating anything: `NotFound` when nothing is there.
+pub fn is_private_dir(path: &Path) -> io::Result<()> {
+    check_private_dir(path, my_euid())
+}
+
+/// Checks a directory of the user's own choice for the daemon's socket: nobody else may be able to put
+/// another one in its place. Its mode is left as it is. Every refusal names the path.
+pub fn is_safe_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // Through a symlink, which is the user's too.
+    let meta = std::fs::metadata(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    if !meta.is_dir() {
+        return refuse(path, "it is not a directory");
+    }
+    if others_can_swap(meta.mode(), meta.uid(), my_euid()) {
+        return refuse(path, "another user could put a socket of their own there");
+    }
+    Ok(())
+}
+
+/// Whether somebody else than `me` and root can replace a file of mine in a directory of `owner` with
+/// this mode. Where many can write, the sticky bit keeps each to their own files, but not the owner.
+fn others_can_swap(mode: u32, owner: u32, me: u32) -> bool {
+    let writable = mode & 0o022 != 0;
+    let sticky = mode & 0o1000 != 0;
+    (writable && !sticky) || (owner != me && owner != 0)
+}
+
+fn refuse(path: &Path, why: impl std::fmt::Display) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("refusing {}: {why}", path.display()),
+    ))
+}
+
 fn check_private_dir(path: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let refuse = |why: String| {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing {}: {why}", path.display()),
-        ))
-    };
+    let refuse = |why: String| refuse(path, why);
     let meta =
         std::fs::symlink_metadata(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink() {
@@ -395,6 +425,64 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Opens the private file `path` for more to be written at its end, whoever else writes to it, and
+/// makes it with [`create_private_file`] when it is absent. A symlink at it is not followed, and
+/// anything but a regular file is refused.
+pub fn append_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match create_private_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        // Opened again below, since this handle writes where it is and not at the end.
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // One that was there may have been opened up since.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Opens a file that is only ever locked, and makes it when it is absent (`0600`). A symlink at it is
+/// not followed: it may be in a directory where others can make files.
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display())))
+}
+
+/// Starts `command` as a program that outlives this one and its terminal: at the head of a session of
+/// its own, so that no hang-up and no Ctrl-C of the terminal reaches it, and with nothing to read from
+/// or to write to.
+pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    let lead_a_session = || {
+        // SAFETY: `setsid` takes nothing, and may be called between `fork` and `exec`.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: the closure makes one system call, allocates nothing and takes no lock.
+    unsafe { command.pre_exec(lead_a_session) };
+    command.spawn()
+}
+
+/// Has a program that helps out behind the scenes open no window. Here none does.
+pub fn quiet(_command: &mut Command) {}
+
 /// The bytes of `path` when it is a regular file of at most `cap` bytes, else `None`: a
 /// symlink, a FIFO, a device or a larger file count as absent. It is opened without following
 /// a symlink and without blocking, and read through a cap, so a file swapped after the check
@@ -604,6 +692,99 @@ mod tests {
         let err = create_private_file(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_private_file_is_added_to_at_its_end() {
+        let dir = crate::platform::testing::TempDir::new("append");
+        let path = dir.path().join("f");
+        let mut one = append_private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), Some(0o600));
+        super::testing::set_mode(&path, 0o644).unwrap();
+        let mut two = append_private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), Some(0o600));
+        one.write_all(b"a").unwrap();
+        two.write_all(b"b").unwrap();
+        one.write_all(b"c").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let pipe = dir.path().join("pipe");
+        super::testing::fifo(&pipe).unwrap();
+        for other in [link, pipe, dir.path().to_path_buf()] {
+            assert!(append_private_file(&other).is_err(), "{}", other.display());
+        }
+    }
+
+    #[test]
+    fn a_lock_file_is_private_and_no_symlink() {
+        let dir = crate::platform::testing::TempDir::new("lock-file");
+        let path = dir.path().join("f");
+        drop(open_lock_file(&path).unwrap());
+        assert_eq!(mode_of(&path), Some(0o600));
+        std::fs::write(&path, "kept").unwrap();
+        drop(open_lock_file(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
+        let refused = open_lock_file(&link).unwrap_err().to_string();
+        assert!(refused.contains(&link.display().to_string()), "{refused}");
+        assert!(!dir.path().join("elsewhere").exists());
+    }
+
+    /// Ended and reaped when the test is over, also by a panic.
+    struct Ended(Child);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_detached_child_leads_its_own_session() {
+        let mut sleep = Command::new("sleep");
+        let child = Ended(spawn_detached(sleep.arg("30")).unwrap());
+        let pid = libc::pid_t::try_from(child.0.id()).unwrap();
+        // SAFETY: `getsid` only reads, whatever number it is given.
+        let session = |pid| unsafe { libc::getsid(pid) };
+        assert_eq!(session(pid), pid);
+        assert_ne!(session(0), pid);
+    }
+
+    #[test]
+    fn a_directory_where_others_can_swap_a_socket_is_refused() {
+        let (me, other) = (1000, 1001);
+        for (mode, owner, swaps) in [
+            (0o700, me, false),
+            (0o755, me, false),
+            (0o775, me, true),
+            (0o777, me, true),
+            (0o702, me, true),
+            (0o1777, me, false),
+            (0o1777, 0, false),
+            (0o755, 0, false),
+            (0o777, 0, true),
+            // Its owner can do anything there.
+            (0o1777, other, true),
+            (0o755, other, true),
+        ] {
+            assert_eq!(others_can_swap(mode, owner, me), swaps, "{mode:o} of {owner}");
+        }
+        let dir = crate::platform::testing::TempDir::new("safe-dir");
+        super::testing::set_mode(dir.path(), 0o755).unwrap();
+        is_safe_dir(dir.path()).unwrap();
+        assert_eq!(mode_of(dir.path()), Some(0o755), "it is left as it is");
+        super::testing::set_mode(dir.path(), 0o777).unwrap();
+        let refused = is_safe_dir(dir.path()).unwrap_err();
+        assert!(
+            refused.to_string().contains(&dir.path().display().to_string()),
+            "{refused}"
+        );
+        let gone = is_safe_dir(&dir.path().join("gone")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        assert!(gone.to_string().contains("gone"), "{gone}");
     }
 
     #[test]

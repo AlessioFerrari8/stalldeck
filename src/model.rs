@@ -8,6 +8,7 @@ use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use unicode_width::UnicodeWidthStr;
 
 /// Working with nothing written to the transcript for this long reads as quiet.
 pub const QUIET_AFTER_SECS: u64 = 5 * 60;
@@ -263,6 +264,23 @@ pub fn model(m: Option<&str>) -> String {
     m.strip_suffix("-preview").unwrap_or(m).to_string()
 }
 
+/// Rows as aligned lines, two spaces between the columns. Those named in `right` are aligned there.
+pub fn table<const N: usize>(rows: &[[String; N]], right: &[usize]) -> Vec<String> {
+    let widths: [usize; N] = std::array::from_fn(|c| rows.iter().map(|r| r[c].width()).max().unwrap_or(0));
+    let line = |row: &[String; N]| {
+        let cells = row.iter().zip(widths).enumerate().map(|(c, (text, width))| {
+            let blank = " ".repeat(width - text.width());
+            if right.contains(&c) {
+                blank + text
+            } else {
+                format!("{text}{blank}")
+            }
+        });
+        cells.collect::<Vec<_>>().join("  ").trim_end().to_string()
+    };
+    rows.iter().map(line).collect()
+}
+
 /// Text for the NEEDS YOU panel and the detail header.
 pub fn status_detail(status: &Status, now: DateTime<Utc>) -> String {
     match status {
@@ -292,6 +310,14 @@ pub fn status_detail(status: &Status, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_is_aligned() {
+        let row = |cells: [&str; 3]| cells.map(String::from);
+        let rows = [row(["a", "1", ""]), row(["数", "234", "x"]), row(["bcd", "", "yz"])];
+        assert_eq!(table(&rows, &[1]), ["a      1", "数   234  x", "bcd       yz"]);
+        assert!(table::<3>(&[], &[]).is_empty());
+    }
 
     fn utc(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()

@@ -1,0 +1,187 @@
+//! The process around a [`Daemon`]: `stalldeck __daemon`, which a client starts (see
+//! [`crate::runtime::autostart`]).
+//!
+//! It is the only one at its place, by a lock it holds until the system takes it back at the exit. Two
+//! things rely on that. It removes a socket that a daemon which died left behind, and on its way out its
+//! own, should the thread that does so be one of those left behind. And such a thread can do no harm to
+//! the next daemon: that one cannot start before this process, and all its threads with it, is gone.
+//!
+//! It stays in the folder it was started in, as a relative `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+//! `STALLDECK_LIMITS_DIR` counts from there for as long as it runs.
+
+use super::log::{Event, Log};
+use super::report::Report;
+use super::{Config, Daemon, Deadlines};
+use crate::hub::Hub;
+use crate::layout;
+use crate::limits::launch::TapSetup;
+use crate::platform;
+use crate::proto::DaemonOpts;
+use crate::pty::DEFAULT_HISTORY;
+use crate::runtime::{self, LEAVING, Place, looked_in};
+use crate::stats::{self, Options};
+use crate::wake::Wake;
+use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::thread;
+use std::time::Duration;
+
+/// How long the last lines of the log are waited for: a disk that does not answer holds up no exit.
+const LOG_WITHIN: Duration = Duration::from_secs(1);
+
+/// The flags a daemon is started with, by a client that was given them.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct Flags {
+    /// Refresh interval of the stats in milliseconds.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(200..))]
+    pub interval: u64,
+    /// Lines of scrollback each pane keeps, from 100 to 100000. A full history of 5000 lines at
+    /// 200 columns takes about 24 MB per pane.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_HISTORY,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(100..=100_000)
+    )]
+    pub history: usize,
+    /// Do not send desktop notifications.
+    #[arg(long)]
+    pub no_notify: bool,
+    /// Read agent data from this directory instead of $HOME.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    /// The daemon's socket, in place of the one in the runtime directory. STALLDECK_SOCKET does the
+    /// same.
+    #[arg(long, value_name = "PATH", global = true)]
+    pub socket: Option<PathBuf>,
+}
+
+impl Flags {
+    /// The command line, after the program, of a daemon with these flags that listens at `socket`,
+    /// started by a client in the folder `cwd`. Every flag is spelled out, so that the daemon has no
+    /// defaults of its own.
+    pub fn daemon_args(&self, socket: &Path, cwd: &Path) -> Vec<OsString> {
+        // One word each: a path may begin with a dash.
+        let flag = |name: &str, value: OsString| {
+            let mut arg = OsString::from(format!("--{name}="));
+            arg.push(value);
+            arg
+        };
+        let mut args = vec![
+            "__daemon".into(),
+            flag("socket", socket.into()),
+            flag("interval", self.interval.to_string().into()),
+            flag("history", self.history.to_string().into()),
+        ];
+        if self.no_notify {
+            args.push("--no-notify".into());
+        }
+        if let Some(home) = &self.home {
+            // Clients in other folders are told of it.
+            args.push(flag("home", cwd.join(home).into()));
+        }
+        args
+    }
+}
+
+/// Runs a daemon until it ends, which is until the process is to end: threads can be left behind, and
+/// the lock is still held.
+pub fn run(flags: &Flags) -> Result<()> {
+    let log = Arc::new(Log::open(platform::state_dir(&platform::process_env).as_deref()));
+    let ran = serve(flags, &log);
+    if let Err(e) = &ran {
+        let cause = e.chain().find_map(|e| e.downcast_ref::<io::Error>());
+        log.note(Event::NotStarted(cause.map_or(ErrorKind::Other, io::Error::kind)));
+    }
+    ran
+}
+
+fn serve(flags: &Flags, log: &Arc<Log>) -> Result<()> {
+    let place = Place::find(&platform::process_env, flags.socket.as_deref())?;
+    place.prepare()?;
+    let alone = runtime::lock(&place.pid_file(), LEAVING)?.ok_or_else(|| taken(&place))?;
+    remove_leftover(&place)?;
+
+    let hook = log.clone();
+    std::panic::set_hook(Box::new(move |info| hook.note(Event::Panicked(info.into()))));
+    let (reports, told) = channel();
+    let (done, written) = channel::<()>();
+    let follower = log.clone();
+    thread::Builder::new()
+        .name("log".into())
+        .spawn(move || {
+            follower.follow(&told);
+            drop(done);
+        })
+        .context("cannot start the log's thread")?;
+    let daemon = Daemon::start(config(flags, &place, reports))?;
+    log.note(Event::Started);
+    // What the log makes of a panic can be seen only with a real one.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("STALLDECK_TEST_PANIC").is_some() {
+        let _ = thread::Builder::new()
+            .name("test".into())
+            .spawn(|| panic!("the text of a pane"));
+    }
+    daemon.wait();
+
+    // Mostly it is gone. The accept thread could not be woken to remove it if there was no file
+    // descriptor left to connect with.
+    let _ = std::fs::remove_file(place.socket());
+    let _ = written.recv_timeout(LOG_WITHIN);
+    std::mem::forget(alone);
+    Ok(())
+}
+
+fn taken(place: &Place) -> io::Error {
+    let text = format!("a daemon is running already ({})", looked_in(place.socket()));
+    io::Error::new(ErrorKind::AddrInUse, text)
+}
+
+/// Removes the socket of a daemon that is no more. To be called with the lock held. Should anybody
+/// answer there all the same, a daemon whose lock file was deleted, it stays.
+fn remove_leftover(place: &Place) -> Result<()> {
+    if place.connect()?.is_some() {
+        return Err(taken(place).into());
+    }
+    match std::fs::remove_file(place.socket()) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot remove the old socket {}", place.socket().display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
+    let wake = Arc::new(Wake::default());
+    let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
+    let options = Options {
+        home: flags.home.clone(),
+        desktop: !flags.no_notify,
+        interval: Duration::from_millis(flags.interval),
+        limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
+    };
+    let mut hub = Hub::new(stats::start(options, wake.clone()), wake);
+    hub.history = flags.history;
+    hub.layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
+    hub.tap = tap;
+    for note in notes {
+        hub.limits_note(note);
+    }
+    Config {
+        socket: place.socket().to_path_buf(),
+        hub,
+        opts: DaemonOpts {
+            home: flags.home.as_ref().map(|home| home.to_string_lossy().into_owned()),
+            interval_ms: flags.interval,
+            history: u32::try_from(flags.history).unwrap_or(u32::MAX),
+            notify: !flags.no_notify,
+        },
+        deadlines: Deadlines::default(),
+        reports,
+    }
+}

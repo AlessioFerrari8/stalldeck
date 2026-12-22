@@ -1,23 +1,30 @@
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Offset, Utc};
-use clap::{ArgGroup, Parser};
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
+use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
     MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use stalldeck::app::{Action, Deck, Prefix};
+use stalldeck::ctl;
+use stalldeck::daemon::process::{self, Flags};
 use stalldeck::hub::{LogLevel, clean_name};
 use stalldeck::layout::{self, Layout};
 use stalldeck::limits::launch::TapSetup;
 use stalldeck::platform::{self, Tty, TtyWatch};
-use stalldeck::pty::{DEFAULT_HISTORY, Kind};
+use stalldeck::pty::Kind;
+use stalldeck::runtime::Place;
 use stalldeck::stats::{self, Options};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
 use stalldeck::wake::Wake;
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +34,8 @@ use std::time::{Duration, Instant};
 #[command(version, about)]
 #[command(group(ArgGroup::new("saved").args(["layout", "last"])))]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`, each optionally
     /// followed by `=name` (`claude:~/api=review`). The directory defaults to the current one.
     /// With a layout, these open after its panes.
@@ -44,33 +53,73 @@ struct Args {
     /// Key that starts a deck command (Ctrl-] by default), like `ctrl-b`.
     #[arg(long, default_value = "ctrl-]")]
     prefix: String,
-    /// Refresh interval of the stats in milliseconds.
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(200..))]
-    interval: u64,
-    /// Lines of scrollback each pane keeps, from 100 to 100000. A full history of 5000 lines at
-    /// 200 columns takes about 24 MB per pane.
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = DEFAULT_HISTORY,
-        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(100..=100_000)
-    )]
-    history: usize,
-    /// Do not send desktop notifications.
-    #[arg(long)]
-    no_notify: bool,
+    #[command(flatten)]
+    start: Flags,
     /// Do not ring the terminal bell on alerts.
     #[arg(long)]
     no_bell: bool,
-    /// Read agent data from this directory instead of $HOME.
-    #[arg(long)]
-    home: Option<PathBuf>,
+    /// Print what each session cost when the deck ends.
+    // Hidden, since for now the deck does that in any case.
+    #[arg(long, hide = true)]
+    #[expect(dead_code, reason = "read once the deck is a client that can also just detach")]
+    summary: bool,
     /// Colour theme. NO_COLOR, when set, forces mono.
     #[arg(long, value_enum, env = "STALLDECK_THEME", default_value = "ember")]
     theme: Palette,
     /// Colours the terminal can show. Detected from $COLORTERM and $TERM when left out.
     #[arg(long, value_enum)]
     color: Option<DepthArg>,
+}
+
+/// What is not a deck. The name of a pane's kind is never one of these.
+#[derive(Subcommand, Debug, PartialEq)]
+enum Command {
+    /// Attach to the running daemon.
+    // Hidden, since it does nothing yet but say so.
+    #[command(hide = true)]
+    Attach,
+    /// List the panes of the running daemon.
+    Ls,
+    /// End the running daemon and the programs in its panes.
+    KillServer {
+        /// Do not ask when programs are still running.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The daemon itself, which a client starts.
+    #[command(name = "__daemon", hide = true)]
+    Daemon(Flags),
+}
+
+/// The command line. A flag of the deck beside a subcommand is a mistake that is not passed over: only
+/// `--socket` means something to both.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Error> {
+    let mut command = Args::command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    if let Some(subcommand) = matches.subcommand_name() {
+        let typed = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+        let stray = command
+            .get_arguments()
+            .find(|a| a.get_id() != "socket" && typed(a.get_id().as_str()));
+        if let Some(stray) = stray {
+            let text = format!("`{stray}` cannot be used with `{subcommand}`");
+            return Err(command.error(ErrorKind::ArgumentConflict, text));
+        }
+    }
+    Args::from_arg_matches(&matches)
+}
+
+/// Runs a subcommand. The exit code is 0 when it has done what it was asked for, and 1 when not.
+fn run_command(command: &Command, socket: Option<&Path>) -> Result<ExitCode> {
+    let place = || Place::find(&platform::process_env, socket);
+    let out = &mut std::io::stdout();
+    let done = match command {
+        Command::Attach => bail!("this stalldeck cannot attach to a daemon yet: `stalldeck ls` lists its panes"),
+        Command::Ls => ctl::ls(&place()?, out).map(|()| true),
+        Command::KillServer { yes } => ctl::kill_server(&place()?, *yes, &mut std::io::stdin().lock(), out),
+        Command::Daemon(flags) => process::run(flags).map(|()| true),
+    };
+    done.map(|done| if done { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -201,12 +250,16 @@ fn statusline(dir: Option<PathBuf>) -> ! {
     std::process::exit(0)
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let mut raw = std::env::args_os().skip(1);
     if raw.next().is_some_and(|a| a == "__statusline") {
         statusline(raw.next().map(PathBuf::from));
     }
-    let args = Args::parse();
+    let args = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    if let Some(command) = &args.command {
+        return run_command(command, args.start.socket.as_deref());
+    }
+    let start = &args.start;
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
@@ -231,19 +284,19 @@ fn main() -> Result<()> {
     let wake = Arc::new(Wake::default());
     // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5), and the
     // stats thread reads what the tap writes.
-    let (tap, notes) = TapSetup::from_env(args.home.as_deref());
+    let (tap, notes) = TapSetup::from_env(start.home.as_deref());
     let stats = stats::start(
         Options {
-            home: args.home.clone(),
-            desktop: !args.no_notify,
-            interval: Duration::from_millis(args.interval),
+            home: start.home.clone(),
+            desktop: !start.no_notify,
+            interval: Duration::from_millis(start.interval),
             limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
         },
         wake.clone(),
     );
     let mut deck = Deck::new(prefix, stats, wake.clone(), cwd);
     deck.bell = !args.no_bell;
-    deck.hub.history = args.history;
+    deck.hub.history = start.history;
     deck.hub.layouts_dir = layouts_dir;
     deck.hub.tap = tap;
     for note in notes {
@@ -311,15 +364,8 @@ fn main() -> Result<()> {
         let _ = writeln!(std::io::stderr(), "stalldeck: a thread panicked: {late}");
     }
     // What the run cost, once the screen is back: also after a signal, which ends `run` too.
-    // `writeln!`, not `println!`: with the terminal gone the write fails, and that is fine.
-    let summary = deck.hub.summary();
-    if !summary.is_empty() {
-        let mut out = std::io::stdout();
-        let _ = writeln!(out, "stalldeck · cost by session (API-equivalent)");
-        for line in summary {
-            let _ = writeln!(out, "  {line}");
-        }
-    }
+    // With the terminal gone the write fails, and that is fine.
+    let _ = ctl::write_summary(&mut std::io::stdout(), &deck.hub.summary());
     // What was open, for `--last`. Only after a normal end (a signal is one too: `run` returns
     // for it), never from the signal handler itself, and never an empty deck over a real one.
     if result.is_ok()
@@ -329,7 +375,7 @@ fn main() -> Result<()> {
         // Not `eprintln!`: after a hang-up stderr is the terminal that went away.
         let _ = writeln!(std::io::stderr(), "stalldeck: could not save the layout: {e:#}");
     }
-    result
+    result.map(|()| ExitCode::SUCCESS)
 }
 
 /// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
@@ -440,7 +486,6 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn late_panics_are_capped_and_counted() {
@@ -527,7 +572,7 @@ mod tests {
 
     #[test]
     fn history_flag_bounds() {
-        let history = |extra: &[&str]| Args::try_parse_from([&["stalldeck"], extra].concat()).map(|a| a.history);
+        let history = |extra: &[&str]| Args::try_parse_from([&["stalldeck"], extra].concat()).map(|a| a.start.history);
         assert_eq!(history(&[]).unwrap(), 5000);
         assert_eq!(history(&["--history", "100"]).unwrap(), 100);
         assert_eq!(history(&["--history", "100000"]).unwrap(), 100_000);
@@ -535,6 +580,140 @@ mod tests {
         assert!(history(&["--history", "100001"]).is_err());
         assert!(history(&["--history", "-1"]).is_err());
         assert!(history(&["--history", "lots"]).is_err());
+    }
+
+    fn parse(args: &[&str]) -> Result<Args, ErrorKind> {
+        let args = ["stalldeck"].iter().chain(args).map(OsString::from);
+        parse_args(args).map_err(|e| e.kind())
+    }
+
+    #[test]
+    fn subcommands_parse() {
+        let command = |args: &[&str]| parse(args).unwrap().command;
+        assert_eq!(command(&[]), None);
+        assert_eq!(command(&["attach"]), Some(Command::Attach));
+        assert_eq!(command(&["ls"]), Some(Command::Ls));
+        assert_eq!(command(&["kill-server"]), Some(Command::KillServer { yes: false }));
+        assert_eq!(
+            command(&["kill-server", "--yes"]),
+            Some(Command::KillServer { yes: true })
+        );
+        let flags = "--home /h --interval 300 --history 700 --no-notify --socket /s";
+        let line: Vec<&str> = ["__daemon"].into_iter().chain(flags.split(' ')).collect();
+        let expected = Flags {
+            interval: 300,
+            history: 700,
+            no_notify: true,
+            home: Some("/h".into()),
+            socket: Some("/s".into()),
+        };
+        assert_eq!(command(&line), Some(Command::Daemon(expected.clone())));
+        // The same flags for the deck, which starts the daemon with them.
+        assert_eq!(parse(&line[1..]).unwrap().start, expected);
+        // One that both sides need can stand on either.
+        for line in [["--socket", "/s", "ls"], ["ls", "--socket", "/s"]] {
+            let args = parse(&line).unwrap();
+            assert_eq!(args.command, Some(Command::Ls));
+            assert_eq!(args.start.socket.as_deref(), Some(Path::new("/s")), "{line:?}");
+        }
+        assert!(parse(&["--summary"]).unwrap().command.is_none());
+
+        // What v2 takes is taken as it was.
+        let cwd = Path::new("/work");
+        let kinds = Kind::ALL.map(Kind::label).into_iter().chain(["c", "g", "x", "sh", "s"]);
+        for kind in kinds {
+            let args = parse(&[kind, "--no-bell", "shell:/a=ls"]).unwrap();
+            assert_eq!(args.command, None, "{kind}");
+            assert_eq!(args.specs, [kind, "shell:/a=ls"]);
+            assert!(args.specs.iter().all(|s| parse_spec(s, cwd).is_ok()), "{kind}");
+        }
+        let v2 =
+            "--prefix ctrl-b --theme mono --color 16 --no-bell --no-notify --interval 200 --home /h -l work --resume";
+        assert!(parse(&v2.split(' ').collect::<Vec<_>>()).is_ok());
+
+        // Nothing that was typed is passed over.
+        for stray in [
+            vec!["--last", "kill-server"],
+            vec!["--no-bell", "ls"],
+            vec!["--home", "/h", "ls"],
+        ] {
+            assert_eq!(parse(&stray).err(), Some(ErrorKind::ArgumentConflict), "{stray:?}");
+        }
+        assert_eq!(parse(&["ls", "shell"]).err(), Some(ErrorKind::UnknownArgument));
+        let after_a_pane = parse(&["shell", "ls"]).unwrap();
+        assert!(after_a_pane.command.is_none() && parse_spec(&after_a_pane.specs[1], cwd).is_err());
+    }
+
+    #[test]
+    fn hidden_subcommands_are_not_in_the_help() {
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("kill-server") && help.contains("  ls "), "{help}");
+        assert!(!help.contains("__daemon") && !help.contains("attach"), "{help}");
+    }
+
+    #[test]
+    fn daemon_args_carry_the_start_up_flags() {
+        let line = |args: &[&str]| {
+            let args = parse(args).unwrap();
+            args.start.daemon_args(Path::new("/run/sock"), Path::new("/work"))
+        };
+        let client_only = [
+            "--no-bell",
+            "--summary",
+            "--prefix",
+            "ctrl-b",
+            "--theme",
+            "mono",
+            "--color",
+            "256",
+            "shell",
+        ];
+        let started = [
+            "--interval",
+            "300",
+            "--history",
+            "700",
+            "--no-notify",
+            "--home",
+            "-h/rel",
+        ];
+        // `=`, since the folder begins with a dash.
+        let typed: Vec<String> = client_only
+            .iter()
+            .map(|a| a.to_string())
+            .chain(started[..5].iter().map(|a| a.to_string()))
+            .chain([format!("{}={}", started[5], started[6])])
+            .collect();
+        let typed: Vec<&str> = typed.iter().map(String::as_str).collect();
+        let args = line(&typed);
+        assert_eq!(
+            args,
+            [
+                "__daemon",
+                "--socket=/run/sock",
+                "--interval=300",
+                "--history=700",
+                "--no-notify",
+                "--home=/work/-h/rel",
+            ]
+        );
+        // The daemon reads what was meant.
+        let daemon = parse_args(["stalldeck".into()].into_iter().chain(args))
+            .unwrap()
+            .command;
+        let expected = Flags {
+            interval: 300,
+            history: 700,
+            no_notify: true,
+            home: Some("/work/-h/rel".into()),
+            socket: Some("/run/sock".into()),
+        };
+        assert_eq!(daemon, Some(Command::Daemon(expected)));
+        // What nobody typed is told to the daemon all the same, but for what is off.
+        assert_eq!(
+            line(&["shell"]),
+            ["__daemon", "--socket=/run/sock", "--interval=1000", "--history=5000"]
+        );
     }
 
     #[test]

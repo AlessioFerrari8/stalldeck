@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod context;
+pub mod ctl;
 pub mod daemon;
 pub mod emu;
 pub mod frame;

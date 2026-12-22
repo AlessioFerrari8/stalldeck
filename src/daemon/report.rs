@@ -1,10 +1,11 @@
 //! What the daemon has to say about itself.
 
+use std::fmt;
 use std::io::ErrorKind;
 
 /// Something for the daemon's log (spec §4.1). It is made of fixed words and numbers alone, so that
 /// nothing a program printed, and nothing a client sent, can get into the log through it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Report {
     /// A thread panicked with the Hub locked, and the state was taken as it was left.
     LockRecovered,
@@ -19,10 +20,28 @@ pub enum Report {
     AcceptFailed(ErrorKind),
     /// Threads that had not ended when the daemon had, and were left behind.
     ThreadsLeft(usize),
+    /// The daemon has ended. The last report, but for those of threads that were left behind.
+    Ended,
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Report::LockRecovered => f.write_str("a thread panicked with the Hub locked, which goes on as it was left"),
+            Report::KeeperPanicked => f.write_str("a round of the keeper panicked"),
+            Report::ClientDropped { client, why } => write!(f, "client {client} was dropped: {why}"),
+            Report::MessageSkipped { client, message } => {
+                write!(f, "a message to client {client} was too large to be sent: {message}")
+            }
+            Report::AcceptFailed(kind) => write!(f, "no connection can be taken: {kind}"),
+            Report::ThreadsLeft(left) => write!(f, "threads left behind at the end: {left}"),
+            Report::Ended => f.write_str("the daemon has ended"),
+        }
+    }
 }
 
 /// Why the daemon closed a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Why {
     /// It is another user's.
     NotThisUser,
@@ -40,4 +59,19 @@ pub enum Why {
     Panicked,
     /// The system gave no thread to serve it with.
     NoThread,
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Why::NotThisUser => "it is another user's",
+            Why::TooManySilent => "too many others had not said who they are",
+            Why::Silent => "it did not say who it is",
+            Why::OtherProtocol => "it speaks another version of the protocol",
+            Why::BadMessage => "it sent something that is no message",
+            Why::TooSlow => "it did not read what it was sent",
+            Why::Panicked => "serving it panicked",
+            Why::NoThread => "there was no thread to serve it with",
+        })
+    }
 }
