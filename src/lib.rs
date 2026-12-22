@@ -25,4 +25,6 @@ pub mod screen;
 pub mod stats;
 pub mod transport;
 pub mod ui;
+#[cfg(stalltop)]
+pub mod usage;
 pub mod wake;

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 mod process;
 pub use process::*;
@@ -549,35 +549,10 @@ pub fn read_regular_capped_following(path: &Path, cap: u64) -> io::Result<Option
 
 fn read_capped(path: &Path, cap: u64, follow: bool) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let regular_within = |meta: &std::fs::Metadata| meta.file_type().is_file() && meta.len() <= cap;
-    let meta = if follow {
-        std::fs::metadata(path)
-    } else {
-        std::fs::symlink_metadata(path)
+    let Some(file) = open_checked(path, follow)? else {
+        return Ok(None);
     };
-    match meta {
-        Ok(meta) if regular_within(&meta) => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(if follow {
-            libc::O_NONBLOCK
-        } else {
-            libc::O_NOFOLLOW | libc::O_NONBLOCK
-        })
-        .open(path)
-    {
-        Ok(file) => file,
-        // Removed, or swapped for a symlink (`ELOOP`), since the check.
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    // Swapped for something else since the check: what was opened is what counts.
-    if !regular_within(&file.metadata()?) {
+    if file.metadata()?.len() > cap {
         return Ok(None);
     }
     let mut bytes = Vec::new();
@@ -587,37 +562,77 @@ fn read_capped(path: &Path, cap: u64, follow: bool) -> io::Result<Option<Vec<u8>
 }
 
 /// The last `cap` bytes of `path` when it is a regular file, else `None`: a symlink, a FIFO or
-/// a device count as absent. Opened without following a symlink and without blocking, the
-/// file type checked again on what was opened, and only the end read, so neither a swap nor
-/// a huge file can block or fill memory (spec §6.5.5, §6.5.12). The flag says the bytes start
-/// in the middle of the file, so their first line may be a fragment.
+/// a device count as absent. It is opened as [`open_regular`] does and only the end read, so
+/// neither a swap nor a huge file can block or fill memory (spec §6.5.5, §6.5.12). The flag says
+/// the bytes start in the middle of the file, so their first line may be a fragment.
 pub fn read_tail_capped(path: &Path, cap: u64) -> io::Result<Option<(Vec<u8>, bool)>> {
     use std::io::{Read, Seek, SeekFrom};
+    let Some(mut file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let from = file.metadata()?.len().saturating_sub(cap);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes)?;
+    Ok(Some((bytes, from > 0)))
+}
+
+/// `path` open for reading when it is a regular file, else `None`: a symlink, a FIFO or a device
+/// count as absent, and none of them can block. For a file that is read in pieces, from where its
+/// reader stopped; whoever wants all of a small one takes [`read_regular_capped`].
+pub fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    open_checked(path, false)
+}
+
+/// As [`open_regular`]; with `follow`, a symlink at `path` leads to the file it ends at.
+fn open_checked(path: &Path, follow: bool) -> io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::symlink_metadata(path) {
+    let meta = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    // Looked at first, since only opening some devices already does something.
+    match meta {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     }
-    let mut file = match std::fs::OpenOptions::new()
+    let no_follow = if follow { 0 } else { libc::O_NOFOLLOW };
+    let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(no_follow | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
+        // Removed, or swapped for a symlink (`ELOOP`), since the check.
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Ok(None);
+    // Swapped for something else since the check: what was opened is what counts.
+    Ok(file.metadata()?.file_type().is_file().then_some(file))
+}
+
+/// Which file this is, however much is added to it: another one put in its place, under the same
+/// name, is not equal to it. ([`SocketId`] also changes when a file is written to.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+    /// The number of an inode is given out again when its file is gone. `None` where the file
+    /// system does not keep the time.
+    created: Option<SystemTime>,
+}
+
+/// The identity of the file that `meta` describes.
+pub fn file_id(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    FileId {
+        device: meta.dev(),
+        inode: meta.ino(),
+        created: meta.created().ok(),
     }
-    let from = meta.len().saturating_sub(cap);
-    file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.take(cap).read_to_end(&mut bytes)?;
-    Ok(Some((bytes, from > 0)))
 }
 
 /// The system's side of `platform::testing`.
@@ -1332,6 +1347,52 @@ mod tests {
         assert_eq!(read_regular_capped(&dir.path().join("none"), 1 << 20).unwrap(), None);
         // So is a directory.
         assert_eq!(read_regular_capped(dir.path(), 1 << 20).unwrap(), None);
+    }
+
+    #[test]
+    fn open_regular_opens_a_file_and_refuses_all_else() {
+        let dir = crate::platform::testing::TempDir::new("or");
+        let [real, fifo, link, zero, none] = ["real", "fifo", "link", "zero", "none"].map(|n| dir.path().join(n));
+        std::fs::write(&real, "0123456789").unwrap();
+        crate::platform::testing::fifo(&fifo).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let mut text = String::new();
+        let mut file = open_regular(&real).unwrap().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "0123456789");
+        for path in [&fifo, &link, &zero, &none, Path::new("/dev/zero"), dir.path()] {
+            let asked = path.to_path_buf();
+            let opened = in_thread(move || open_regular(&asked).map(|file| file.is_some()));
+            let opened = opened.recv_timeout(Duration::from_secs(5)).expect("it waited");
+            assert!(!opened.unwrap(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_stays_the_same_one_until_another_takes_its_place() {
+        let dir = crate::platform::testing::TempDir::new("file-id");
+        let path = dir.path().join("log");
+        let id = || file_id(&std::fs::symlink_metadata(&path).unwrap());
+        std::fs::write(&path, "one\n").unwrap();
+        let first = id();
+        // The clock of the file system may move only a few hundred times a second.
+        let tick = || std::thread::sleep(Duration::from_millis(20));
+        tick();
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"two\n").unwrap();
+        assert_eq!(id(), first, "it only grew");
+        assert_eq!(file_id(&file.metadata().unwrap()), first, "open or not");
+        drop(file);
+        let other = dir.path().join("other");
+        std::fs::write(&other, "one\n").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_ne!(id().inode, first.inode);
+        std::fs::remove_file(&path).unwrap();
+        tick();
+        std::fs::write(&path, "one\n").unwrap();
+        // Whether or not it was given the number of the first one again.
+        assert_ne!(id().created, first.created);
     }
 
     #[test]
