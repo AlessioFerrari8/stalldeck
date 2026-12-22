@@ -2734,38 +2734,41 @@ fn a_frame_too_large_is_reported_once_and_dropped() {
         message: "Frame",
     };
     assert_eq!(daemon.reported(), skipped);
-    // The others go on, and it is not made again as long as it stays the same.
+    // It is not tried again at every look: a picture too large to send is expensive to copy.
+    assert_eq!(made.load(Ordering::Relaxed), 1);
+    // The others go on while it waits.
     client.type_line(other, "echo fine");
     client.picture_until(other, "the other pane", |p| p.has("fine"));
-    thread::sleep(3 * view::LOOK_GAP);
-    client.sync();
-    assert_eq!(made.load(Ordering::Relaxed), 1);
     assert!(client.mirror.get(pane).is_none());
-    // Asked for again it is made again, and refused without another word.
-    client.send(&ClientMsg::Resync { pane });
-    wait_until("the second one", || made.load(Ordering::Relaxed) == 2);
+    // It is tried again by itself, later, and refused without another word.
+    wait_until("a second try", || made.load(Ordering::Relaxed) >= 2);
     client.sync();
     assert!(daemon.reports.try_recv().is_err(), "it is reported once");
-    // The next one tells the client that it misses some, so that it asks for a whole one. They are
-    // read past the mirror, which would not take them.
+    // Asked for again it is tried without waiting for the retry gap, and still no word.
+    let before = made.load(Ordering::Relaxed);
+    client.send(&ClientMsg::Resync { pane });
+    wait_until("a try after the ask", || made.load(Ordering::Relaxed) > before);
+    client.sync();
+    assert!(daemon.reports.try_recv().is_err(), "still once");
+    // The frames here are read past the mirror, which would not take them: a client that lost
+    // one asks for a whole picture before building on anything.
     let next = || loop {
         match client.inbox.recv_timeout(SOON).expect("the next frame") {
-            DaemonMsg::Frame(frame) if frame.pane == pane => return (frame.seq, frame.full),
+            DaemonMsg::Frame(frame) if frame.pane == pane => return frame,
             _ => {}
         }
     };
+    // A picture that fits is taken whole: the hashes it was built on were dropped with the
+    // frames the client never got.
     daemon.feed(pane, "two\n");
-    assert_eq!(next(), (3, false));
-    // It still has no whole one, and is not told again that one was too large.
+    let frame = next();
+    assert!(frame.full, "a whole picture, not a part of one");
+    let produced = made.load(Ordering::Relaxed);
+    assert_eq!(frame.seq, produced, "a frame for every try, and no more");
+    // It is whole from here on, and a change too large for the wire is reported again.
     daemon.feed(pane, "one\n");
-    wait_until("the fourth one", || made.load(Ordering::Relaxed) == 4);
-    daemon.feed(pane, "six\n");
-    assert_eq!(next(), (5, false));
-    assert!(daemon.reports.try_recv().is_err(), "it is reported once");
-    client.send(&ClientMsg::Resync { pane });
-    assert_eq!(next(), (6, true));
-    // From here on it would be something new.
-    daemon.feed(pane, "one\n");
+    wait_until("one more try", || made.load(Ordering::Relaxed) > produced);
+    client.sync();
     assert_eq!(daemon.reported(), skipped);
 }
 

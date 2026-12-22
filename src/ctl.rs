@@ -51,9 +51,14 @@ fn open(place: &Place, answer: Duration) -> Result<Option<Link>> {
     Ok(None)
 }
 
-/// What comes next, which has to come within `limit`.
-fn next(link: &mut Link, place: &Place, limit: Duration) -> Result<Incoming> {
-    link.recv(limit).ok_or_else(|| no_answer(place.socket()))
+/// What comes next, which has to come before `until`: one deadline for a whole answer, not one for
+/// each message of it.
+fn next(link: &mut Link, place: &Place, until: Instant) -> Result<Incoming> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(no_answer(place.socket()));
+    }
+    link.recv(left).ok_or_else(|| no_answer(place.socket()))
 }
 
 /// The error for a connection that ended too early.
@@ -66,8 +71,9 @@ pub fn ls(place: &Place, out: &mut dyn Write) -> Result<()> {
     let Some(mut link) = open(place, ANSWER)? else {
         bail!(no_daemon(place.socket()));
     };
+    let until = Instant::now() + ANSWER;
     let panes = loop {
-        match next(&mut link, place, ANSWER)? {
+        match next(&mut link, place, until)? {
             Incoming::Msg(DaemonMsg::Panes(panes)) => break panes,
             Incoming::End(end) => return Err(ended(place, &end)),
             _ => {}
@@ -116,8 +122,9 @@ pub fn kill_server(place: &Place, yes: bool, input: &mut dyn BufRead, out: &mut 
         return Ok(true);
     };
     let mut remote = Remote::new();
+    let until = Instant::now() + ANSWER;
     loop {
-        match next(&mut link, place, ANSWER)? {
+        match next(&mut link, place, until)? {
             // The first messages end with the limits.
             Incoming::Msg(DaemonMsg::Limits(_)) => break,
             Incoming::End(end) => return Err(ended(place, &end)),
@@ -162,19 +169,24 @@ fn end(place: &Place, mut link: Link, mut remote: Remote, limit: Duration, out: 
     let (_, kill) = remote.request(Request::KillServer);
     // `finish` says what came of it.
     let _ = link.send(kill);
-    loop {
-        match remote.take(next(&mut link, place, END)?) {
+    let until = Instant::now() + END;
+    let over = loop {
+        match remote.take(next(&mut link, place, until)?) {
             Some(Effect::Reply { result: Err(e), .. }) => bail!("the daemon goes on: {e}"),
-            Some(Effect::End(_)) => break,
+            Some(Effect::End(end)) => break end,
             _ => {}
         }
-    }
+    };
     let told = link.finish(END);
     // Before the wait: whatever comes of it, nothing else will print them.
     let _ = write_summary(out, &remote.summary());
+    // Something unreadable is no goodbye: a daemon that stays could have sent anything.
+    if matches!(over, End::Broken) {
+        return Err(ended(place, &End::Broken));
+    }
     if let Err(e) = wait_until_gone(place, link.socket, limit) {
         told.context("the daemon could not be told to end")?;
-        return Err(e);
+        return Err(e.context(ended(place, &over).to_string()));
     }
     let _ = writeln!(out, "daemon stopped");
     Ok(())
@@ -785,5 +797,63 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains(['\u{1b}', '\t']) && !out.contains("title"), "{out:?}");
+    }
+
+    #[test]
+    fn an_answer_is_given_one_deadline_and_not_one_for_each_message() {
+        let daemon = scripted(|conn| {
+            read_frame(&conn, FRAME_MAX).unwrap();
+            write_frame(&conn, &welcome(1)).unwrap();
+            // It keeps talking, and never says what was asked.
+            for _ in 0..40 {
+                if write_frame(&conn, &DaemonMsg::Bell).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut link = open(&daemon.place, SOON).unwrap().unwrap();
+        let until = Instant::now() + Duration::from_millis(100);
+        let from = Instant::now();
+        let mut heard = 0;
+        let refused = loop {
+            match next(&mut link, &daemon.place, until) {
+                Ok(_) => heard += 1,
+                Err(e) => break e,
+            }
+        };
+        assert!(heard > 0, "the bells were received");
+        assert!(from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
+        assert!(
+            refused.to_string().starts_with("the daemon does not answer ("),
+            "{refused}"
+        );
+        drop(link);
+        daemon.done.recv_timeout(SOON).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_answers_with_nonsense_is_not_taken_for_gone() {
+        let daemon = scripted_at_the_door(|door| {
+            let conn = door.welcome(1);
+            tell(&conn, &first(1.0));
+            is_told_to_end(&conn);
+            let mut raw = &conn;
+            let nonsense = [0xffu8];
+            let _ = raw.write_all(&(nonsense.len() as u32).to_be_bytes());
+            let _ = raw.write_all(&nonsense);
+            // It goes on for a while, as a daemon that keeps running would.
+            thread::sleep(Duration::from_millis(300));
+        });
+        let from = Instant::now();
+        let (done, out) = kill(&daemon, true, "");
+        let refused = done.unwrap_err().to_string();
+        assert!(
+            refused.starts_with("the daemon sent something that this stalldeck cannot read (looked in "),
+            "{refused}"
+        );
+        assert!(from.elapsed() < END / 2, "{:?}", from.elapsed());
+        assert!(out.contains("$1.00\n"), "the costs still come: {out}");
+        daemon.done.recv_timeout(SOON).unwrap();
     }
 }

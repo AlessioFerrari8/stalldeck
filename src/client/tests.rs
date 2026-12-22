@@ -279,10 +279,8 @@ fn one_resync_is_asked_at_a_time() {
     for msg in [part(4, &[(0, "xxxx")]), part(5, &[(9, "xxxx")])] {
         assert_eq!(remote.frame(msg), None);
     }
-    assert_eq!(remote.take(Incoming::BrokenFrame(7)), None);
     remote.apply(DaemonMsg::Panes(vec![meta(8), meta(7)]));
     assert_eq!(remote.frame(part(6, &[])), None, "a new list is no picture");
-    assert_eq!(remote.frame(full(7, ["AAAA", "BB", "C"])), None, "nor is a broken one");
     let other = FrameMsg {
         pane: 8,
         ..part(3, &[])
@@ -292,6 +290,28 @@ fn one_resync_is_asked_at_a_time() {
     assert_eq!(remote.frame(part(9, &[(0, "eeee")])), None);
     assert_eq!(remote.rows(7), ["eeee", "dddd", "dddd"]);
     assert_eq!(remote.frame(part(11, &[])), RESYNC, "the next time it is asked again");
+}
+
+#[test]
+fn a_whole_picture_that_is_bad_is_asked_for_again() {
+    let mut remote = mirror();
+    assert_eq!(remote.frame(part(3, &[])), RESYNC);
+    assert_eq!(
+        remote.frame(full(4, ["AAAA", "BB", "C"])),
+        RESYNC,
+        "a broken whole picture may be the answer that was waited for: it is asked again"
+    );
+    assert_eq!(remote.frame(part(5, &[])), None, "and one ask at a time once more");
+    assert_eq!(remote.frame(full(6, ["AAAA", "BBBB", "CCCC"])), None);
+    assert_eq!(remote.rows(7), ["AAAA", "BBBB", "CCCC"]);
+    // What could not be read at all may have been the whole picture too.
+    assert_eq!(remote.take(Incoming::BrokenFrame(7)), RESYNC);
+    assert_eq!(
+        remote.take(Incoming::BrokenFrame(7)),
+        RESYNC,
+        "as often as one arrives broken"
+    );
+    assert_eq!(remote.take(Incoming::BrokenFrame(9)), None, "nobody has that pane");
 }
 
 #[test]
@@ -592,6 +612,47 @@ fn an_unknown_reply_is_ignored() {
     assert_eq!(remote.apply(reply(second)), None, "it was answered already");
     let result = Ok(ReplyBody::Pane(8));
     assert_eq!(remote.apply(reply(first)), Some(Effect::Reply { id: first, result }));
+}
+
+#[test]
+fn the_text_of_an_error_comes_without_what_a_terminal_would_do() {
+    let mut remote = Remote::new();
+    let (id, _) = remote.request(Request::Close { pane: 7 });
+    let answer = DaemonMsg::Reply {
+        id,
+        result: Err("that pane is closed\u{1b}[2J\n".into()),
+    };
+    assert_eq!(
+        remote.apply(answer),
+        Some(Effect::Reply {
+            id,
+            result: Err("that pane is closed[2J".into()),
+        })
+    );
+}
+
+#[test]
+fn a_ledger_too_large_to_add_up_does_not_wrap() {
+    let entry = |project: &str| crate::proto::LedgerView {
+        kind: WireKind::Claude,
+        project: project.to_string(),
+        name: None,
+        model: None,
+        cost: Some(1.0),
+        tokens: u64::MAX,
+        first_seen: at(0),
+        last_seen: at(0),
+    };
+    let mut remote = Remote::new();
+    remote.apply(DaemonMsg::Stats(StatsView {
+        at: at(0),
+        sessions: vec![],
+        links: vec![],
+        ledger: vec![("a".into(), entry("a")), ("b".into(), entry("b"))],
+        levels: vec![],
+    }));
+    assert_eq!(remote.totals(), (2.0, u64::MAX));
+    assert_eq!(remote.summary().len(), 3);
 }
 
 #[test]
@@ -1143,19 +1204,21 @@ fn dropping_the_client_ends_its_threads() {
             (0..3).for_each(|_| link.send(paste(1 << 20)).unwrap());
             wait_until("the inbox to be full", || dirty.count() == AHEAD as u64);
         }
-        // The thread that reads holds one of these, and is looked for the moment the link is gone.
+        // Both threads hold a handle on the connection until they return: one left is a handle left.
+        let probe = link.connection();
         let left = Arc::clone(&dirty);
         let from = Instant::now();
         let dropped = in_thread(move || {
             drop(link);
-            Arc::strong_count(&left)
+            (Arc::strong_count(&left), probe.handles())
         });
-        let left = dropped
+        let (left, handles) = dropped
             .recv_timeout(SOON)
             .unwrap_or_else(|_| panic!("{what}: a thread goes on"));
         let took = from.elapsed();
         assert!(took < Duration::from_secs(1), "{what}: it took {took:?}");
-        assert_eq!(left, 2, "{what}: a thread is left, besides the two that look");
+        assert_eq!(left, 2, "{what}: the reading thread is still there");
+        assert_eq!(handles, 1, "{what}: the writing thread is still there");
         daemon.ends();
     }
 }

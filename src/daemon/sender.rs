@@ -174,8 +174,10 @@ impl<'a> Sender<'a> {
     }
 
     /// Writes `frame`. One that is too large is dropped, and the client taken to have it: made again
-    /// it would be as large, at every turn. The next one that is sent does not follow on what the
-    /// client has, so that it asks for a whole one, by which time the pane may show something else.
+    /// it would be as large, at every turn. A frame that is not whole is followed by one that does
+    /// not follow on what the client has, so that it asks for a whole one, by which time the pane may
+    /// show something else. A whole one that is dropped leaves the client waiting for it: the view's
+    /// hashes are cleared, and another is tried later until one fits.
     fn send(&mut self, frame: FrameMsg) -> Result<(), Over> {
         #[cfg(test)]
         let frame = self.shared.hooks.frame(self.client.id, frame);
@@ -184,6 +186,9 @@ impl<'a> Sender<'a> {
         if !self.write(&msg)? {
             if self.too_large.insert(pane) {
                 self.client.report_skipped(&msg);
+            }
+            if full {
+                self.client.view().full_too_large(pane, Instant::now());
             }
         } else if full {
             self.too_large.remove(&pane);

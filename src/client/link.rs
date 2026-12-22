@@ -142,6 +142,12 @@ impl Link {
         Some(incoming)
     }
 
+    /// A handle on the connection, to see by its count that both threads have let it go. For tests.
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> Conn {
+        self.conn.clone()
+    }
+
     /// Writes what is still queued, for which the daemon has `limit`, and takes no more. An error when not
     /// all that was ever queued has been written. What was can still be lost, if the daemon ended before
     /// it read that.

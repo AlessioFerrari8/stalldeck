@@ -109,6 +109,13 @@ impl Conn {
     pub fn interrupt(&self) {
         platform::interrupt(&self.0);
     }
+
+    /// How many handles on this connection there are. A test sees by it whether the threads of a
+    /// link have ended: each holds one until it returns.
+    #[cfg(test)]
+    pub(crate) fn handles(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
 }
 
 impl Read for &Conn {

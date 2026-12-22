@@ -117,7 +117,8 @@ pub(crate) fn rows(ledger: &BTreeMap<String, LedgerEntry>) -> Vec<&LedgerEntry> 
 
 pub(crate) fn totals(ledger: &BTreeMap<String, LedgerEntry>) -> (f64, u64) {
     ledger.values().fold((0.0, 0), |(cost, tokens), e| {
-        (cost + e.cost.unwrap_or(0.0), tokens + e.tokens)
+        // The ledger can come from another process: a total that does not fit is not wrapped.
+        (cost + e.cost.unwrap_or(0.0), tokens.saturating_add(e.tokens))
     })
 }
 

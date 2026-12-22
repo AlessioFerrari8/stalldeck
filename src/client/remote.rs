@@ -6,10 +6,12 @@
 
 use super::{End, Incoming};
 use crate::frame::{Frame, Row};
-use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View};
+use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View, plain};
 use crate::limits::LimitsView;
 use crate::model::{PaneState, Session, Snapshot, Status};
-use crate::proto::{ClientMsg, DaemonMsg, DaemonOpts, FrameMsg, PaneId, PaneMeta, ReplyBody, Request, StatsView};
+use crate::proto::{
+    ClientMsg, DaemonMsg, DaemonOpts, FrameMsg, PRE_WELCOME_MAX, PaneId, PaneMeta, ReplyBody, Request, StatsView,
+};
 use crate::stats::{self, Update};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -112,7 +114,8 @@ impl Remote {
     pub fn take(&mut self, incoming: Incoming) -> Option<Effect> {
         match incoming {
             Incoming::Msg(msg) => self.apply(msg),
-            Incoming::BrokenFrame(pane) => self.pane_mut(pane)?.resync(),
+            // What could not be read may be the whole picture that was asked for: it is asked again.
+            Incoming::BrokenFrame(pane) => self.pane_mut(pane)?.resync_again(),
             Incoming::End(end) => Some(Effect::End(end)),
         }
     }
@@ -121,9 +124,12 @@ impl Remote {
         match msg {
             DaemonMsg::Panes(panes) => self.list(panes),
             DaemonMsg::Frame(frame) => {
+                let full = frame.full;
                 let pane = self.pane_mut(frame.pane)?;
                 if !pane.draw(frame) {
-                    return pane.resync();
+                    // A whole picture that cannot be used is answered with another ask: the daemon
+                    // keeps no record of what arrived, and one lost ask would freeze the pane.
+                    return if full { pane.resync_again() } else { pane.resync() };
                 }
             }
             DaemonMsg::Options(options) => self.options = Some(options),
@@ -149,6 +155,8 @@ impl Remote {
             // No daemon sends one: a program's wish to set the clipboard ends at its emulator.
             DaemonMsg::Clipboard { .. } => {}
             DaemonMsg::Reply { id, result } => {
+                // The error is read on a terminal, as the reasons of a refusal and a goodbye are.
+                let result = result.map_err(|e| plain(&e, PRE_WELCOME_MAX));
                 return self.asked.remove(&id).then_some(Effect::Reply { id, result });
             }
             DaemonMsg::Bye { reason } => return Some(Effect::End(End::Bye(reason))),
@@ -174,19 +182,24 @@ impl Remote {
 
     /// Takes a new list of panes. Those that are still there keep their picture.
     fn list(&mut self, panes: Vec<PaneMeta>) {
-        let mut had = std::mem::take(&mut self.panes);
-        let pane = |meta: PaneMeta| match had.iter().position(|p| p.state.id == meta.id) {
-            Some(i) => RemotePane {
-                state: meta.into(),
-                ..had.swap_remove(i)
-            },
-            None => RemotePane {
-                state: meta.into(),
-                picture: None,
-                resyncing: false,
-            },
-        };
-        self.panes = panes.into_iter().map(pane).collect();
+        let mut had: HashMap<PaneId, RemotePane> = std::mem::take(&mut self.panes)
+            .into_iter()
+            .map(|pane| (pane.state.id, pane))
+            .collect();
+        self.panes = panes
+            .into_iter()
+            .map(|meta| match had.remove(&meta.id) {
+                Some(pane) => RemotePane {
+                    state: meta.into(),
+                    ..pane
+                },
+                None => RemotePane {
+                    state: meta.into(),
+                    picture: None,
+                    resyncing: false,
+                },
+            })
+            .collect();
     }
 
     fn count(&mut self, stats: StatsView) {
@@ -316,5 +329,12 @@ impl RemotePane {
     fn resync(&mut self) -> Option<Effect> {
         let asked = std::mem::replace(&mut self.resyncing, true);
         (!asked).then_some(Effect::Resync(self.state.id))
+    }
+
+    /// A whole picture that cannot be used, or that could not be read at all, may be the answer to
+    /// the ask that is waiting: the wait ends and another one goes out.
+    fn resync_again(&mut self) -> Option<Effect> {
+        self.resyncing = false;
+        self.resync()
     }
 }

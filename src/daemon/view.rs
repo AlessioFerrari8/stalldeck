@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 /// second. Rounded up, or a 61st would fit. Looks that find nothing to send count too: a program
 /// that prints the same line without end would otherwise cost one for every chunk of its output.
 pub const LOOK_GAP: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(60));
+/// The least time between two tries at a whole picture whose last one was too large for the wire.
+/// The client waits for the answer to its Resync and cannot know that it was dropped, so the
+/// daemon tries again by itself; not at every look, since a pane too large to send is expensive to
+/// copy, but soon enough that a picture that shrinks is seen within a second.
+pub const FULL_RETRY_GAP: Duration = Duration::from_secs(1);
 
 /// What can be told of a pane without its emulator, which may be busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,8 @@ struct PaneView {
     /// The `seq` of the last frame sent.
     seq: u64,
     last: Option<LastLook>,
+    /// A whole picture was too large for the wire: no earlier than this is another one tried.
+    retry_full: Option<Instant>,
 }
 
 /// The last look at a pane. The client has exactly this picture: either it was sent, or it was
@@ -95,11 +102,26 @@ impl ClientView {
         }
     }
 
-    /// Makes the pane's next frame a whole one: the client has lost its picture, or a frame made
-    /// here did not reach it.
+    /// Makes the pane's next frame a whole one: the client has asked for one, or a frame made here
+    /// did not reach it. What the client asks for is not held back by [`FULL_RETRY_GAP`].
     pub fn resync(&mut self, pane: PaneId) {
-        if let Some(last) = self.panes.get_mut(&pane).and_then(|view| view.last.as_mut()) {
-            last.rows.clear();
+        if let Some(view) = self.panes.get_mut(&pane) {
+            if let Some(last) = view.last.as_mut() {
+                last.rows.clear();
+            }
+            view.retry_full = None;
+        }
+    }
+
+    /// A whole picture for this pane was too large to write, and never reached the client. The
+    /// client is still waiting for it and cannot ask again by itself, so the hashes are cleared
+    /// and another one is tried later ([`FULL_RETRY_GAP`]), until one fits.
+    pub fn full_too_large(&mut self, pane: PaneId, now: Instant) {
+        if let Some(view) = self.panes.get_mut(&pane) {
+            if let Some(last) = view.last.as_mut() {
+                last.rows.clear();
+            }
+            view.retry_full = Some(now + FULL_RETRY_GAP);
         }
     }
 
@@ -125,7 +147,11 @@ impl ClientView {
         let moved = last.rows.is_empty()
             || (last.rev, last.rest.size, last.rest.others_size) != (glance.rev, glance.size, glance.others_size)
             || last.rest.offset != view.offset;
-        moved.then(|| now.max(last.at + LOOK_GAP))
+        let earliest = match view.retry_full {
+            Some(at) if last.rows.is_empty() => now.max(last.at + LOOK_GAP).max(at),
+            _ => now.max(last.at + LOOK_GAP),
+        };
+        moved.then_some(earliest)
     }
 
     /// Copies out of the emulator the picture this client is to see. Cheap to hold a lock for:
@@ -210,6 +236,7 @@ impl Look<'_> {
             .collect();
         let same = lines.is_empty() && had.as_ref().is_some_and(|had| had.rest == rest);
         view.offset = rest.offset;
+        view.retry_full = None;
         view.last = Some(LastLook {
             at: now,
             rev,
@@ -418,6 +445,26 @@ mod tests {
         assert_eq!((&msg.lines, msg.offset), (&before.lines, 8));
         assert_eq!(msg.seq, before.seq + 1);
         assert_eq!(client.diff(&emu), None);
+    }
+
+    #[test]
+    fn a_whole_picture_too_large_is_tried_again_later_until_it_fits() {
+        let emu = numbered(5, 100);
+        let mut client = Client::new();
+        client.diff(&emu).unwrap();
+        client.view.full_too_large(PANE, client.now);
+        let g = glance(0, &emu);
+        // Nothing is sent of the pane until the next try, and no earlier than the gap.
+        assert_eq!(client.due(g), Some(client.now + FULL_RETRY_GAP));
+        client.now += FULL_RETRY_GAP;
+        let frame = client.diff_now(&emu).unwrap();
+        assert!(frame.full, "the client has no picture to build on");
+        assert_eq!(frame.lines.len(), 4);
+        // Too large again: the wait starts over, and an ask from the client skips it.
+        client.view.full_too_large(PANE, client.now);
+        assert_eq!(client.due(g), Some(client.now + FULL_RETRY_GAP));
+        client.view.resync(PANE);
+        assert_eq!(client.due(g), Some(client.now + LOOK_GAP));
     }
 
     #[test]

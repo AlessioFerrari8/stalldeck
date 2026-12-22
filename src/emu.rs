@@ -28,7 +28,7 @@ const MIN_COLS: u16 = 2;
 
 /// Zero-width characters kept on one cell. Enough for stacked accents and an emoji's
 /// selectors and joiners; vt100 kept about as many.
-const MAX_MARKS: usize = 8;
+pub(crate) const MAX_MARKS: usize = 8;
 
 /// Characters kept of a window title. The program chooses how many it sends, and its title goes
 /// to every client in the list of panes: one longer than a message of the protocol may be would

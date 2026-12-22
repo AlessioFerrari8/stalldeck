@@ -44,7 +44,12 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_write_5m + self.cache_write_1h + self.cache_read
+        // Counters can come from a transcript or over the wire: a total that does not fit is not wrapped.
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_read)
     }
 }
 
@@ -429,5 +434,15 @@ mod tests {
             cache_read: 5,
         };
         assert_eq!(t.total(), 15);
+    }
+
+    #[test]
+    fn a_total_of_tokens_that_does_not_fit_does_not_wrap() {
+        let t = TokenUsage {
+            input: u64::MAX,
+            output: 1,
+            ..TokenUsage::default()
+        };
+        assert_eq!(t.total(), u64::MAX);
     }
 }

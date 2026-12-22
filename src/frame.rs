@@ -7,6 +7,7 @@
 //! Rows are sent as they are, so what `crate::proto` says about changing a message holds for
 //! [`Row`] and everything in it.
 
+use crate::emu::MAX_MARKS;
 use serde::{Deserialize, Serialize};
 
 /// A colour as the program asked for it. `Default` leaves the choice to the outer terminal,
@@ -64,11 +65,24 @@ pub struct Run {
 
 impl Run {
     fn is_well_formed(&self) -> bool {
-        match (self.wide, self.width) {
-            (true, 2) | (false, 1) => !self.text.is_empty(),
-            (true, _) | (false, 0) => false,
-            // Not all of a text that is far too long is counted.
-            (false, width) => self.text.chars().take(usize::from(width) + 1).count() == usize::from(width),
+        let single = match (self.wide, self.width) {
+            (true, 2) | (false, 1) => true,
+            (true, _) | (false, 0) => return false,
+            (false, _) => false,
+        };
+        // A single cell holds a base character and at most the marks the emulator keeps; a run of
+        // narrow cells holds one character each. Not all of a text that is far too long is counted.
+        let max = if single { MAX_MARKS + 1 } else { usize::from(self.width) };
+        let chars = self.text.chars().take(max + 1);
+        // A control character would reach the terminal the row is drawn on, which obeys it.
+        if chars.clone().any(char::is_control) {
+            return false;
+        }
+        let count = chars.count();
+        if single {
+            (1..=max).contains(&count)
+        } else {
+            count == max
         }
     }
 }
@@ -456,9 +470,29 @@ mod tests {
             (run("", 2, true), 2),
             (run("", 0, false), 0),
             (run("x", 0, false), 0),
+            // A control character would be obeyed by the terminal a cell is drawn on: an OSC 52
+            // in a cell sets the clipboard, and a newline panics the drawing side.
+            (run("\u{1b}]52;c;eA==\u{7}", 1, false), 1),
+            (run("a\n\0b", 3, false), 3),
+            (run("ab\u{1b}", 2, false), 2),
+            // More marks than a cell can carry, on a narrow and on a wide cell, and a control after
+            // the base character.
+            (run(&format!("a{}", "\u{301}".repeat(MAX_MARKS + 1)), 1, false), 1),
+            (run(&format!("漢{}", "\u{301}".repeat(MAX_MARKS + 1)), 2, true), 2),
+            (run("a\u{7}", 1, false), 1),
+            (run("漢\u{1b}", 2, true), 2),
         ] {
             assert!(!fits(vec![odd.clone()], cols), "{odd:?}");
         }
+        // A cell with as many marks as the emulator keeps is still a cell.
+        assert!(fits(
+            vec![run(&format!("a{}", "\u{301}".repeat(MAX_MARKS)), 1, false)],
+            1
+        ));
+        assert!(fits(
+            vec![run(&format!("漢{}", "\u{301}".repeat(MAX_MARKS)), 2, true)],
+            2
+        ));
         // The widths do not fit a `u16`, and what is left of them there would be 4.
         let wide = "x".repeat(usize::from(u16::MAX));
         assert!(!fits(vec![run(&wide, u16::MAX, false), run("abcde", 5, false)], 4));
