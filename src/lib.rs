@@ -14,6 +14,7 @@ pub mod limits;
 #[cfg(stalltop)]
 pub mod link;
 pub mod model;
+pub mod palette;
 pub mod platform;
 pub mod proto;
 pub mod pty;

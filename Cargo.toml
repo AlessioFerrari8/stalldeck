@@ -25,6 +25,7 @@ postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 libc = "0.2"
 interprocess = "2.4"
 unicode-width = "0.2"
+nucleo-matcher = "0.3.1"
 
 # stalltop reads /proc and does not compile on Windows (spec §4.6.8). build.rs turns on
 # `cfg(stalltop)` only where it is built; without it the deck runs on `NullStats`.
