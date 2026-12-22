@@ -24,7 +24,7 @@ use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, PaneState, Session};
-use crate::pty::{DEFAULT_HISTORY, Kind, Pane};
+use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
 use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
@@ -194,6 +194,9 @@ pub struct Launch {
     pub name: Option<String>,
     /// The session a later resume asks for, until the pane is linked to one. As `name`.
     pub last_session: Option<String>,
+    /// The variables of the client that asked for the pane, for its program. Set it before `spawn`: the
+    /// Hub does not know the client.
+    pub env: ClientEnv,
     start: Arc<Start>,
     id: u64,
     program: String,
@@ -252,6 +255,7 @@ impl Launch {
             self.start.kind,
             self.program,
             &args,
+            &self.env,
             &self.cwd,
             self.size,
             self.history,
@@ -558,6 +562,7 @@ impl Hub {
         Ok(Launch {
             name: None,
             last_session: None,
+            env: ClientEnv::default(),
             id,
             program,
             start,
@@ -2213,6 +2218,85 @@ mod tests {
         assert_eq!(args(false), expected[..2].to_vec());
     }
 
+    // The variables of the client (spec §4.3).
+
+    /// Starts a pane of `kind` for a client that has `sent` its variables, in the temporary folder.
+    fn open_with(h: &mut Hub, kind: Kind, args: &[String], sent: &[(&str, &str)]) -> Result<u64> {
+        let mut launch = h.prepare(kind, &std::env::temp_dir(), args, SIZE).unwrap();
+        let sent = sent.iter().map(|&(name, value)| (name.into(), value.into()));
+        launch.env = ClientEnv::new(sent.collect());
+        h.insert(launch.spawn()).0
+    }
+
+    /// The commands that print each of `vars`, run by the test shell.
+    fn echo_vars(vars: &[&str]) -> Vec<String> {
+        let echoes: Vec<String> = vars.iter().map(|name| testing::echo_var(name)).collect();
+        // `&&` is what the shells of all systems have.
+        let echoes = echoes.join(" && ");
+        testing::script(&echoes, Some(&echoes)).unwrap().1
+    }
+
+    /// All that the program of the first pane printed, once it has ended.
+    fn printed(h: &Hub) -> String {
+        let pane = &h.panes[0];
+        wait_until("the program to end", || pane.exited());
+        let text = pane.emu_for_test().lock().unwrap().scan_text(0);
+        text.trim_end().into()
+    }
+
+    /// What `echo_var` prints for a variable that this process has and its programs inherit.
+    fn inherited(name: &str) -> String {
+        format!("[{}]", std::env::var(name).unwrap_or("not set".into()))
+    }
+
+    #[test]
+    fn new_pane_gets_the_clients_allow_listed_env() {
+        let mut h = hub();
+        h.program = Some(testing::shell().into());
+        let args = echo_vars(&["VIRTUAL_ENV", "STALLDECK_TEST"]);
+        let sent = [("VIRTUAL_ENV", "/client/.venv"), ("STALLDECK_TEST", "the client's")];
+        open_with(&mut h, Kind::Shell, &args, &sent).unwrap();
+        assert_eq!(printed(&h), format!("[/client/.venv]\n{}", inherited("STALLDECK_TEST")));
+    }
+
+    #[test]
+    fn stalldeck_variables_are_not_taken_from_the_client() {
+        let base = TempDir::new("tap-env");
+        let mut h = hub();
+        h.program = Some(testing::shell().into());
+        h.tap = tap_on(&base);
+        let vars = ["STALLDECK_CLAUDE_TAP", "STALLDECK_LIMITS_DIR"];
+        let sent = [(vars[0], "never"), (vars[1], "/client/limits")];
+        // The client's word would leave the tap out, or put its file elsewhere.
+        let mut launch = h.prepare(Kind::Claude, &std::env::temp_dir(), &[], SIZE).unwrap();
+        launch.env = ClientEnv::new(sent.map(|(name, value)| (name.into(), value.into())).to_vec());
+        let settings = base.path().join("limits/claude-settings.json");
+        assert_eq!(launch.plan().args, ["--settings", settings.to_str().unwrap()]);
+        // A shell, since a tapped pane needs a program that takes the setting.
+        open_with(&mut h, Kind::Shell, &echo_vars(&vars), &sent).unwrap();
+        assert_eq!(printed(&h), vars.map(inherited).join("\n"));
+    }
+
+    #[test]
+    fn a_program_is_looked_for_on_the_clients_path() {
+        let bin = TempDir::new("client-bin");
+        let only_there = "stalldeck-only-on-the-clients-path";
+        if testing::symlink(Path::new(testing::shell()), &bin.path().join(only_there)).is_err() {
+            return;
+        }
+        let mut h = hub();
+        h.program = Some(only_there.into());
+        let args = echo_vars(&["PATH"]);
+        let refused = error(open_with(&mut h, Kind::Codex, &args, &[]));
+        assert!(
+            refused.starts_with(&format!("cannot start `{only_there}`")),
+            "{refused}"
+        );
+        let path = bin.path().to_str().unwrap();
+        open_with(&mut h, Kind::Codex, &args, &[("PATH", path)]).unwrap();
+        assert_eq!(printed(&h), format!("[{path}]"));
+    }
+
     // The screen scan (spec §6.5.7). Every pane runs `/bin/sh -c <script>` and is given an
     // agent's kind afterwards: nothing here starts a real agent.
 
@@ -2225,6 +2309,7 @@ mod tests {
             Kind::Shell,
             program,
             &args,
+            &ClientEnv::default(),
             &std::env::temp_dir(),
             SIZE,
             DEFAULT_HISTORY,

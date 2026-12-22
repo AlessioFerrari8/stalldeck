@@ -108,7 +108,10 @@ pub enum Request {
         cwd: String,
         name: Option<String>,
         args: Vec<String>,
-        /// Variables of the client's environment, as names and values.
+        /// The variables of the client that the program is to have, as names and values. The daemon
+        /// takes only those that [`crate::platform::client_env`] gives. One of that list which is not
+        /// here is not in the program's environment either, unless nothing is here at all: then the
+        /// daemon's own stay.
         env: Vec<(String, String)>,
         /// Rows and columns the pane starts with.
         size: (u16, u16),

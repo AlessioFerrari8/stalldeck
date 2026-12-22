@@ -17,6 +17,32 @@ pub fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// The most variables a client gives a pane. The list is far shorter, but for the `LC_*`.
+const ENV_VARS_MAX: usize = 64;
+/// The longest value one of them can have, in bytes.
+const ENV_VALUE_MAX: usize = 64 << 10;
+
+/// What of a client's variables goes to the panes it starts (spec §4.3): those on the list of
+/// [`env_allowed`], within the limits, and with a value that can be given to a program. The client
+/// asks this of its own, and the daemon asks it again of what it is sent.
+pub fn allowed_env(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let fits = |value: &str| value.len() <= ENV_VALUE_MAX && !value.contains('\0');
+    let allowed = vars
+        .into_iter()
+        .filter(|(name, value)| env_allowed(name) && fits(value));
+    allowed.take(ENV_VARS_MAX).collect()
+}
+
+/// The variables of this process that a client sends with every request that starts panes. One that
+/// is not UTF-8 is left out, since a message cannot carry it.
+pub fn client_env() -> Vec<(String, String)> {
+    sendable(std::env::vars_os())
+}
+
+fn sendable(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
+    allowed_env(vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))))
+}
+
 /// Whether a daemon can listen at `path` as far as its length goes: an error that names the
 /// limit when it is longer than [`SOCKET_PATH_MAX`], or when it is empty, which Linux would take
 /// for a request to make up a name that no file permission protects.
@@ -470,6 +496,88 @@ mod tests {
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
         let map: HashMap<String, OsString> = vars.iter().map(|&(k, v)| (k.into(), v.into())).collect();
         move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn the_allow_list_per_system() {
+        let windows = cfg!(windows);
+        for name in ["PATH", "VIRTUAL_ENV", "LANG"] {
+            assert!(env_allowed(name), "{name}");
+        }
+        for name in ["PATHEXT", "Path"] {
+            assert_eq!(env_allowed(name), windows, "{name}");
+        }
+        for name in [
+            "SSH_AUTH_SOCK",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LC_ALL",
+            "LC_CTYPE",
+        ] {
+            assert_eq!(env_allowed(name), !windows, "{name}");
+        }
+        for name in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "STALLDECK_CLAUDE_TAP",
+            "STALLDECK_LIMITS_DIR",
+            "HOME",
+            "SHELL",
+            "TERM",
+            "COLORTERM",
+            "NO_COLOR",
+            "",
+            "PATH ",
+            "MANPATH",
+            "LC",
+            "LC_",
+            // These would set another variable than the one they name, or none.
+            "LC_ALL=x",
+            "LC_ALL\0",
+        ] {
+            assert!(!env_allowed(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_client_sends_has_limits() {
+        let var = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let longest = "x".repeat(64 << 10);
+        let given = vec![
+            var("PATH", "/client/bin"),
+            var("LD_PRELOAD", "/evil.so"),
+            var("LANG", ""),
+            var("VIRTUAL_ENV", "/a\0b"),
+            var("DISPLAY", &format!("{longest}x")),
+            var("LC_ALL", &longest),
+        ];
+        let kept = allowed_env(given);
+        let sizes: Vec<_> = kept.iter().map(|(name, value)| (name.as_str(), value.len())).collect();
+        assert_eq!(sizes, [("PATH", 11), ("LANG", 0), ("LC_ALL", 64 << 10)]);
+        // Those that are not let in take nobody's place.
+        let many = (0..100).flat_map(|n| [var("NO", ""), var(&format!("LC_{n}"), "C")]);
+        let kept: Vec<_> = (0..64).map(|n| var(&format!("LC_{n}"), "C")).collect();
+        assert_eq!(allowed_env(many), kept);
+    }
+
+    #[test]
+    fn a_client_sends_what_a_message_can_carry() {
+        let broken = testing::path_not_utf8().into_os_string();
+        let vars = [
+            ("PATH".into(), "/client/bin".into()),
+            ("VIRTUAL_ENV".into(), broken.clone()),
+            (broken, "x".into()),
+            ("HOME".into(), "/h".into()),
+        ];
+        let sent = sendable(vars.into_iter());
+        assert_eq!(sent, [("PATH".to_string(), "/client/bin".to_string())]);
+        // The variables of the tests' own process, of which it has this one everywhere.
+        let own = client_env();
+        assert!(own.iter().all(|(name, _)| env_allowed(name)), "{own:?}");
+        let path = own.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        assert_eq!(path.map(|(_, value)| value.into()), process_env("PATH"));
     }
 
     #[test]

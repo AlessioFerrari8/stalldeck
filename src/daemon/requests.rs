@@ -10,7 +10,7 @@ use crate::hub::{GONE, Hub, Launch, LogLevel, View, clean_name, existing_dirs};
 use crate::layout::{self, SavedPane};
 use crate::platform;
 use crate::proto::{ClientMsg, PaneId, ReplyBody, Request, UiState, WireKind};
-use crate::pty::{Kind, Resize};
+use crate::pty::{ClientEnv, Kind, Resize};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use std::collections::HashMap;
@@ -116,27 +116,25 @@ impl Shared {
 
     fn request(&self, client: &Client, req: Request) -> Result<ReplyBody> {
         match req {
-            // `env` is not applied, here and below: a client can send anything, and only the variables
-            // the spec lists may reach a program (§4.3).
             Request::NewPane {
                 kind,
                 cwd,
                 name,
                 args,
-                env: _,
+                env,
                 size,
-            } => self.new_pane(kind, &cwd, name.as_deref(), &args, size),
+            } => self.new_pane(kind, &cwd, name.as_deref(), &args, ClientEnv::new(env), size),
             Request::Close { pane } => {
                 let closed = self.with_hub(|hub, _| hub.close(pane));
                 drop(closed.context(GONE)?);
                 Ok(ReplyBody::Done)
             }
-            Request::Restart { pane, resume, env: _ } => {
+            Request::Restart { pane, resume, env } => {
                 let launch = self.with_hub(|hub, _| {
                     let size = hub.pane(pane).context(GONE)?.size();
                     hub.prepare_restart(pane, resume, size)
                 })?;
-                self.start(launch).map(ReplyBody::Pane)
+                self.start(launch, ClientEnv::new(env)).map(ReplyBody::Pane)
             }
             Request::Rename { pane, name } => {
                 self.with_hub(|hub, _| {
@@ -150,9 +148,9 @@ impl Shared {
             Request::LoadLayout {
                 name,
                 resume,
-                env: _,
+                env,
                 size,
-            } => self.load_layout(client, &name, resume, clamp(size)),
+            } => self.load_layout(client, &name, resume, &ClientEnv::new(env), clamp(size)),
             Request::RecentDirs => {
                 let dirs = self.with_hub(|hub, _| hub.recent_dirs());
                 Ok(ReplyBody::Dirs(existing_dirs(dirs).iter().map(|d| lossy(d)).collect()))
@@ -167,6 +165,7 @@ impl Shared {
         cwd: &str,
         name: Option<&str>,
         args: &[String],
+        env: ClientEnv,
         size: (u16, u16),
     ) -> Result<ReplyBody> {
         ensure!(
@@ -176,15 +175,17 @@ impl Shared {
         let launch = self.with_hub(|hub, _| hub.prepare(kind.into(), Path::new(cwd), args, clamp(size)));
         let mut launch = launch?;
         launch.name = name.and_then(clean_name);
-        self.start(launch).map(ReplyBody::Pane)
+        self.start(launch, env).map(ReplyBody::Pane)
     }
 
-    /// The slow step of a start and then the last one. By the time it returns every client has been
-    /// told of the pane, so an answer that names it comes after the list that has it.
+    /// The slow step of a start and then the last one. The program gets the variables of the client
+    /// that asked for it, `env`. By the time this returns every client has been told of the pane, so an
+    /// answer that names it comes after the list that has it.
     ///
     /// Once the end has begun no pane goes in: the panes are ended only once, and one that came after
     /// that would have a program nobody ends. It is ended here, when it is dropped.
-    fn start(&self, launch: Launch) -> Result<PaneId> {
+    fn start(&self, mut launch: Launch, env: ClientEnv) -> Result<PaneId> {
+        launch.env = env;
         let mut started = Some(launch.spawn());
         let inserted = self.with_hub(|hub, _| {
             let in_time = started.take_if(|_| !self.is_ending());
@@ -220,7 +221,14 @@ impl Shared {
 
     /// Opens the panes of a layout one after the other. One that cannot start is an alert, and the
     /// others still open.
-    fn load_layout(&self, client: &Client, name: &str, resume: bool, size: (u16, u16)) -> Result<ReplyBody> {
+    fn load_layout(
+        &self,
+        client: &Client,
+        name: &str,
+        resume: bool,
+        env: &ClientEnv,
+        size: (u16, u16),
+    ) -> Result<ReplyBody> {
         let layout = layout::load(&self.layouts_dir(name)?, name)?;
         // One step: of two clients that find no panes only one goes on.
         let _under_way = self.with_hub(|hub, audience| {
@@ -238,7 +246,7 @@ impl Shared {
             if self.is_ending() {
                 bail!(ENDING);
             }
-            match self.start_saved(name, saved, resume, size) {
+            match self.start_saved(name, saved, resume, env, size) {
                 Ok(id) if at <= layout.focus || focus.is_none() => focus = Some(id),
                 Ok(_) => {}
                 Err(e) => {
@@ -257,8 +265,15 @@ impl Shared {
         Ok(ReplyBody::Loaded { ui })
     }
 
-    fn start_saved(&self, layout: &str, saved: &SavedPane, resume: bool, size: (u16, u16)) -> Result<PaneId> {
+    fn start_saved(
+        &self,
+        layout: &str,
+        saved: &SavedPane,
+        resume: bool,
+        env: &ClientEnv,
+        size: (u16, u16),
+    ) -> Result<PaneId> {
         let launch = self.with_hub(|hub, _| hub.prepare_saved(layout, saved, resume, size))?;
-        self.start(launch)
+        self.start(launch, env.clone())
     }
 }

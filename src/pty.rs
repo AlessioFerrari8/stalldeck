@@ -9,6 +9,7 @@ use crate::wake::{Wake, lock};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,34 @@ impl Kind {
             "codex" | "x" => Some(Kind::Codex),
             "shell" | "sh" | "s" => Some(Kind::Shell),
             _ => None,
+        }
+    }
+}
+
+/// The variables that the client which asked for a pane has in its own environment, for the pane's
+/// program. A client can send anything: only what [`platform::allowed_env`] lets through is in here.
+#[derive(Clone, Default)]
+pub struct ClientEnv(Option<Arc<[(String, String)]>>);
+
+impl ClientEnv {
+    /// A client that sent nothing has not said what it has, and the program gets this process's
+    /// variables, as it does by default.
+    pub fn new(sent: Vec<(String, String)>) -> ClientEnv {
+        ClientEnv((!sent.is_empty()).then(|| platform::allowed_env(sent).into()))
+    }
+
+    /// Puts the client's variables in the place of the ones `cmd` has from this process, of which
+    /// `inherited` are the names. One that the client could have sent and did not is taken away: the
+    /// `VIRTUAL_ENV` of the shell the daemon was started from does not go with the `PATH` of another.
+    fn apply(&self, cmd: &mut CommandBuilder, inherited: impl Iterator<Item = OsString>) {
+        let Some(vars) = &self.0 else {
+            return;
+        };
+        for name in inherited.filter(|name| name.to_str().is_some_and(platform::env_allowed)) {
+            cmd.env_remove(name);
+        }
+        for (name, value) in vars.iter() {
+            cmd.env(name, value);
         }
     }
 }
@@ -231,15 +260,19 @@ impl Pane {
     /// Starts `kind` in `cwd`, keeping `history` lines of scrollback. `wake` is raised whenever
     /// the screen changes, and when the program is gone.
     pub fn spawn(id: u64, kind: Kind, cwd: &Path, size: (u16, u16), history: usize, wake: Arc<Wake>) -> Result<Pane> {
-        Self::spawn_command(id, kind, kind.program(), &[], cwd, size, history, wake)
+        let env = ClientEnv::default();
+        Self::spawn_command(id, kind, kind.program(), &[], &env, cwd, size, history, wake)
     }
 
+    /// As `spawn`, with `program` and `args` in place of the kind's own. The program is looked for on
+    /// the `PATH` it gets, which may come from `env`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_command(
         id: u64,
         kind: Kind,
         program: String,
         args: &[&str],
+        env: &ClientEnv,
         cwd: &Path,
         size: (u16, u16),
         history: usize,
@@ -257,6 +290,7 @@ impl Pane {
         let mut cmd = CommandBuilder::new(&program);
         cmd.args(args);
         cmd.cwd(cwd);
+        env.apply(&mut cmd, std::env::vars_os().map(|(name, _)| name));
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let child = pair
@@ -595,6 +629,7 @@ mod tests {
             Kind::Shell,
             program,
             &args,
+            &ClientEnv::default(),
             &std::env::temp_dir(),
             (10, 40),
             DEFAULT_HISTORY,
@@ -1115,12 +1150,39 @@ mod tests {
     }
 
     #[test]
+    fn a_program_gets_the_clients_word_for_the_whole_list() {
+        // As if this process had these two, one of which it has on the list.
+        let applied = |sent: Vec<(String, String)>| {
+            let mut cmd = CommandBuilder::new("x");
+            cmd.env("VIRTUAL_ENV", "/daemon/.venv");
+            cmd.env("STALLDECK_TEST", "the daemon's");
+            let inherited = ["VIRTUAL_ENV", "STALLDECK_TEST"].map(OsString::from);
+            ClientEnv::new(sent).apply(&mut cmd, inherited.into_iter());
+            ["VIRTUAL_ENV", "LC_TEST", "STALLDECK_TEST"].map(|name| {
+                let value = cmd.get_env(name)?;
+                Some(value.to_str().unwrap().to_string())
+            })
+        };
+        let var = |name: &str| (name.to_string(), "the client's".to_string());
+        let (own, client) = (Some("the daemon's".to_string()), Some("the client's".to_string()));
+        assert_eq!(applied(vec![var("LC_TEST")]), [None, client.clone(), own.clone()]);
+        assert_eq!(
+            applied(vec![var("STALLDECK_TEST"), var("VIRTUAL_ENV")]),
+            [client, None, own.clone()]
+        );
+        // It has said that it has none of the list.
+        assert_eq!(applied(vec![var("STALLDECK_TEST")]), [None, None, own.clone()]);
+        assert_eq!(applied(vec![]), [Some("/daemon/.venv".into()), None, own]);
+    }
+
+    #[test]
     fn missing_program_is_an_error() {
         let r = Pane::spawn_command(
             2,
             Kind::Claude,
             "/nonexistent/prog".into(),
             &[],
+            &ClientEnv::default(),
             &std::env::temp_dir(),
             (5, 5),
             DEFAULT_HISTORY,

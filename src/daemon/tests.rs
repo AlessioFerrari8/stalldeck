@@ -1523,40 +1523,76 @@ fn messages_are_validated() {
     assert_eq!(client.panes.len(), 2);
 }
 
+/// Has the shell in `pane` print the variables `vars` and waits for `rows`, one for each.
+fn assert_vars(daemon: &Running, pane: PaneId, vars: &[&str], rows: &[&str]) {
+    daemon.prompts(pane);
+    let echoes: Vec<String> = vars.iter().map(|name| testing::echo_var(name)).collect();
+    daemon.feed(pane, &format!("{}\n", echoes.join(" && ")));
+    for row in rows {
+        daemon.prints(pane, row);
+    }
+}
+
 #[test]
-fn no_variable_a_client_sends_reaches_a_program() {
+fn every_request_that_starts_panes_brings_the_clients_variables() {
     let dir = TempDir::new("variables");
-    save(&dir, "work", &[&temp()], 0);
+    save(&dir, "work", &[&temp(), "/"], 0);
     let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
     let mut client = TestClient::attach(&daemon);
-    // Written for the shell of the tests, which has a twin on no other system.
-    if testing::script("", None).is_none() {
-        return;
-    }
-    let sent = vec![("STALLDECK_TEST".to_string(), "x".to_string())];
-    let mut requests = [new_pane(WireKind::Shell, vec![]), restart(1), load("work")];
-    for req in &mut requests {
-        let (Request::NewPane { env, .. } | Request::Restart { env, .. } | Request::LoadLayout { env, .. }) = req
-        else {
-            panic!("{req:?} starts nothing");
-        };
-        *env = sent.clone();
-    }
-    for req in requests {
+    let requests = [new_pane(WireKind::Shell, vec![]), restart(1), load("work")];
+    for (n, mut req) in requests.into_iter().enumerate() {
         let what = format!("{req:?}");
+        let (Request::NewPane { env, .. } | Request::Restart { env, .. } | Request::LoadLayout { env, .. }) = &mut req
+        else {
+            panic!("{what} starts nothing");
+        };
+        // One of its own for each, so that none has it from the request before.
+        let venv = format!("/client/{n}");
+        *env = vec![
+            ("VIRTUAL_ENV".into(), venv.clone()),
+            ("STALLDECK_TEST".into(), "the client's".into()),
+        ];
         client.ask(req).unwrap();
-        let pane = client.panes[0].id;
-        let ask = "printf '\\033]2;[%s]\\007' \"$STALLDECK_TEST\"\n";
-        daemon.with_hub(|hub, _| hub.paste(pane, ask));
-        client.panes_until("the title", |panes| panes[0].title.starts_with('['));
-        assert_eq!(client.panes[0].title, "[]", "{what}");
-        daemon.with_hub(|hub, _| hub.paste(pane, "exit\n"));
-        client.panes_until("the exit", |panes| panes[0].exited);
+        let panes = ids(&client.panes);
+        assert_eq!(panes.len(), if n == 2 { 2 } else { 1 }, "{what}");
+        for &pane in &panes {
+            let rows = [&format!("[{venv}]"), "[not set]"];
+            assert_vars(&daemon, pane, &["VIRTUAL_ENV", "STALLDECK_TEST"], &rows);
+            daemon.feed(pane, "exit\n");
+        }
+        client.panes_until("the exit", |panes| panes.iter().all(|p| p.exited));
         // The restart needs the pane, the layout needs that there is none.
-        if what.starts_with("Restart") {
-            client.ask(Request::Close { pane }).unwrap();
+        if n == 1 {
+            client.ask(Request::Close { pane: panes[0] }).unwrap();
         }
     }
+}
+
+#[test]
+fn the_clients_colour_flag_does_not_reach_panes() {
+    let daemon = daemon();
+    let conn = connect(&daemon);
+    let mut hello = hello(PROTO_MAJOR, PROTO_MINOR);
+    hello.term.depth = Depth::Mono;
+    write_frame(&conn, &hello).unwrap();
+    next_frame(&conn).unwrap();
+    let mut client = TestClient::over(conn);
+    let mut req = new_pane(WireKind::Shell, vec![]);
+    let Request::NewPane { env, .. } = &mut req else {
+        unreachable!()
+    };
+    // `VIRTUAL_ENV` shows that the pane does get what this client sends.
+    let sent = [
+        ("VIRTUAL_ENV", "/client/.venv"),
+        ("NO_COLOR", "the client's"),
+        ("COLORTERM", "the client's"),
+        ("TERM", "dumb"),
+    ];
+    *env = sent.map(|(name, value)| (name.into(), value.into())).to_vec();
+    let pane = pane_of(client.ask(req));
+    let no_color = format!("[{}]", std::env::var("NO_COLOR").unwrap_or("not set".into()));
+    let rows = ["[/client/.venv]", &no_color, "[truecolor]", "[xterm-256color]"];
+    assert_vars(&daemon, pane, &sent.map(|(name, _)| name), &rows);
 }
 
 #[test]

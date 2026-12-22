@@ -312,6 +312,25 @@ pub fn default_shell(env: Env) -> String {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// Whether a client's variable `name` goes to the panes it starts (spec §4.3): what tells a program
+/// where the user is and what they work with, and nothing that changes how it is loaded. On macOS the
+/// list is the same.
+pub fn env_allowed(name: &str) -> bool {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    match name {
+        "PATH"
+        | "VIRTUAL_ENV"
+        | "SSH_AUTH_SOCK"
+        | "DISPLAY"
+        | "WAYLAND_DISPLAY"
+        | "DBUS_SESSION_BUS_ADDRESS"
+        | "LANG" => true,
+        _ => name
+            .strip_prefix("LC_")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(in_name)),
+    }
+}
+
 /// Whether `program` is an executable file in one of the directories of `path` (a `PATH`
 /// value). A program given with a `/` is checked where it is.
 pub fn on_path(program: &str, path: &OsStr) -> bool {
@@ -619,6 +638,12 @@ pub(super) mod testing {
     /// As [`script`], for what only bash does. `None` on Windows.
     pub fn bash(script: &str) -> Option<(String, Vec<String>)> {
         Some(run_by("/bin/bash", script))
+    }
+
+    /// A command for [`shell`] that prints the value of the variable `name` in square brackets, or
+    /// `[not set]`, on a line of its own.
+    pub fn echo_var(name: &str) -> String {
+        format!("printf '[%s]\\n' \"${{{name}-not set}}\"")
     }
 
     /// Where a test's listener is bound: a path no other test has, in a directory of its own

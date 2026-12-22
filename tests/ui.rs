@@ -11,7 +11,7 @@ use stalldeck::app::{Deck, Prefix};
 use stalldeck::hub::LogLevel;
 use stalldeck::limits::{Reading, Source, Window};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
-use stalldeck::pty::{Kind, Pane};
+use stalldeck::pty::{ClientEnv, Kind, Pane};
 use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, start, start_with};
 use stalldeck::ui;
 use stalldeck::wake::Wake;
@@ -557,6 +557,7 @@ fn add_labelled(d: &mut Deck, kind: Kind) {
         kind,
         common::shell().into(),
         &[],
+        &ClientEnv::default(),
         &std::env::temp_dir(),
         (24, 80),
         100,
