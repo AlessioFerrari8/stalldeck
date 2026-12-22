@@ -10,6 +10,8 @@
 //! that others could be using is touched on the strength of it alone: a socket that answers stays (see
 //! `remove_leftover`), and on its way out a daemon removes the socket it has made and no other.
 //!
+//! A signal that asks it to end (`SIGTERM`, `SIGINT`) has it end as a client's request does.
+//!
 //! It stays in the folder it was started in, as a relative `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
 //! `STALLDECK_LIMITS_DIR` counts from there for as long as it runs.
 
@@ -17,6 +19,7 @@ use super::log::{Event, Log};
 use super::report::Report;
 use super::{Config, Daemon, Deadlines};
 use crate::hub::Hub;
+use crate::kept;
 use crate::layout;
 use crate::limits::launch::TapSetup;
 use crate::platform;
@@ -122,7 +125,16 @@ fn serve(flags: &Flags, log: &Arc<Log>) -> Result<()> {
             drop(done);
         })
         .context("cannot start the log's thread")?;
-    let daemon = Daemon::start(config(flags, &place, reports))?;
+    // Before there is anything to end: a signal that comes meanwhile is seen to as soon as there is.
+    let (running, started) = channel::<Arc<Daemon>>();
+    platform::daemon_signals(move || {
+        if let Ok(daemon) = started.recv() {
+            daemon.shutdown();
+        }
+    })
+    .context("cannot wait for signals")?;
+    let daemon = Arc::new(Daemon::start(config(flags, &place, reports))?);
+    let _ = running.send(daemon.clone());
     log.note(Event::Started);
     // What the log makes of a panic can be seen only with a real one.
     #[cfg(debug_assertions)]
@@ -173,6 +185,11 @@ fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
     let mut hub = Hub::new(stats::start(stats_options(flags, &tap), wake.clone()), wake);
     hub.history = flags.history;
     hub.layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
+    hub.state_dir = platform::state_dir(&platform::process_env);
+    if let Some(dir) = &hub.state_dir {
+        let left = kept::leftovers(dir, &platform::process_start);
+        hub.report_leftovers(left);
+    }
     hub.tap = tap;
     for note in notes {
         hub.limits_note(note);

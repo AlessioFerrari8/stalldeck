@@ -1,14 +1,16 @@
-//! One agent running in a pseudo-terminal, with its screen kept up to date by an [`Emulator`].
+//! One agent running in a pseudo-terminal, with its screen kept up to date by an [`Emulator`]. How its
+//! program ends is in [`crate::program`].
 
 use crate::emu::Emulator;
 use crate::frame::Frame;
 use crate::model::{Agent, PaneState};
-use crate::platform;
+use crate::platform::{self, End};
+use crate::program::{Endings, GRACE, Program};
 use crate::screen::Screen;
 use crate::wake::{Wake, lock};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
@@ -16,11 +18,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Lines of history a pane keeps when `--history` is not given. At 200 columns a full history
 /// of this size takes about 24 MB, since every cell is 24 bytes.
 pub const DEFAULT_HISTORY: usize = 5000;
+
+/// How long an exit code is asked for once a program has hung up, before the pane shows as exited without one.
+/// The system knows it a moment later, unless what hung up was not the end of the program (spec §4.3).
+const CODE_WITHIN: Duration = Duration::from_secs(1);
 
 /// What runs inside a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +137,8 @@ struct Changes {
     wake: Arc<Wake>,
     /// Those who watch this pane, each under a number of its own.
     watchers: Mutex<Vec<(u64, Weak<dyn Watcher>)>>,
+    /// Whether the pane is gone, and with it all who could want to know.
+    over: AtomicBool,
 }
 
 impl Changes {
@@ -139,12 +147,16 @@ impl Changes {
             rev: AtomicU64::new(0),
             wake,
             watchers: Mutex::default(),
+            over: AtomicBool::new(false),
         }
     }
 
     /// To be called after the change: a look in between then costs one more look, and no change is
     /// missed.
     fn tell(&self) {
+        if self.over.load(Ordering::Acquire) {
+            return;
+        }
         self.rev.fetch_add(1, Ordering::Release);
         self.wake.raise();
         lock(&self.watchers).retain(|(_, watcher)| {
@@ -246,11 +258,17 @@ pub struct Pane {
     /// and the replies to the program's terminal queries, in the order they come.
     input: Sender<Vec<u8>>,
     sizing: Arc<Sizing>,
-    child: Box<dyn Child + Send + Sync>,
+    program: Arc<Program>,
+    /// How the program was started, for people to read.
+    pub command: String,
+    /// What sees to it that the program ends once it is told to. The panes of a Hub have one together.
+    pub endings: Arc<Endings>,
+    /// What the drop of the pane does to its program. `None`, for a pane that nobody has closed, kills it at
+    /// once. `Some`, for one that was, hangs it up first and gives it [`GRACE`] to clean up. What is in there
+    /// is kept until the program is gone.
+    pub closing: Option<Box<dyn Send + Sync>>,
     exited: Arc<AtomicBool>,
     changes: Arc<Changes>,
-    /// Exit code, kept once the program has been reaped.
-    exit: Option<u32>,
     /// Runs when the pane is dropped, for a test of what a slow drop holds up.
     #[cfg(test)]
     pub(crate) on_drop: Option<Box<dyn FnOnce() + Send>>,
@@ -293,14 +311,16 @@ impl Pane {
         env.apply(&mut cmd, std::env::vars_os().map(|(name, _)| name));
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // All that can fail comes before the program, but for the threads.
+        let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
+        let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| anyhow!("cannot start `{program}`: {e}"))?;
         drop(pair.slave);
-        let pid = child.process_id();
-        let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
-        let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
+        let running = Program::adopt(child).with_context(|| format!("cannot start `{program}`"))?;
+        let running = Arc::new(running);
         let (input, queued) = mpsc::channel::<Vec<u8>>();
         let screen = Screen::new(Emulator::new(rows, cols, history));
         let exited = Arc::new(AtomicBool::new(false));
@@ -310,13 +330,13 @@ impl Pane {
             pty: Mutex::new((pair.master, (rows, cols))),
         };
 
-        // From here on an error drops the pane, which kills the program.
+        // From here on an error drops the pane, which ends the program.
         let pane = Pane {
             id,
             kind,
             cwd: cwd.to_path_buf(),
             spawned_at: Utc::now(),
-            pid,
+            pid: Some(running.pid()),
             name: None,
             last_session: None,
             resumed: None,
@@ -325,17 +345,19 @@ impl Pane {
             screen: screen.clone(),
             input: input.clone(),
             sizing: Arc::new(sizing),
-            child,
+            program: running.clone(),
+            command: program,
+            endings: Arc::default(),
+            closing: None,
             exited: exited.clone(),
             changes: changes.clone(),
-            exit: None,
             #[cfg(test)]
             on_drop: None,
         };
 
         std::thread::Builder::new()
             .name(format!("pane-{id}"))
-            .spawn(move || reader_thread(reader, &screen, &input, &exited, &changes))
+            .spawn(move || reader_thread(reader, &screen, &input, &running, &exited, &changes))
             .context("cannot start the pty reader thread")?;
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
@@ -407,17 +429,28 @@ impl Pane {
         lock(&self.changes.watchers).iter().any(|(id, _)| *id == who)
     }
 
+    /// Whether the terminal of the program has hung up, which is mostly the end of the program. While
+    /// something that it started keeps the terminal open the pane is one that runs, as in any terminal:
+    /// closing it ends that, too.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
     }
 
-    /// Exit code once the program is gone. It is asked for once more on each call until the
-    /// program has been reaped, then remembered.
+    /// Exit code once the program is gone, which is asked for on each call until it is. A pane that has
+    /// exited has it, but when its program closed the terminal and goes on.
     pub fn exit_code(&mut self) -> Option<u32> {
-        if self.exit.is_none() {
-            self.exit = self.child.try_wait().ok().flatten().map(|s| s.exit_code());
-        }
-        self.exit
+        self.program.exit_code()
+    }
+
+    /// Whether the program is gone. One that has closed its terminal can go on after the pane has exited.
+    pub fn is_gone(&self) -> bool {
+        self.program.is_gone()
+    }
+
+    /// What tells the program from all others, also for another process: its pid and its start. `None` when
+    /// it is gone.
+    pub fn mark(&self) -> Option<(u32, u64)> {
+        self.program.mark()
     }
 
     /// The window title its program set. Like `history` and the modes below, it is what the last
@@ -504,12 +537,19 @@ impl Pane {
         self.screen.emu_for_test()
     }
 
-    /// Asks the program to stop. Dropping the pane kills it as well.
+    /// Has the program end, while the pane stays: it is hung up, and killed after [`GRACE`].
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        self.endings.end(&self.program, End::HangUp);
+    }
+
+    /// For tests that count the signals: none is sent from now on.
+    #[cfg(test)]
+    pub(crate) fn only_count(&self) -> platform::Sent {
+        self.program.only_count()
     }
 }
 
+/// Has the program end, as [`Pane::closing`] says, and does not wait for it.
 impl Drop for Pane {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -517,19 +557,28 @@ impl Drop for Pane {
             on_drop();
         }
         // What the program leaves running can hold the pty open and print on. The reader thread goes on
-        // with it, and is not to wake those who showed the pane for each piece.
+        // with it, and is not to wake anybody for each piece.
+        self.changes.over.store(true, Ordering::Release);
         lock(&self.changes.watchers).clear();
-        let _ = self.child.kill();
+        let how = match self.closing.take() {
+            Some(held) => {
+                self.program.hold(held);
+                End::HangUp
+            }
+            None => End::Kill,
+        };
+        self.endings.end(&self.program, how);
     }
 }
 
-/// The reader thread: reads until the program's side of the pty closes, then marks the pane
-/// exited. A panic while reading or parsing ends only this pane, which then shows as exited
+/// The reader thread: reads until the program's side of the pty closes, asks for the exit code, then marks
+/// the pane exited. A panic while reading or parsing ends only this pane, which then shows as exited
 /// like any other, instead of staying "running" with a screen that no longer changes.
 fn reader_thread(
     reader: Box<dyn Read + Send>,
     screen: &Screen,
     input: &Sender<Vec<u8>>,
+    program: &Program,
     exited: &AtomicBool,
     changes: &Changes,
 ) {
@@ -539,8 +588,16 @@ fn reader_thread(
     if read.is_ok() {
         screen.change(Emulator::flush_sync);
     }
+    let gone = program.goes_within(CODE_WITHIN);
     exited.store(true, Ordering::Release);
     changes.tell();
+    if !gone {
+        // It has closed its terminal and goes on. There is nobody else who would notice its end.
+        platform::wait_for_child(program.pid());
+        // When it was told to end, others may still have their time to follow it.
+        program.goes_within(GRACE + CODE_WITHIN);
+        changes.tell();
+    }
 }
 
 /// Chunks of output read but not yet parsed. With 16 KiB reads this bounds what a slow parser
@@ -617,8 +674,8 @@ fn read_output(mut reader: Box<dyn Read + Send>, screen: &Screen, input: &Sender
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::testing;
-    use std::time::{Duration, Instant};
+    use crate::hub::testing::wait_until;
+    use crate::platform::testing::{self, TempDir};
 
     /// A 10x40 pane running `program` in the temporary directory.
     fn spawn((program, args): (String, Vec<String>)) -> (Pane, Arc<Wake>) {
@@ -713,12 +770,15 @@ mod tests {
                 panic!("the reader broke");
             }
         }
+        let Some((pane, _)) = run("exit 3", Some("exit 3")) else {
+            return;
+        };
         let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
         let (wake, exited) = (Arc::new(Wake::default()), AtomicBool::new(false));
         let changes = Changes::new(wake.clone());
         std::thread::scope(|s| {
-            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &exited, &changes));
+            s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &pane.program, &exited, &changes));
         });
         assert!(exited.load(Ordering::Acquire));
         assert!(wake.count() > 0);
@@ -809,14 +869,128 @@ mod tests {
         let Some((mut pane, _)) = run("exit 3", Some("exit 3")) else {
             return;
         };
-        let end = Instant::now() + Duration::from_secs(5);
-        // The pty hangs up a moment before the program can be reaped, which is why
-        // `exit_code` asks again on each call.
-        while (!pane.exited() || pane.exit_code().is_none()) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(pane.exited());
+        wait_until("the program to exit", || pane.exited());
+        assert!(pane.is_gone(), "nobody has asked but the reader thread");
         assert_eq!(pane.exit_code(), Some(3));
+        assert_eq!(pane.mark(), None);
+    }
+
+    #[test]
+    fn a_program_that_lets_go_of_its_terminal_tells_its_code_at_its_end() {
+        // Its last words come with the end of the terminal, so it is known when that was.
+        let file = TempDir::new("lets-go");
+        let go_on = file.path().join("go-on");
+        let script = format!(
+            "exec <&- >&- 2>&-; while ! [ -e '{}' ]; do sleep 0.05; done; exit 6",
+            go_on.display()
+        );
+        let Some((mut pane, wake)) = run(&script, None) else {
+            return;
+        };
+        let from = Instant::now();
+        wait_until("the terminal to hang up", || pane.exited());
+        assert!(from.elapsed() >= CODE_WITHIN, "the end of the program was waited for");
+        assert!(!pane.is_gone() && pane.mark().is_some());
+        assert_eq!(pane.exit_code(), None);
+        let (rev, woken) = (pane.rev(), wake.count());
+        std::fs::write(&go_on, "").unwrap();
+        wait_until("it to be told", || pane.rev() > rev);
+        assert!(wake.count() > woken);
+        assert_eq!(pane.exit_code(), Some(6));
+    }
+
+    /// Waits until the process `pid` is no more, not even as one to be reaped.
+    fn leaves(pid: u32) {
+        wait_until("the process to be reaped", || !testing::is_there(pid));
+    }
+
+    /// A program that does not mind a hang-up, when it runs.
+    fn stubborn() -> Option<(Pane, u32)> {
+        let (mut pane, _) = run("trap '' HUP; echo ready; while :; do sleep 0.1; done", None)?;
+        wait_for(&mut pane, "ready");
+        let pid = pane.pid.expect("its pid");
+        Some((pane, pid))
+    }
+
+    #[test]
+    fn a_dropped_pane_is_killed_at_once() {
+        let Some((pane, pid)) = stubborn() else {
+            return;
+        };
+        let from = Instant::now();
+        drop(pane);
+        assert!(
+            from.elapsed() < Duration::from_millis(500),
+            "it took {:?}",
+            from.elapsed()
+        );
+        leaves(pid);
+        assert!(from.elapsed() < GRACE, "{:?}", from.elapsed());
+    }
+
+    #[test]
+    fn a_closed_pane_leaves_no_zombie() {
+        let Some((mut pane, pid)) = stubborn() else {
+            return;
+        };
+        let held = Arc::new(());
+        pane.closing = Some(Box::new(held.clone()));
+        let from = Instant::now();
+        drop(pane);
+        assert!(
+            from.elapsed() < Duration::from_millis(500),
+            "it took {:?}",
+            from.elapsed()
+        );
+        assert_eq!(Arc::strong_count(&held), 2, "the program is not gone yet");
+        leaves(pid);
+        assert!(from.elapsed() >= GRACE, "it had only {:?}", from.elapsed());
+        wait_until("the rest to be let go", || Arc::strong_count(&held) == 1);
+    }
+
+    #[test]
+    fn what_is_left_of_a_dropped_pane_wakes_nobody() {
+        // In a group of its own it is not ended with the pane, and it keeps the terminal open.
+        let dir = TempDir::new("left-running");
+        let (stop, pid_file) = (dir.path().join("stop"), dir.path().join("pid"));
+        let prints = format!("while ! [ -e '{}' ]; do echo on; sleep 0.02; done", stop.display());
+        let script = format!("set -m; {{ {prints}; }} & echo $! > '{}'; wait", pid_file.display());
+        let Some((mut pane, wake)) = run(&script, None) else {
+            return;
+        };
+        wait_for(&mut pane, "on");
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // Ended also when the test fails: the loop sees the file before the folder goes, and the folder stays
+        // until it is gone.
+        struct Stop {
+            file: std::path::PathBuf,
+            pid: u32,
+        }
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.file, "");
+                let until = Instant::now() + Duration::from_secs(5);
+                while testing::is_there(self.pid) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let _stop = Stop { file: stop, pid };
+        let (screen, pushed) = (pane.screen().clone(), |screen: &Screen| screen.read(Emulator::pushed));
+        drop(pane);
+        let (woken, before) = (wake.count(), pushed(&screen));
+        wait_until("more output", || pushed(&screen) > before);
+        std::thread::sleep(Duration::from_millis(200));
+        // One may have been on its way.
+        assert!(wake.count() <= woken + 1, "{} times", wake.count() - woken);
     }
 
     #[test]
@@ -1236,7 +1410,7 @@ mod tests {
 
     #[test]
     fn try_scan_text_gives_none_for_an_exited_pane() {
-        let Some((mut pane, _)) = run("echo bye", None) else {
+        let Some((pane, _)) = run("echo bye", None) else {
             return;
         };
         let end = Instant::now() + Duration::from_secs(5);
@@ -1245,7 +1419,6 @@ mod tests {
         }
         assert!(pane.exited());
         assert_eq!(pane.try_scan_text(0), None);
-        let _ = pane.exit_code();
     }
 
     #[test]

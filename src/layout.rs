@@ -5,8 +5,9 @@
 use crate::platform;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// The format written today. A file with another version is refused, not guessed at.
 pub const VERSION: u32 = 1;
@@ -16,6 +17,11 @@ pub const LAST: &str = "last";
 pub const NAME_MAX: usize = 64;
 /// The largest layout file read. One of a hundred panes is some 20 KB.
 const FILE_MAX: u64 = 1 << 20;
+
+/// How long another process that writes the same layout is waited for, and how long between two looks. It
+/// takes about a millisecond, but for one that died in the middle.
+const TURN_WITHIN: Duration = Duration::from_millis(500);
+const TURN_PAUSE: Duration = Duration::from_millis(2);
 
 /// One pane as saved.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -60,25 +66,24 @@ fn path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{name}.json")))
 }
 
-/// Writes `l` as `<dir>/<name>.json`, creating `dir` if needed. The file is written beside
-/// its place and then renamed over it, so a crash never leaves half a layout. The temporary
-/// file is unique to this process and call: decks that end together (a closed tmux server
-/// ends them all) each save `last` without touching each other's half-written file, and the
-/// last rename wins whole.
+/// Writes `l` as `<dir>/<name>.json`, creating `dir` if needed. Both are for this user only: the names of
+/// the folders and the ids of the sessions say what somebody works on. The file is written beside its place
+/// and then renamed over it, so a crash never leaves half a layout. Of several processes that write it at the
+/// same time (each daemon keeps `last`, and a closed tmux server ends many decks) each waits for the others
+/// for a moment, and the last one wins whole.
 pub fn save(dir: &Path, name: &str, l: &Layout) -> Result<PathBuf> {
-    static SAVES: AtomicUsize = AtomicUsize::new(0);
     let target = path(dir, name)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{name}.json.{}-{n}.tmp", std::process::id()));
-    let json = serde_json::to_string_pretty(l)?;
-    let written = std::fs::write(&tmp, json + "\n")
-        .with_context(|| format!("cannot write {}", tmp.display()))
-        .and_then(|()| std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display())));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map(|()| target)
+    platform::create_private_dirs(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let json = serde_json::to_string_pretty(l)? + "\n";
+    let until = Instant::now() + TURN_WITHIN;
+    let written = loop {
+        match platform::write_private(&target, json.as_bytes()) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && Instant::now() < until => std::thread::sleep(TURN_PAUSE),
+            written => break written,
+        }
+    };
+    written.with_context(|| format!("cannot write {}", target.display()))?;
+    Ok(target)
 }
 
 /// Reads `<dir>/<name>.json`, which may be a link. What is no regular file is refused, since a read
@@ -110,8 +115,8 @@ pub fn load(dir: &Path, name: &str) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::testing::{self, TempDir};
-    use std::time::Duration;
+    use crate::platform::testing::{self, TempDir, mode_of, set_mode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fresh directory under the system temp dir, unique to this process and call.
     fn scratch() -> PathBuf {
@@ -198,6 +203,37 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("no layout named `nope`"));
         assert!(future.unwrap_err().to_string().contains("version 2"));
         assert!(unsafe_name.is_err());
+    }
+
+    #[test]
+    fn a_layout_is_for_its_user_only() {
+        let config = TempDir::new("layout-modes");
+        let dir = config.path().join("stalldeck/layouts");
+        let file = save(&dir, "work", &sample()).unwrap();
+        let modes = || [&file, &dir, &config.path().join("stalldeck")].map(|path| mode_of(path));
+        assert_eq!(modes(), [Some(0o600), Some(0o700), Some(0o700)]);
+        // What the user has opened up stays so, but the file is made anew.
+        set_mode(&file, 0o644).unwrap();
+        set_mode(&dir, 0o755).unwrap();
+        save(&dir, "work", &sample()).unwrap();
+        assert_eq!(modes(), [Some(0o600), Some(0o755), Some(0o700)]);
+    }
+
+    #[test]
+    fn another_process_that_writes_the_layout_is_waited_for() {
+        let dir = TempDir::new("layout-turn");
+        // What it has not renamed yet.
+        let half = dir.path().join(".last.json.tmp");
+        std::fs::write(&half, "{").unwrap();
+        let from = Instant::now();
+        assert!(save(dir.path(), LAST, &sample()).is_err(), "it takes too long");
+        assert!(from.elapsed() >= TURN_WITHIN);
+        let (file, done) = (dir.path().to_path_buf(), half.clone());
+        let saved = testing::in_thread(move || save(&file, LAST, &sample()).map(drop).map_err(|e| e.to_string()));
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::remove_file(&done).unwrap();
+        assert_eq!(saved.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        assert_eq!(load(dir.path(), LAST).unwrap(), sample());
     }
 
     #[test]

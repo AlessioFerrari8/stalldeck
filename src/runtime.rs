@@ -66,8 +66,9 @@ pub fn no_daemon(socket: &Path) -> String {
 
 /// How long to leave a lock or a socket alone that was not to be had.
 pub const RETRY: Duration = Duration::from_millis(25);
-/// How long a daemon that has removed its socket is given to be gone.
-pub const LEAVING: Duration = Duration::from_secs(2);
+/// How long a daemon that has removed its socket is given to be gone. It waits for the programs in its panes to
+/// clean up, which is over in four seconds at the very most (see [`crate::daemon`]).
+pub const LEAVING: Duration = Duration::from_secs(5);
 
 /// A lock file that is held, until this is dropped.
 #[derive(Debug)]

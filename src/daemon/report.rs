@@ -20,6 +20,10 @@ pub enum Report {
     AcceptFailed(ErrorKind),
     /// Threads that had not ended when the daemon had, and were left behind.
     ThreadsLeft(usize),
+    /// Programs that had not ended when the daemon had, although they were killed.
+    ProgramsLeft(usize),
+    /// What is kept of the panes on disk could not be written: `last`, or the list of the programs.
+    NotKept(ErrorKind),
     /// The daemon has ended. The last report, but for those of threads that were left behind.
     Ended,
 }
@@ -35,6 +39,8 @@ impl fmt::Display for Report {
             }
             Report::AcceptFailed(kind) => write!(f, "no connection can be taken: {kind}"),
             Report::ThreadsLeft(left) => write!(f, "threads left behind at the end: {left}"),
+            Report::ProgramsLeft(left) => write!(f, "programs that do not end though they were killed: {left}"),
+            Report::NotKept(kind) => write!(f, "the state of the panes could not be written: {kind}"),
             Report::Ended => f.write_str("the daemon has ended"),
         }
     }

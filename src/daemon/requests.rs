@@ -7,9 +7,10 @@ use super::Shared;
 use super::client::Client;
 use super::sender::BUSY_PAUSE;
 use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name};
+use crate::kept::{self, Known, LeftoverEnd};
 use crate::layout::{self, SavedPane};
 use crate::platform;
-use crate::proto::{ClientMsg, PaneId, ReplyBody, Request, UiState, WireKind};
+use crate::proto::{ClientMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
 use crate::pty::{ClientEnv, Kind, Resize};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyEventKind};
@@ -152,7 +153,27 @@ impl Shared {
                 size,
             } => self.load_layout(client, &name, resume, &ClientEnv::new(env), clamp(size)),
             Request::KillServer => Ok(ReplyBody::Done),
+            Request::Leftovers => {
+                let left = self.with_hub(|hub, _| hub.leftovers().to_vec());
+                let running = kept::still_running(&left, &platform::process_start).into_iter();
+                let running = running.map(|Known { pid, command, .. }| Leftover { pid, command });
+                Ok(ReplyBody::Leftovers(running.collect()))
+            }
+            Request::EndLeftovers { pids } => Ok(ReplyBody::LeftoversEnded(self.end_leftovers(&pids))),
         }
+    }
+
+    /// Ends those of `pids` that a daemon which died has left running, and nobody else: the list is the
+    /// daemon's own, and whether each is still the same process is looked at right before.
+    fn end_leftovers(&self, pids: &[u32]) -> Vec<(u32, WireLeftoverEnd)> {
+        let left = self.with_hub(|hub, _| hub.leftovers().to_vec());
+        let end = |&pid: &u32| (pid, kept::end_leftover(&left, pid, &platform::process_start));
+        let ended: Vec<(u32, LeftoverEnd)> = pids.iter().map(end).collect();
+        // One that could not be ended is still there to be listed.
+        let over = ended.iter().filter(|(_, end)| *end != LeftoverEnd::Refused);
+        let over: Vec<u32> = over.map(|&(pid, _)| pid).collect();
+        self.with_hub(|hub, _| hub.forget_leftovers(&over));
+        ended.into_iter().map(|(pid, end)| (pid, end.into())).collect()
     }
 
     fn new_pane(
@@ -179,7 +200,7 @@ impl Shared {
     /// answer that names it comes after the list that has it.
     ///
     /// Once the end has begun no pane goes in: the panes are ended only once, and one that came after
-    /// that would have a program nobody ends. It is ended here, when it is dropped.
+    /// that would have a program nobody ends. It is ended here, by its drop.
     fn start(&self, mut launch: Launch, env: ClientEnv) -> Result<PaneId> {
         launch.env = env;
         let mut started = Some(launch.spawn());

@@ -1,7 +1,7 @@
 //! What every client is told, and the view the next one starts from.
 
 use super::client::Client;
-use crate::hub::{Hub, HubEvent};
+use crate::hub::{Hub, HubEvent, View};
 use crate::proto::{DaemonMsg, DaemonOpts, LogEntryView, PaneId, PaneMeta, StatsView, UiState};
 use chrono::Utc;
 use std::collections::HashSet;
@@ -187,6 +187,11 @@ impl Audience {
             member.ui = Some(self.ui);
         }
         self.ui
+    }
+
+    /// The view that is kept with the panes, for the next daemon: the one that the next client gets.
+    pub fn kept_view(&self) -> View {
+        self.ui.into()
     }
 
     /// What `client` shows, as far as it has said.

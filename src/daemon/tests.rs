@@ -31,29 +31,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Barrier, Weak};
+use std::thread;
 
 /// The name that makes the thread which is asked to give it to a pane panic, with the Hub locked.
 pub const PANIC: &str = "panic with the Hub locked";
 
 /// As long as a pane has this name, each round of the keeper panics, with the Hub locked.
 pub const PANIC_ROUND: &str = "panic in each round";
-
-/// The program of a pane with this name ends between two steps of the keeper (see [`end_unseen`]).
-pub const ENDS_UNSEEN: &str = "ends unseen";
-
-/// Runs in each round of the keeper, right after the clients were told: ends the program of a pane
-/// called [`ENDS_UNSEEN`] that they have just heard has hung up, and has its exit code be known
-/// before the round goes on.
-pub fn end_unseen(hub: &mut Hub, audience: &Audience) {
-    let told = |id: PaneId| audience.told_panes().iter().find(|p| p.id == id);
-    for pane in &mut hub.panes {
-        if pane.name.as_deref() == Some(ENDS_UNSEEN) && told(pane.id).is_some_and(|p| p.exited && p.exit_code.is_none())
-        {
-            pane.kill();
-            wait_until("the program to end", || pane.exit_code().is_some());
-        }
-    }
-}
 
 /// What a test has happen while a picture is made for a client, whose number the first argument is.
 #[derive(Default)]
@@ -1040,35 +1024,16 @@ fn a_new_panes_reply_follows_the_panes_that_show_it() {
 fn an_exit_is_told_without_anybody_asking() {
     let daemon = daemon();
     let mut client = TestClient::attach(&daemon);
-    // It lets go of the terminal a while before it ends, so the code comes later than the exit.
-    let Some(pane) = client.run("read x; exec <&- >&- 2>&-; sleep 0.4; exit 3") else {
+    // It lets go of the terminal a while before it ends, which is waited for.
+    let Some(pane) = client.run("read x; exec <&- >&- 2>&-; sleep 0.2; exit 3") else {
         return;
     };
     let pid = client.panes[0].pid;
     assert!(pid.is_some() && !client.panes[0].exited);
     daemon.with_hub(|hub, _| hub.paste(pane, "\n"));
     client.panes_until("the exit", |panes| panes[0].exited);
-    assert_eq!(client.panes[0].exit_code, None);
-    client.panes_until("the exit code", |panes| panes[0].exit_code == Some(3));
+    assert_eq!(client.panes[0].exit_code, Some(3), "it comes with the news");
     assert_eq!((client.panes[0].id, client.panes[0].pid), (pane, pid));
-}
-
-#[test]
-fn an_exit_code_that_comes_right_after_a_round_is_told() {
-    let daemon = daemon();
-    let mut client = TestClient::attach(&daemon);
-    // It hangs up and goes on running, until it is ended behind the back of the round.
-    let Some((_, args)) = testing::script("exec sleep 30 <&- >&- 2>&-", None) else {
-        return;
-    };
-    let mut req = new_pane(WireKind::Shell, args);
-    if let Request::NewPane { name, .. } = &mut req {
-        *name = Some(ENDS_UNSEEN.into());
-    }
-    pane_of(client.ask(req));
-    client.panes_until("the exit", |panes| panes[0].exited);
-    assert_eq!(client.panes[0].exit_code, None);
-    client.panes_until("the exit code", |panes| panes[0].exit_code.is_some());
 }
 
 #[test]
@@ -1081,7 +1046,7 @@ fn an_exit_before_the_pane_is_in_is_told_with_its_code() {
     }
     client.panes_until("the pane", |panes| !panes.is_empty());
     assert_eq!((client.panes[0].exited, client.panes[0].exit_code), (true, None));
-    // It has hung up long ago, so its end is nothing that anybody is woken for.
+    // It has hung up long ago, and only now it ends.
     daemon.with_hub(|hub, _| hub.panes[0].kill());
     client.panes_until("the exit code", |panes| panes[0].exit_code.is_some());
 }
@@ -2635,15 +2600,17 @@ fn what_a_closed_pane_left_running_wakes_nobody() {
     let daemon = daemon();
     daemon.polled();
     let mut client = TestClient::attach(&daemon);
-    // The loop does not end with the pane and holds its pty open. It ends with the folder, or when
-    // nobody is left who reads what it prints.
+    // The loop is a job with a group of its own, so it does not end with the pane, and holds its pty open. It
+    // ends with the folder, or when nobody is left who reads what it prints.
     let there = dir.path().display();
-    let script = format!("(trap '' HUP; while [ -e '{there}' ] && echo out; do :; done) & sleep 30");
+    let script = format!("set -m; (trap '' HUP; while [ -e '{there}' ] && echo out; do :; done) & sleep 30");
     let Some(pane) = client.run(&script) else { return };
     client.show(&[pane], SIZE);
     client.picture_until(pane, "its output", |p| p.has("out"));
     let screen = daemon.with_hub(|hub, _| hub.pane(pane).expect("the pane").screen().clone());
     client.ask(Request::Close { pane }).unwrap();
+    let endings = daemon.with_hub(|hub, _| hub.endings().clone());
+    assert_eq!(endings.wait(SOON), 0, "the program of the pane is gone");
     let turns = daemon.settled_turns(0);
     let pushed = || screen.read(Emulator::pushed).expect("a screen that is not broken");
     let before = pushed();

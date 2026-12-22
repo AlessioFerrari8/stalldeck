@@ -111,6 +111,15 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     done
 }
 
+/// How a program is told to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Its terminal is gone. It can still clean up, or not mind.
+    HangUp,
+    /// At once.
+    Kill,
+}
+
 /// What the terminal has for the deck.
 #[derive(Debug, PartialEq)]
 pub enum Tty {

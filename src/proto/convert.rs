@@ -7,10 +7,11 @@
 
 use super::{
     AgentLimitsView, EventView, LedgerView, LimitsView, LogEntryView, PaneMeta, SessionView, ShownView, StatusView,
-    TokensView, UiState, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLevel, WireSource,
-    WireWindow,
+    TokensView, UiState, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLeftoverEnd,
+    WireLevel, WireSource, WireWindow,
 };
 use crate::hub::{LedgerEntry, LogEntry, LogLevel, View};
+use crate::kept::LeftoverEnd;
 use crate::limits::{self, AgentLimits, Shown, Source, Window};
 use crate::model::{Agent, Event, EventKind, PaneState, Session, Status, TokenUsage};
 use crate::pty::Kind;
@@ -47,6 +48,7 @@ same_cases!(WireLevel, LogLevel, [Info, Warn, Bad]);
 same_cases!(WireWindow, Window, [FiveHour, Weekly, Quota]);
 same_cases!(WireSource, Source, [StatusLine, Rollout, Session, Screen]);
 same_cases!(WireKeyKind, KeyEventKind, [Press, Repeat, Release]);
+same_cases!(WireLeftoverEnd, LeftoverEnd, [Ended, Gone, Recycled, Refused]);
 
 impl From<View> for UiState {
     fn from(View { focus, grid, sidebar }: View) -> UiState {

@@ -11,8 +11,10 @@
 //! | `client-N`, one per connection | the handshake, then carries out what the client sends | a read | bytes; its connection being interrupted |
 //! | `client-N-out`, one per client | writes the client's queue, then the pictures of the panes it shows ([`sender`]) | its [`outbox`], or the time when a pane may be looked at again | something queued; a change of a pane it shows, unless it waits for that time; the outbox being closed |
 //! | `reaper` | ends the connections that were silent too long or have too much waiting, and at the end all that are left; has the daemon end when nobody has come in the time for the first client | the next time that is up, if any | a new connection, one to end or one that ended; the end |
-//! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit, an exit code | the [`Wake`] of the panes, or the time when a scan or an exit code is due | a pane that comes or goes, its output or exit, a poll; the end |
+//! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit | the [`Wake`] of the panes, or the time when a scan is due | a pane that comes or goes, its output or exit, a poll; the end |
 //! | `stats` ([`crate::stats`]) | polls the transcripts | its interval | the interval; the end |
+//! | `files`, only while there is something to write | keeps the deck and the list of its programs on disk ([`crate::kept`]) | the disk | |
+//! | `endings` ([`crate::program`]), only while a program is ending | kills what does not end by itself, and reaps it | the time to look again | another program that is to end |
 //!
 //! Each pane has threads of its own besides (see [`crate::pty`]). When nothing happens none of them
 //! wakes up but `stats`.
@@ -24,7 +26,8 @@
 //! 2. a client's [`view`](client::Client::view), which its reader and its sender share;
 //! 3. a pane's emulator ([`crate::screen`]);
 //! 4. those that are held for a few lines: what the screen publishes and who wants a turn with it, a
-//!    pane's sizes, its watchers and after them a client's outbox, the Reaper's and a [`Wake`]'s.
+//!    pane's sizes, its watchers and after them a client's outbox, what is known of its program, the
+//!    Reaper's and a [`Wake`]'s.
 //!
 //! The Hub's lock is what everybody waits for, so nobody who has it waits for one that can be held
 //! for long. Those are the second and the third: a program that floods its screen has the emulator
@@ -35,15 +38,18 @@
 //! that asked for it.
 //!
 //! No thread writes to a client, starts or ends a program or touches a file while it holds any of
-//! them. Every lock is recovered after a panic but an emulator's, which is given up with its pane.
+//! them, but for the signal itself, which is sent with the lock of that program held and nothing else.
+//! Every lock is recovered after a panic but an emulator's, which is given up with its pane.
 //!
 //! **The end** begins with [`Shared::begin_end`] on any thread, or by itself when a client leaves a
 //! daemon without panes or none has come in time ([`Shared::leave_if_empty`]), and is carried out by the
-//! thread that is in [`Daemon::wait`]. That one starts a thread which waits for `stats`, so that all can
-//! be waited for with one limit, and then one for each pane that is left, to end its program.
+//! thread that is in [`Daemon::wait`], once, whoever else waits for it ([`Shared::finish`]). The programs
+//! are all hung up first, so that the time they have to clean up runs once for all of them, and while the
+//! threads are waited for. Nothing is waited for without a limit: with [`Deadlines::default`] the end
+//! takes four seconds at the very most, and a moment when every program minds a hang-up.
 //!
 //! **The process** around it is in [`process`]: the lock that makes it the only one, what it is
-//! started with, and its [`log`].
+//! started with, the signals that end it, and its [`log`].
 
 mod audience;
 mod client;
@@ -65,26 +71,33 @@ mod tests;
 pub use report::{Report, Why};
 
 use crate::hub::{Hub, lock_hub};
+use crate::kept::{Files, Kept};
 use crate::platform::{self, SocketId};
+use crate::program::GRACE;
 use crate::proto::{DaemonMsg, DaemonOpts};
 use crate::transport::{Conn, Listener};
 use crate::wake::{Wake, lock};
 use anyhow::{Context, Result};
 use audience::Audience;
 use reaper::Reaper;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 use threads::Threads;
+
+/// How long the programs are waited for at the end, after the time they have to clean up: what is killed is
+/// gone in a moment, but for one that hangs in the system.
+const KILLED_WITHIN: Duration = Duration::from_millis(500);
+/// How long the last state of the panes may take to be written: a disk that does not answer holds up no exit.
+const KEPT_WITHIN: Duration = Duration::from_millis(500);
 
 /// All a daemon is made of.
 pub struct Config {
     /// Where it listens. Nothing may be there; what it makes there is removed when the daemon ends.
     pub socket: PathBuf,
-    /// With its history, tap, layouts and stats already set.
+    /// With its history, tap, folders and stats already set.
     pub hub: Hub,
     /// What each client is told it was started with.
     pub opts: DaemonOpts,
@@ -132,6 +145,7 @@ impl Daemon {
         let started = Instant::now();
         let first_client = started + config.deadlines.first_client;
         let mut hub = config.hub;
+        let files = Files::new(hub.layouts_dir.clone(), hub.state_dir.clone());
         let shared = Arc::new(Shared {
             audience: Mutex::new(Audience::new(&mut hub)),
             wake: hub.wake().clone(),
@@ -139,6 +153,7 @@ impl Daemon {
             end: Wake::default(),
             reaper: Arc::new(Reaper::new(first_client, config.reports.clone())),
             threads: Arc::default(),
+            files: Arc::new(files),
             opts: config.opts,
             started,
             deadlines: config.deadlines,
@@ -174,8 +189,8 @@ impl Daemon {
         self.shared.threads.spawn("accept".into(), accept)
     }
 
-    /// Ends the daemon: the clients are told, the threads joined, the programs in the panes ended.
-    /// Returns when that is done, whoever began it.
+    /// Ends the daemon: the clients are told, the deck is saved, the programs in the panes ended, the
+    /// threads joined. Returns when that is done, whoever began it.
     pub fn shutdown(&self) {
         self.shared.begin_end("the daemon was stopped");
         self.wait();
@@ -208,6 +223,8 @@ struct Shared {
     end: Wake,
     reaper: Arc<Reaper>,
     threads: Arc<Threads>,
+    /// What is kept of the panes on disk.
+    files: Arc<Files>,
     opts: DaemonOpts,
     started: Instant,
     deadlines: Deadlines,
@@ -225,7 +242,7 @@ struct Shared {
 impl Shared {
     /// Runs `step` with the Hub locked, and tells every client what it changed before another thread
     /// gets to change more: so all of them hear of everything in the order it happened. The only
-    /// way to the Hub.
+    /// way to the Hub. If the panes have changed, that is written down after it, by another thread.
     ///
     /// A pane that comes out of `step` is dropped by the caller, when the lock is gone.
     fn with_hub<T>(&self, step: impl FnOnce(&mut Hub, &mut Audience) -> T) -> T {
@@ -236,7 +253,31 @@ impl Shared {
         }
         let out = step(&mut hub, &mut audience);
         audience.tell(&mut hub);
+        let kept = hub.take_unsaved(audience.kept_view());
+        drop(audience);
+        drop(hub);
+        if let Some(kept) = kept {
+            self.keep_on_disk(kept);
+        }
         out
+    }
+
+    /// Has `kept` be written. Without a thread to be had that is done here.
+    fn keep_on_disk(&self, kept: Kept) {
+        if !self.files.put(kept) {
+            return;
+        }
+        let (files, reports) = (self.files.clone(), self.reports.clone());
+        let write = move || {
+            if let Err(e) = files.write() {
+                let cause = e.chain().find_map(|e| e.downcast_ref::<io::Error>());
+                let kind = cause.map_or(ErrorKind::Other, io::Error::kind);
+                let _ = reports.send(Report::NotKept(kind));
+            }
+        };
+        if self.threads.spawn("files".into(), write.clone()).is_err() {
+            write();
+        }
     }
 
     fn report(&self, report: Report) {
@@ -311,10 +352,14 @@ impl Shared {
         }
     }
 
-    /// Waits for what `begin_end` began, then ends the programs. No pane goes in once the end has
-    /// begun, so those are all there are.
+    /// Saves the deck, ends the programs and waits for what `begin_end` began. No pane goes in once the end
+    /// has begun, so those are all there are.
     fn finish(&self) {
-        let stats = self.with_hub(|hub, _| hub.end_stats());
+        // The deck as it is before its panes go, with the view as it was left.
+        self.with_hub(|hub, _| hub.save_again());
+        let (panes, stats, endings) = self.with_hub(|hub, _| (hub.close_all(), hub.end_stats(), hub.endings().clone()));
+        // Each is hung up as it is dropped, which takes no time.
+        drop(panes);
         if let Some(stats) = stats {
             // A handle has no wait with a limit, so one more thread waits for it.
             let _ = self.threads.spawn("stats-end".into(), move || {
@@ -325,14 +370,14 @@ impl Shared {
         if left > 0 {
             self.report(Report::ThreadsLeft(left));
         }
-        let panes = self.with_hub(|hub, _| std::mem::take(&mut hub.panes));
-        // Ending a program can take a moment, so they are ended side by side.
-        thread::scope(|scope| {
-            for pane in panes {
-                // Without a thread to be had the pane is dropped here.
-                let _ = thread::Builder::new().spawn_scoped(scope, move || drop(pane));
-            }
-        });
+        // Those of panes that were closed before are among them, and of one that came too late.
+        let left = endings.wait(GRACE + KILLED_WITHIN);
+        if left > 0 {
+            self.report(Report::ProgramsLeft(left));
+        }
+        // The programs that are still there, if any, are what the next daemon has to tell of.
+        self.with_hub(|hub, _| hub.save_again());
+        self.files.wait(KEPT_WITHIN);
         self.report(Report::Ended);
     }
 }

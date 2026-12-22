@@ -3,16 +3,26 @@
 
 mod common;
 
-use common::{Scene, script, wait_for};
-use stalldeck::proto::{ClientMsg, DaemonMsg, DaemonOpts, Request, write_frame};
+use common::{Client, Daemon, Scene, TERM, script, wait_for};
+use stalldeck::client::{Incoming, Link, Opened};
+use stalldeck::layout::{self, Layout};
+use stalldeck::platform::{kill_left_over, process_start};
+use stalldeck::proto::{
+    ClientMsg, DaemonMsg, DaemonOpts, Leftover, PaneId, PaneMeta, ReplyBody, Request, WireLeftoverEnd, write_frame,
+};
 use stalldeck::runtime::{self, Connected, Place, StartLimits, autostart};
 use stalldeck::transport::Conn;
 use std::path::Path;
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
+
+/// How long a program can clean up after its hang-up, before it is killed (spec §4.3).
+const GRACE: Duration = Duration::from_secs(2);
+/// How long the end of a daemon takes at most.
+const END: Duration = Duration::from_secs(4);
 
 fn dir_of(scene: &Scene) -> String {
     scene.socket().parent().unwrap().display().to_string()
@@ -536,7 +546,8 @@ fn a_starter_that_cannot_get_the_lock_gives_up() {
     assert!(refused.contains(&place.lock_file().display().to_string()), "{refused}");
     let spec = StartLimits::default();
     let seconds = [spec.lock, spec.leaving, spec.listen].map(|limit| limit.as_secs());
-    assert_eq!(seconds, [5, 2, 3]);
+    assert_eq!(seconds, [5, 5, 3]);
+    assert!(spec.leaving > END, "one that leaves can take its time");
 }
 
 #[test]
@@ -665,4 +676,395 @@ fn a_daemon_out_of_file_descriptors_leaves_no_socket() {
         "{log:?}"
     );
     assert!(!scene.socket().exists());
+}
+
+/// Opens a pane that runs `line` with the test shell. `None` on Windows.
+fn run(client: &mut Client, line: &str) -> Option<PaneMeta> {
+    let (_, args) = script(line, None)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let pane = client.open(&args);
+    Some(meta(client, pane))
+}
+
+fn meta(client: &Client, pane: PaneId) -> PaneMeta {
+    client.panes.iter().find(|p| p.id == pane).expect("the pane").clone()
+}
+
+/// A program that does not mind a hang-up. It ends with the folders of `scene` if nobody ends it, and has made
+/// `file` there once it is ready.
+fn stubborn(scene: &Scene, file: &str) -> String {
+    let (dir, file) = (scene.path(""), scene.path(file));
+    let (dir, file) = (dir.display(), file.display());
+    format!("trap '' HUP; echo $$ > '{file}'; while [ -e '{dir}' ]; do sleep 0.1; done")
+}
+
+/// The pid that a program has written to `file` in the folders of `scene`.
+fn pid_in(scene: &Scene, file: &str) -> u32 {
+    let read = || {
+        let text = std::fs::read_to_string(scene.path(file)).ok()?;
+        text.strip_suffix('\n')?.parse().ok()
+    };
+    wait_for("the program to be ready", || read().is_some());
+    read().unwrap()
+}
+
+fn runs(pid: u32) -> bool {
+    process_start(pid).is_some()
+}
+
+/// The deck that `--last` opens.
+fn last(scene: &Scene) -> Option<Layout> {
+    layout::load(&layout::dir(&scene.path("config").join("stalldeck")), layout::LAST).ok()
+}
+
+/// The processes that `daemon` has started and not reaped, or `None` where the system has no `/proc`.
+fn children(daemon: &Daemon) -> Option<Vec<u32>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", daemon.pid())).ok()?;
+    let of_each = tasks.map(|task| std::fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default());
+    let children = of_each.collect::<Vec<_>>().join(" ");
+    Some(children.split_whitespace().map(|pid| pid.parse().unwrap()).collect())
+}
+
+/// Sends `signal` to the daemon, which is a child of the test: as long as nobody has waited for it, its number
+/// is its own.
+#[cfg(unix)]
+fn signal(daemon: &mut Daemon, signal: libc::c_int) {
+    assert!(daemon.is_alive());
+    let pid = libc::pid_t::try_from(daemon.pid()).unwrap();
+    assert!(pid > 1);
+    // SAFETY: `kill` takes two numbers, and this one is a child of the test that was not reaped.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+#[test]
+fn closing_a_pane_ends_its_grandchildren() {
+    let scene = Scene::new("d-grandchildren");
+    let daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let file = scene.path("child");
+    let Some(pane) = run(
+        &mut client,
+        &format!("sleep 300 & echo $! > '{}'; wait", file.display()),
+    ) else {
+        return;
+    };
+    let child = pid_in(&scene, "child");
+    assert!(runs(child) && pane.pid != Some(child));
+    let from = Instant::now();
+    client.ask(Request::Close { pane: pane.id }).unwrap();
+    while runs(child) {
+        assert!(from.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait_for("the daemon to reap its program", || {
+        children(&daemon).is_none_or(|left| left.is_empty())
+    });
+}
+
+#[test]
+fn attach_after_exit_shows_the_code() {
+    let scene = Scene::new("d-exit");
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let go = scene.path("go");
+    let Some(pane) = run(
+        &mut client,
+        &format!("while ! [ -e '{}' ]; do sleep 0.05; done; exit 3", go.display()),
+    ) else {
+        return;
+    };
+    assert!(!pane.exited);
+    drop(client);
+    // Nobody is attached when it ends.
+    std::fs::write(go, "").unwrap();
+    wait_for("the program to end", || !runs(pane.pid.unwrap()));
+    wait_for("the list to say so", || scene.run(&["ls"]).out.contains("exited"));
+    let ran = scene.run(&["ls"]);
+    assert!(ran.out.contains("exited (3)"), "{ran:?}");
+    let mut client = scene.attach();
+    let first = client.until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => Some(panes.clone()),
+        _ => None,
+    });
+    assert_eq!((first[0].exited, first[0].exit_code), (true, Some(3)));
+}
+
+/// It either finds the daemon before that has decided to leave, and keeps it, or is told or cut off and starts
+/// again, as the real client does.
+#[test]
+fn a_client_arriving_while_the_daemon_leaves_gets_a_new_daemon() {
+    let scene = Scene::new("d-race");
+    let place = place(&scene);
+    let arrive = || {
+        for _ in 0..100 {
+            let connected = autostart(&place, &mut scene.daemon(&[]), patient()).unwrap();
+            let opened = Link::open(connected.conn, scene.socket(), TERM, common::SOON, Arc::default());
+            if let Ok(Opened::Attached(link)) = opened {
+                return link;
+            }
+        }
+        panic!("no daemon keeps it");
+    };
+    let mut there = arrive();
+    let (mut stayed, mut new) = (0, 0);
+    for round in 0..50_u32 {
+        let before = there.pid;
+        there = std::thread::scope(|scope| {
+            let leaving = scope.spawn(move || there.detach(common::SOON));
+            // At another moment of its leaving each time.
+            std::thread::sleep(Duration::from_micros(u64::from(round) * 40));
+            let link = arrive();
+            leaving.join().unwrap();
+            link
+        });
+        // It is served, by a daemon that does not leave.
+        let req = Request::Close { pane: 0 };
+        there.send(ClientMsg::Req { id: 1, req }).unwrap();
+        loop {
+            match there.recv(common::SOON) {
+                Some(Incoming::Msg(DaemonMsg::Reply { .. })) => break,
+                Some(Incoming::Msg(_)) => {}
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+        *(if there.pid == before { &mut stayed } else { &mut new }) += 1;
+    }
+    println!("{stayed} found the daemon there, {new} got a new one");
+    assert!(new > 0, "none came as it was leaving");
+}
+
+#[test]
+fn closing_a_hup_ignoring_pane_does_not_block_other_clients() {
+    let scene = Scene::new("d-stubborn");
+    let daemon = scene.start(&[]);
+    let mut first = scene.attach();
+    let Some(closed) = run(&mut first, &stubborn(&scene, "ready")) else {
+        return;
+    };
+    let mut second = scene.attach();
+    let echo = run(&mut second, "stty -echo; echo ready; exec cat").unwrap();
+    second.show(echo.id);
+    second.picture_until(echo.id, "the start", |rows| rows[0] == "ready");
+    let program = pid_in(&scene, "ready");
+    assert_eq!(closed.pid, Some(program));
+
+    let from = Instant::now();
+    first.ask(Request::Close { pane: closed.id }).unwrap();
+    assert!(runs(program), "nobody has waited for it: {:?}", from.elapsed());
+    // Of the round trips that end while the program is still there the quickest counts, since the machine may
+    // have other things to do. Were anything held as long as it is waited for, there would be none.
+    let mut quickest = None;
+    for n in 0.. {
+        let (typed, asked) = (format!("line {n}"), Instant::now());
+        let text = format!("{typed}\r");
+        second.send(&ClientMsg::Paste { pane: echo.id, text });
+        second.picture_until(echo.id, "the echo", |rows| rows.contains(&typed));
+        let took = asked.elapsed();
+        if !runs(program) {
+            break;
+        }
+        quickest = quickest.into_iter().chain([took]).min();
+    }
+    let quickest = quickest.expect("a frame while the program is there");
+    assert!(quickest < Duration::from_millis(200), "{quickest:?}");
+    assert!(from.elapsed() >= GRACE, "it has its time: {:?}", from.elapsed());
+    wait_for("the daemon to reap it", || {
+        children(&daemon).is_none_or(|left| left == [echo.pid.unwrap()])
+    });
+}
+
+/// Three programs in the panes of `client`: one that cleans up when it is hung up, one that does not mind that,
+/// and one that ends and leaves another one running that does not. Gives the pids of those four.
+#[cfg(unix)]
+fn three_programs(scene: &Scene, client: &mut Client) -> [u32; 4] {
+    let (cleaned, ready) = (scene.path("cleaned"), scene.path("cleans"));
+    let (cleaned, ready) = (cleaned.display(), ready.display());
+    let cleans = format!("trap \"echo > '{cleaned}'; exit\" HUP; echo $$ > '{ready}'; while :; do sleep 0.05; done");
+    run(client, &cleans).unwrap();
+    run(client, &stubborn(scene, "minds-not")).unwrap();
+    // `$$` of what runs in the background is the pid of the shell that has started it.
+    let (loops, left) = (stubborn(scene, "leaves"), scene.path("left"));
+    run(client, &format!("({loops}) & echo $! > '{}'; wait", left.display())).unwrap();
+    ["cleans", "minds-not", "leaves", "left"].map(|file| pid_in(scene, file))
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_server_ends_the_panes() {
+    let scene = Scene::new("d-ends");
+    let mut daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let programs = three_programs(&scene, &mut client);
+    assert!(programs.iter().all(|&pid| runs(pid)));
+    let from = Instant::now();
+    client.kill_server();
+    assert_eq!(daemon.ends(), Some(0));
+    let took = from.elapsed();
+    assert!(scene.path("cleaned").exists(), "it was hung up first");
+    assert_eq!(programs.map(runs), [false; 4]);
+    assert!(took >= GRACE && took < END, "one wait for all of them: {took:?}");
+    assert_eq!(last(&scene).map(|l| l.panes.len()), Some(3), "for --last");
+    let log = log(&scene);
+    assert!(log[1].ends_with("the daemon has ended") && log.len() == 2, "{log:?}");
+    // The next one has nothing to tell of.
+    let _daemon = scene.start(&[]);
+    assert_eq!(scene.attach().ask(Request::Leftovers), Ok(ReplyBody::Leftovers(vec![])));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_to_the_daemon_saves_last_and_ends_the_panes() {
+    for how in [libc::SIGTERM, libc::SIGINT] {
+        let scene = Scene::new("d-sigterm");
+        let mut daemon = scene.start(&[]);
+        let mut client = scene.attach();
+        let programs = three_programs(&scene, &mut client);
+        // With the view as it is by now.
+        let second = client.panes[1].id;
+        client.show(second);
+        client.ask(Request::Close { pane: 0 }).unwrap_err();
+        let folder = layout::dir(&scene.path("config").join("stalldeck"));
+        std::fs::remove_dir_all(folder).unwrap();
+        let from = Instant::now();
+        signal(&mut daemon, how);
+        let reason = client.until("its last message", |msg| match msg {
+            DaemonMsg::Bye { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        assert_eq!(reason, "the daemon was stopped");
+        assert_eq!(daemon.ends(), Some(0));
+        assert!(from.elapsed() < END, "{:?}", from.elapsed());
+        assert_eq!(programs.map(runs), [false; 4]);
+        assert!(scene.path("cleaned").exists());
+        assert!(!scene.socket().exists());
+        let last = last(&scene).expect("it is saved");
+        assert_eq!((last.panes.len(), last.focus), (3, 1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_to_the_daemon_is_ignored() {
+    let scene = Scene::new("d-sighup");
+    let mut daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let before = run(&mut client, "exec sleep 300").unwrap();
+    for _ in 0..3 {
+        signal(&mut daemon, libc::SIGHUP);
+        // Its programs do mind it, as ever.
+        let pane = run(&mut client, "exec sleep 300").unwrap();
+        let from = Instant::now();
+        client.ask(Request::Close { pane: pane.id }).unwrap();
+        wait_for("the program to end", || !runs(pane.pid.unwrap()));
+        assert!(from.elapsed() < GRACE, "{:?}", from.elapsed());
+    }
+    assert!(daemon.is_alive() && runs(before.pid.unwrap()));
+    assert_eq!(log(&scene).len(), 1);
+}
+
+/// Whoever asks for the end, however often and whatever else goes on, it is made once and takes no longer.
+#[cfg(unix)]
+#[test]
+fn many_who_end_the_daemon_end_it_once() {
+    let scene = Scene::new("d-end-once");
+    let mut daemon = scene.start(&[]);
+    let mut clients = [(); 2].map(|()| scene.attach());
+    run(&mut clients[0], &stubborn(&scene, "ready")).unwrap();
+    let program = pid_in(&scene, "ready");
+    // One has not said yet who it is.
+    let greets = Conn::connect(scene.socket()).unwrap();
+    let from = Instant::now();
+    clients.iter().for_each(Client::kill_server);
+    signal(&mut daemon, libc::SIGTERM);
+    std::thread::sleep(GRACE / 4);
+    for how in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        signal(&mut daemon, how);
+    }
+    assert_eq!(daemon.ends(), Some(0));
+    assert!(from.elapsed() < END, "{:?}", from.elapsed());
+    drop(greets);
+    assert!(!runs(program) && !scene.socket().exists());
+    let log = log(&scene);
+    let ends = log.iter().filter(|l| l.ends_with("the daemon has ended")).count();
+    assert_eq!((ends, log.len()), (1, 2), "{log:?}");
+}
+
+/// A program that a test expects to be left running, which is ended with the test, also by a panic.
+struct Left {
+    pid: u32,
+    start: u64,
+}
+
+impl Left {
+    fn new(pid: u32) -> Left {
+        let start = process_start(pid).expect("it runs");
+        Left { pid, start }
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let _ = kill_left_over(self.pid, self.start, process_start);
+    }
+}
+
+fn left_over(client: &mut Client) -> Vec<Leftover> {
+    match client.ask(Request::Leftovers) {
+        Ok(ReplyBody::Leftovers(left)) => left,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_dead_daemon_left_running_is_told_and_can_be_ended() {
+    let scene = Scene::new("d-leftover");
+    let mut dead = scene.start(&[]);
+    let mut client = scene.attach();
+    run(&mut client, "exec sleep 300").unwrap();
+    run(&mut client, &stubborn(&scene, "ready")).unwrap();
+    let left = Left::new(pid_in(&scene, "ready"));
+    let list = scene.path("state").join("stalldeck/panes.json");
+    let listed = || std::fs::read_to_string(&list).is_ok_and(|text| text.contains(&left.pid.to_string()));
+    wait_for("it to be written down", listed);
+    signal(&mut dead, libc::SIGKILL);
+    assert_eq!(dead.ends(), None);
+    drop(client);
+
+    let mut daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let alert = client.until("the alerts so far", |msg| match msg {
+        DaemonMsg::Attached { log, .. } => Some(log[0].clone()),
+        _ => None,
+    });
+    assert_eq!(alert.title, "left running");
+    let told = format!(
+        "a program of a daemon that is gone still runs: {} /bin/sh -c trap",
+        left.pid
+    );
+    assert!(alert.body.starts_with(&told), "{alert:?}");
+    assert!(runs(left.pid), "it was only told of");
+    assert_eq!(
+        last(&scene).map(|l| l.panes.len()),
+        Some(2),
+        "the deck can be opened again"
+    );
+
+    let listed = left_over(&mut client);
+    assert_eq!(listed.iter().map(|l| l.pid).collect::<Vec<_>>(), [left.pid]);
+    assert!(listed[0].command.starts_with("/bin/sh -c trap"), "{listed:?}");
+    // Nobody but those is ended: not the one who asks, nor what the daemon runs itself.
+    let own = run(&mut client, "exec sleep 300").unwrap().pid.unwrap();
+    let others = [std::process::id(), daemon.pid(), own, 0, 1, u32::MAX];
+    let pids = [&others[..], &[left.pid]].concat();
+    let ended = client.ask(Request::EndLeftovers { pids });
+    let refused = others.map(|pid| (pid, WireLeftoverEnd::Refused));
+    let expected = [&refused[..], &[(left.pid, WireLeftoverEnd::Ended)]].concat();
+    assert_eq!(ended, Ok(ReplyBody::LeftoversEnded(expected)));
+    wait_for("it to end", || !runs(left.pid));
+    assert!(runs(own) && daemon.is_alive());
+    assert_eq!(left_over(&mut client), []);
 }

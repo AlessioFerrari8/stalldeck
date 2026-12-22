@@ -17,6 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+mod process;
+pub use process::*;
+
 /// The variable `name` as a path. Empty or relative values count as unset, as the XDG spec
 /// asks.
 fn absolute(env: Env, name: &str) -> Option<PathBuf> {
@@ -146,6 +149,13 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         }
     }
     check_private_dir(path, my_euid())
+}
+
+/// Creates the directory `path` and those above it that are not there, for this user only (`0700`). One that
+/// is there stays as it is: it is the user's, and may be a symlink on purpose.
+pub fn create_private_dirs(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 /// The checks of [`ensure_private_dir`], without creating anything: `NotFound` when nothing is there.
@@ -697,6 +707,15 @@ pub(super) mod testing {
     /// A path that is not UTF-8, as a folder named by a program with another encoding has.
     pub fn path_not_utf8() -> PathBuf {
         PathBuf::from(OsStr::from_bytes(b"/work/caf\xe9"))
+    }
+
+    /// Whether there is a process `pid`, if only as one that has ended and was not reaped.
+    pub fn is_there(pid: u32) -> bool {
+        if super::has_process_table() {
+            Path::new(&format!("/proc/{pid}")).exists()
+        } else {
+            super::process_start(pid).is_some()
+        }
     }
 
     /// A no-op on Windows.

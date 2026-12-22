@@ -11,19 +11,22 @@
 //!    needs of it is read from what its reader published (see [`crate::screen`]).
 //! 3. Nothing slow runs under the lock. A pane starts in three steps, of which only the first and
 //!    the last need it: [`Hub::prepare`] (or [`Hub::prepare_restart`], [`Hub::prepare_saved`]),
-//!    [`Launch::spawn`], [`Hub::insert`]. A pane that goes is handed out, since ending its program
-//!    takes a while, and so is a layout to save ([`Hub::snapshot`]).
+//!    [`Launch::spawn`], [`Hub::insert`]. A pane that goes is handed out, for its drop to end the
+//!    program, and so is what is to be written: a layout ([`Hub::snapshot`]), and after a change what
+//!    is kept of the panes ([`Hub::take_unsaved`]).
 //!
 //! A guard made in the middle of a statement lives until the end of it, so
 //! `drop(lock_hub(&hub).close(id))` still drops the pane under the lock. Take the pane out with a
 //! `let` and drop it in the next statement.
 
 use crate::context;
+use crate::kept::{COMMAND_MAX, Kept, Known};
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::{self as fmt, Agent, PaneState, Session};
+use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
 use crate::screen::Screen;
 use crate::stats::{self, PaneInfo, Polling, Stats, Update};
@@ -177,18 +180,21 @@ pub struct View {
     pub sidebar: bool,
 }
 
-/// What the Hub keeps in sight of a launch until its pane is in: without it, two clients could
-/// restart one pane or resume one session at the same time.
+/// What the Hub keeps in sight of a program that is in none of its panes: of a launch until its pane is
+/// in, and of a pane that was closed until its program is gone. Without it two clients could restart one
+/// pane at the same time, or one session be open twice.
 struct Start {
     kind: Kind,
-    /// The session the program is asked to continue.
+    /// The session the program is asked to continue, or has open while it ends.
     resumes: Option<String>,
     /// The pane whose place it takes, for a restart.
     replaces: Option<u64>,
+    /// The program, when it was told to end.
+    ends: Option<Known>,
 }
 
 /// A program about to start in a pane: all it takes, copied out of the Hub. Dropped at any point,
-/// it counts as under way no more.
+/// it counts as under way no more, or as soon as its program is gone.
 pub struct Launch {
     /// The name the pane gets. Set it before `spawn`, so that the pane has it from the start. A
     /// restarted pane takes the one the old pane has when it goes in.
@@ -207,6 +213,7 @@ pub struct Launch {
     history: usize,
     tap: TapSetup,
     wake: Arc<Wake>,
+    endings: Arc<Endings>,
     alert: Option<StartAlert>,
     #[cfg(test)]
     on_spawn: Option<OnSpawn>,
@@ -228,7 +235,8 @@ pub struct Started {
     /// Why the limits tap was left out, to be told whether or not the program started.
     note: Option<String>,
     alert: Option<StartAlert>,
-    /// After `pane`: a program thrown away is ended before its session counts as free.
+    /// The pane has it too, until it is in the Hub: a program thrown away is ended as that of a closed pane,
+    /// and its session is free when it is gone.
     start: Arc<Start>,
 }
 
@@ -251,6 +259,9 @@ impl Launch {
         }
         let Plan { args, note } = self.plan();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        // Without what the tap adds, which says nothing to a user.
+        let command = std::iter::once(&self.program).chain(&self.args);
+        let command = command.map(String::as_str).collect::<Vec<_>>().join(" ");
         let pane = Pane::spawn_command(
             self.id,
             self.start.kind,
@@ -266,6 +277,9 @@ impl Launch {
             pane.name = self.name;
             pane.last_session = self.last_session;
             pane.resumed = self.start.resumes.clone();
+            pane.command = plain(&command, COMMAND_MAX);
+            pane.endings = self.endings;
+            pane.closing = Some(Box::new(self.start.clone()));
             pane
         });
         Started {
@@ -327,6 +341,13 @@ pub fn lock_hub(hub: &Mutex<Hub>) -> MutexGuard<'_, Hub> {
     })
 }
 
+/// The program of `pane`, as another daemon can find it again. `None` when it is gone.
+fn known(pane: &Pane) -> Option<Known> {
+    let (pid, start) = pane.mark()?;
+    let command = pane.command.clone();
+    Some(Known { pid, start, command })
+}
+
 /// What an operation on a pane that is not there any more answers.
 pub(crate) const GONE: &str = "that pane is closed";
 
@@ -346,6 +367,9 @@ pub struct Hub {
     /// Where layouts are saved (see `layout::dir`); `None` when there is no home to keep them
     /// in, and then nothing is saved.
     pub layouts_dir: Option<PathBuf>,
+    /// Where the daemon writes down which programs it runs (see [`crate::kept`]); `None` when there is no
+    /// place for it, or for a deck without a daemon.
+    pub state_dir: Option<PathBuf>,
     /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
     pub tap: TapSetup,
     /// How many times `lock_hub` found the lock poisoned. The daemon reports them and counts anew.
@@ -373,9 +397,18 @@ pub struct Hub {
     stats: Stats,
     wake: Arc<Wake>,
     next_id: u64,
-    /// The launches prepared so far that may still be under way. Each owns its `Start`, so one
-    /// that ends in any way, a panic of the thread that carries it included, is gone from here.
+    /// The launches prepared so far that may still be under way, and the closed panes whose program may
+    /// still be there. Each is owned by whoever carries it on, so one that ends in any way, a panic of the
+    /// thread that does so included, is gone from here.
     starts: Vec<Weak<Start>>,
+    /// Sees to it that the programs of closed panes end.
+    endings: Arc<Endings>,
+    /// What a daemon that died has left running, and nobody has ended since.
+    leftovers: Vec<Known>,
+    /// Whether the panes have changed since `take_unsaved` was last called.
+    unsaved: bool,
+    /// How many times it had something to give.
+    saves: u64,
 }
 
 impl Hub {
@@ -389,6 +422,7 @@ impl Hub {
             history: DEFAULT_HISTORY,
             ctx_levels: HashMap::new(),
             layouts_dir: None,
+            state_dir: None,
             tap: TapSetup::off(),
             recoveries: 0,
             events: Vec::new(),
@@ -406,6 +440,10 @@ impl Hub {
             wake,
             next_id: 1,
             starts: Vec::new(),
+            endings: Arc::default(),
+            leftovers: Vec::new(),
+            unsaved: false,
+            saves: 0,
         }
     }
 
@@ -467,6 +505,7 @@ impl Hub {
             kind,
             resumes: None,
             replaces: None,
+            ends: None,
         };
         self.launch(start, cwd, args.to_vec(), size)
     }
@@ -498,6 +537,7 @@ impl Hub {
             kind,
             resumes,
             replaces: Some(id),
+            ends: None,
         };
         self.launch(start, &cwd, args, size)
     }
@@ -531,6 +571,7 @@ impl Hub {
             kind,
             resumes,
             replaces: None,
+            ends: None,
         };
         Ok(Launch {
             name: saved.name.as_deref().and_then(clean_name),
@@ -554,9 +595,7 @@ impl Hub {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let start = Arc::new(start);
-        self.starts.retain(|s| s.strong_count() > 0);
-        self.starts.push(Arc::downgrade(&start));
+        let start = self.keep_in_sight(start);
         let program = start.kind.program();
         #[cfg(test)]
         let program = self.program.clone().unwrap_or(program);
@@ -573,19 +612,28 @@ impl Hub {
             history: self.history,
             tap: self.tap.clone(),
             wake: self.wake.clone(),
+            endings: self.endings.clone(),
             alert: None,
             #[cfg(test)]
             on_spawn: self.on_spawn.clone(),
         })
     }
 
-    /// The launches that are neither in a pane yet nor dropped.
+    fn keep_in_sight(&mut self, start: Start) -> Arc<Start> {
+        let start = Arc::new(start);
+        self.starts.retain(|s| s.strong_count() > 0);
+        self.starts.push(Arc::downgrade(&start));
+        start
+    }
+
+    /// The launches whose pane is not in yet, and the closed panes whose program is not gone.
     fn under_way(&self) -> impl Iterator<Item = Arc<Start>> {
         self.starts.iter().filter_map(Weak::upgrade)
     }
 
-    /// Refuses a session that a running pane of `kind` has open, or that one about to start is
-    /// asked to continue: it is never resumed a second time (spec §4.1). A shell has no session.
+    /// Refuses a session that a program of `kind` has open, in a pane or on its way out of one, or that
+    /// one about to start is asked to continue: it is never resumed a second time (spec §4.1). A shell has
+    /// no session.
     ///
     /// A resume without an id (`--continue`, `resume --last`) takes whatever session is the latest,
     /// which cannot be compared with what is open, so it is never refused. Gemini only resumes its
@@ -598,17 +646,18 @@ impl Hub {
         if let Some(i) = self.panes.iter().position(has) {
             bail!("its session is open in pane {}", i + 1);
         }
-        let resumes = |s: Arc<Start>| s.kind == kind && s.resumes.as_deref() == Some(session);
-        if self.under_way().any(resumes) {
-            bail!("its session is being opened in another pane");
+        let resumes = |s: &Arc<Start>| s.kind == kind && s.resumes.as_deref() == Some(session);
+        match self.under_way().find(resumes) {
+            Some(start) if start.ends.is_some() => bail!("its session is still open: the program is ending"),
+            Some(_) => bail!("its session is being opened in another pane"),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    /// The session `pane` has open while it runs: the one the last poll links it to, else the one it
-    /// was started on. Its `last_session` does not tell: a pane started fresh keeps it too.
+    /// The session `pane` has open until its program is gone: the one the last poll links it to, else the
+    /// one it was started on. Its `last_session` does not tell: a pane started fresh keeps it too.
     fn open_session<'a>(&'a self, pane: &'a Pane) -> Option<&'a str> {
-        if pane.exited() {
+        if pane.is_gone() {
             return None;
         }
         let linked = self.session(pane).map(|s| s.id.as_str());
@@ -616,8 +665,8 @@ impl Hub {
     }
 
     /// The last step of a new or restarted pane: its id, or why there is none, and the pane this
-    /// leaves over, for the caller to drop without the lock. That is the one restarted, or the new
-    /// one when the old was closed meanwhile. A restarted pane gets the name and the last session
+    /// leaves over, for the caller to drop without the lock, as after `close`. That is the one restarted,
+    /// or the new one when the old was closed meanwhile. A restarted pane gets the name and the last session
     /// its old one has now: either may have changed while the program was starting.
     #[must_use = "the pane left over is to be dropped without the lock"]
     pub fn insert(&mut self, started: Started) -> (Result<u64>, Option<Pane>) {
@@ -642,6 +691,11 @@ impl Hub {
             }
             Some(None) => return (Err(anyhow!(GONE)), Some(pane)),
         };
+        // From now on it is the pane that is seen here.
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            pane.closing = None;
+        }
+        let out = out.map(|old| self.let_go(old));
         self.panes_changed();
         if let Some(StartAlert { title, body }) = started.alert {
             self.alert(Some(id), LogLevel::Warn, title, body);
@@ -649,12 +703,41 @@ impl Hub {
         (Ok(id), out)
     }
 
-    /// Takes pane `id` out, for the caller to drop without the lock: that ends its program.
+    /// Takes pane `id` out, for the caller to drop without the lock. That ends its program, which can
+    /// clean up first (see [`Pane::closing`]) and has its session open until it is gone.
     #[must_use = "the pane is to be dropped without the lock"]
     pub fn close(&mut self, id: u64) -> Option<Pane> {
         let pane = self.panes.remove(self.position(id)?);
+        let pane = self.let_go(pane);
         self.panes_changed();
         Some(pane)
+    }
+
+    /// As `close`, with every pane.
+    #[must_use = "the panes are to be dropped without the lock"]
+    pub fn close_all(&mut self) -> Vec<Pane> {
+        let panes = std::mem::take(&mut self.panes);
+        let panes = panes.into_iter().map(|pane| self.let_go(pane)).collect();
+        self.panes_changed();
+        panes
+    }
+
+    /// What sees to it that the programs of closed panes end, for who wants to wait for that, without the lock.
+    pub fn endings(&self) -> &Arc<Endings> {
+        &self.endings
+    }
+
+    /// Has the program of `pane`, which is in the Hub no more, be ended as a closed one, and keeps it in sight.
+    fn let_go(&mut self, mut pane: Pane) -> Pane {
+        let ends = known(&pane);
+        let start = Start {
+            kind: pane.kind,
+            resumes: self.open_session(&pane).map(String::from),
+            replaces: None,
+            ends,
+        };
+        pane.closing = Some(Box::new(self.keep_in_sight(start)));
+        pane
     }
 
     /// Starts a new pane in one go and gives its id. Only for a Hub that no other thread waits
@@ -675,7 +758,7 @@ impl Hub {
     pub fn rename(&mut self, id: u64, name: Option<&str>) -> Result<()> {
         let i = self.position(id).context(GONE)?;
         self.panes[i].name = name.and_then(clean_name);
-        self.events.push(HubEvent::PanesChanged);
+        self.panes_differ();
         Ok(())
     }
 
@@ -706,8 +789,65 @@ impl Hub {
     /// its pane was in raised the wake too, for a Hub that did not have the pane yet.
     fn panes_changed(&mut self) {
         self.publish_panes();
-        self.events.push(HubEvent::PanesChanged);
+        self.panes_differ();
         self.wake.raise();
+    }
+
+    /// For what a client is told of the panes, and what is kept of them for the next daemon.
+    fn panes_differ(&mut self) {
+        self.events.push(HubEvent::PanesChanged);
+        self.unsaved = true;
+    }
+
+    /// What is to be kept of the panes on disk, with the `view` for the layout, if anything has changed since
+    /// the last call. For [`Files::put`](crate::kept::Files::put), without the lock.
+    pub fn take_unsaved(&mut self, view: View) -> Option<Kept> {
+        if !std::mem::take(&mut self.unsaved) {
+            return None;
+        }
+        self.saves += 1;
+        let ending = self.under_way().filter_map(|start| start.ends.clone());
+        let programs = self.panes.iter().filter_map(known).chain(ending);
+        Some(Kept {
+            number: self.saves,
+            last: (!self.panes.is_empty()).then(|| self.snapshot(view)),
+            programs: programs.chain(self.leftovers.iter().cloned()).collect(),
+        })
+    }
+
+    /// Has the next `take_unsaved` give what there is, as after a change: for the end, when the view may have
+    /// changed since, and programs have ended.
+    pub fn save_again(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// Takes on what a daemon that died has left running, and tells the user, who decides what comes of it.
+    pub fn report_leftovers(&mut self, found: Vec<Known>) {
+        if found.is_empty() {
+            return;
+        }
+        let list: Vec<String> = found.iter().map(|p| format!("{} {}", p.pid, p.command)).collect();
+        let what = match found.len() {
+            1 => "a program of a daemon that is gone still runs".into(),
+            n => format!("{n} programs of a daemon that is gone still run"),
+        };
+        self.alert(
+            None,
+            LogLevel::Warn,
+            "left running".into(),
+            format!("{what}: {}", list.join(", ")),
+        );
+        self.leftovers = found;
+    }
+
+    pub fn leftovers(&self) -> &[Known] {
+        &self.leftovers
+    }
+
+    /// Those with these `pids` have ended, or were none of the leftovers to begin with.
+    pub fn forget_leftovers(&mut self, pids: &[u32]) {
+        self.leftovers.retain(|known| !pids.contains(&known.pid));
+        self.unsaved = true;
     }
 
     fn publish_panes(&self) {
@@ -916,7 +1056,7 @@ impl Hub {
             );
         }
         if relinked {
-            self.events.push(HubEvent::PanesChanged);
+            self.panes_differ();
         }
     }
 
@@ -1126,10 +1266,13 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{context_update, needs_you_update, shows, stats, wait_until};
     use super::*;
+    use crate::kept::{self, Files, LeftoverEnd, PANES};
     use crate::limits::Source;
     use crate::model::Status;
-    use crate::platform::testing::{self, TempDir};
+    use crate::platform::process_start;
+    use crate::platform::testing::{self, TempDir, mode_of};
     use crossterm::event::KeyCode;
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
     /// The size the panes of these tests start with.
@@ -1371,6 +1514,11 @@ mod tests {
     fn end(h: &mut Hub, i: usize) {
         h.panes[i].kill();
         wait_until("the program to end", || h.panes[i].exited());
+    }
+
+    /// Waits until the programs of the panes that are gone have ended.
+    fn ended(h: &Hub) {
+        assert_eq!(h.endings().wait(Duration::from_secs(15)), 0);
     }
 
     /// Two Claude panes that both had session `abc`, and whose programs have exited.
@@ -1631,6 +1779,7 @@ mod tests {
         };
         drop(launch(&mut h));
         drop(stand_in(launch(&mut h)));
+        ended(&h);
         let carried = launch(&mut h);
         let carrier = std::thread::spawn(move || {
             let _carried = carried;
@@ -1643,6 +1792,288 @@ mod tests {
         drop(launch(&mut h));
         assert!(h.prepare_restart(second, true, SIZE).is_ok());
         assert_eq!(h.starts.len(), 1, "those that ended do not pile up");
+    }
+
+    /// Opens a pane whose program does not mind a hang-up, and waits until it is one. Gives its place.
+    fn stubborn(h: &mut Hub) -> Option<usize> {
+        let i = scripted(h, Kind::Claude, "trap '' HUP; echo ready; while :; do sleep 0.1; done")?;
+        shows(h, i, "ready");
+        Some(i)
+    }
+
+    #[test]
+    fn a_session_is_not_resumed_while_its_old_program_is_ending() {
+        let mut h = two_exited_with_one_session();
+        let first = h.panes[0].id;
+        let Some(i) = stubborn(&mut h) else {
+            return;
+        };
+        h.panes[i].resumed = Some("abc".into());
+        let id = h.panes[i].id;
+        let open = "its session is open in pane 3";
+        assert_eq!(error(h.prepare_restart(first, true, SIZE)), open);
+        let from = Instant::now();
+        let closed = h.close(id);
+        let ending = "its session is still open: the program is ending";
+        assert_eq!(error(h.prepare_restart(first, true, SIZE)), ending, "not dropped yet");
+        drop(closed);
+        while from.elapsed() < crate::program::GRACE / 2 {
+            assert_eq!(error(h.prepare_restart(first, true, SIZE)), ending);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            h.prepare_restart(first, false, SIZE).is_ok(),
+            "a fresh start asks for none"
+        );
+        ended(&h);
+        assert!(h.prepare_restart(first, true, SIZE).is_ok());
+    }
+
+    #[test]
+    fn a_program_without_its_terminal_has_its_session_open() {
+        let mut h = two_exited_with_one_session();
+        let (first, pid) = (h.panes[0].id, |h: &Hub, i: usize| h.panes[i].pid.unwrap());
+        let Some(i) = scripted(&mut h, Kind::Claude, "exec <&- >&- 2>&-; exec sleep 300") else {
+            return;
+        };
+        h.panes[i].resumed = Some("abc".into());
+        wait_until("the terminal to hang up", || h.panes[i].exited());
+        assert!(testing::is_there(pid(&h, i)));
+        let refused = error(h.prepare_restart(first, true, SIZE));
+        assert_eq!(refused, "its session is open in pane 3");
+        // Started anew it is ended first.
+        let old = pid(&h, i);
+        let launch = h.prepare_restart(h.panes[i].id, false, SIZE).unwrap();
+        let (id, old_pane) = h.insert(stand_in(launch));
+        id.unwrap();
+        assert!(h.prepare_restart(first, true, SIZE).is_err(), "it still has it");
+        drop(old_pane);
+        ended(&h);
+        assert!(!testing::is_there(old));
+        assert!(h.prepare_restart(first, true, SIZE).is_ok());
+    }
+
+    #[test]
+    fn closing_an_exited_pane_signals_nothing() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Shell, "exit 3") else {
+            return;
+        };
+        let sent = h.panes[i].only_count();
+        wait_until("the program to exit", || h.panes[i].exited());
+        assert!(h.panes[i].is_gone(), "it was reaped, and its number is free");
+        h.panes[i].kill();
+        drop(h.close(h.panes[i].id));
+        ended(&h);
+        assert_eq!(*sent.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn an_exit_code_reaches_the_pane_list_without_a_client() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Shell, "exit 3") else {
+            return;
+        };
+        let exited = |h: &Hub| h.panes[i].exited();
+        wait_until("the program to exit", || exited(&h));
+        // Asked for once, by whoever looks next: the first list that has the exit has the code.
+        let state = h.pane_states().remove(i);
+        assert_eq!((state.exited, state.exit_code), (true, Some(3)));
+        assert!(h.wake().count() > 0, "and who tells the clients was woken");
+    }
+
+    /// What a client shows, for the layouts these tests save.
+    const VIEW: View = View {
+        focus: None,
+        grid: true,
+        sidebar: false,
+    };
+
+    /// The two state files under `dir`, as a daemon has them.
+    fn files(dir: &TempDir) -> Files {
+        Files::new(Some(dir.path().join("layouts")), Some(dir.path().join("state")))
+    }
+
+    /// Writes what has changed in the Hub, as the daemon does. Returns whether anything had.
+    fn keep(h: &mut Hub, files: &Files) -> bool {
+        let Some(kept) = h.take_unsaved(VIEW) else {
+            return false;
+        };
+        assert!(files.put(kept));
+        files.write().unwrap();
+        true
+    }
+
+    /// The pids in `panes.json`.
+    fn listed(dir: &TempDir) -> Vec<u32> {
+        let left = kept::leftovers(&dir.path().join("state"), &process_start);
+        left.iter().map(|known| known.pid).collect()
+    }
+
+    #[test]
+    fn last_is_saved_on_every_pane_change() {
+        let dir = TempDir::new("last");
+        let files = files(&dir);
+        let last = || layout::load(&dir.path().join("layouts"), layout::LAST).unwrap();
+        let mut h = hub();
+        assert!(!keep(&mut h, &files), "nothing has changed");
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut Hub));
+        let changes: [Change; 5] = [
+            ("a new pane", &|h| assert_eq!(add(h, &std::env::temp_dir()), 1)),
+            ("another one", &|h| assert_eq!(add(h, dir.path()), 2)),
+            ("a name", &|h| h.rename(h.panes[0].id, Some("api")).unwrap()),
+            ("a session", &|h| h.absorb(needs_you_update(h.panes[1].id, Utc::now()))),
+            ("a restart", &|h| {
+                h.panes[0].write(b"exit\r");
+                wait_until("the shell to exit", || h.panes[0].exited());
+                h.respawn(h.panes[0].id, false, SIZE).unwrap();
+            }),
+        ];
+        let mut before = None;
+        for (what, change) in changes {
+            change(&mut h);
+            assert!(keep(&mut h, &files), "{what}");
+            assert_eq!(last(), h.snapshot(VIEW), "{what}");
+            // But for the restart, which leaves the deck as it was.
+            assert_eq!(before == Some(last()), what == "a restart", "{what}");
+            before = Some(last());
+            let pids: Vec<u32> = h.panes.iter().filter_map(|p| p.pid).collect();
+            assert_eq!(listed(&dir), pids, "{what}");
+            assert!(!keep(&mut h, &files), "once for {what}");
+        }
+        drop(h.close(h.panes[0].id));
+        keep(&mut h, &files);
+        let one = last();
+        assert_eq!((one.panes.len(), one.panes[0].session.as_deref()), (1, Some("abc")));
+        drop(h.close(h.panes[0].id));
+        assert!(keep(&mut h, &files));
+        assert_eq!(last(), one, "no deck is not one to go back to");
+        ended(&h);
+        h.save_again();
+        assert!(keep(&mut h, &files));
+        assert_eq!(listed(&dir), [0; 0]);
+    }
+
+    #[test]
+    fn a_program_is_listed_until_it_is_gone() {
+        let dir = TempDir::new("listed");
+        let files = files(&dir);
+        let mut h = hub();
+        let Some(i) = stubborn(&mut h) else {
+            return;
+        };
+        let (id, pid) = (h.panes[i].id, h.panes[i].pid.unwrap());
+        drop(h.close(id));
+        keep(&mut h, &files);
+        assert_eq!(listed(&dir), [pid], "a daemon that dies now leaves it behind");
+        ended(&h);
+        h.save_again();
+        keep(&mut h, &files);
+        assert_eq!(listed(&dir), [0; 0]);
+    }
+
+    #[test]
+    fn state_files_are_0600() {
+        let dir = TempDir::new("state-modes");
+        let mut h = hub();
+        add(&mut h, &std::env::temp_dir());
+        keep(&mut h, &files(&dir));
+        for file in ["layouts/last.json", "state/panes.json"] {
+            assert_eq!(mode_of(&dir.path().join(file)), Some(0o600), "{file}");
+        }
+    }
+
+    /// A shell that waits for its input, which is not from a pane. Ended when the test is over, also by a
+    /// panic.
+    struct LeftRunning(Child);
+
+    impl LeftRunning {
+        fn start() -> LeftRunning {
+            LeftRunning(Command::new(testing::shell()).stdin(Stdio::piped()).spawn().unwrap())
+        }
+    }
+
+    impl Drop for LeftRunning {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Has `dir` be the state directory of a daemon that is gone and has left these running, each as its
+    /// pid and its start.
+    fn left_by_a_daemon(dir: &TempDir, programs: &[(u32, u64)]) {
+        let program =
+            |(pid, start): &(u32, u64)| format!(r#"{{"pid":{pid},"start":{start},"command":"claude {pid}"}}"#);
+        let programs: Vec<String> = programs.iter().map(program).collect();
+        let programs = programs.join(",");
+        let file = format!(
+            r#"{{"version":1,"daemon":{},"daemon_start":1,"programs":[{programs}]}}"#,
+            u32::MAX
+        );
+        std::fs::write(dir.path().join(PANES), file).unwrap();
+    }
+
+    #[test]
+    fn leftover_pids_are_reported_not_killed() {
+        let dir = TempDir::new("leftover");
+        let mut child = LeftRunning::start();
+        let pid = child.0.id();
+        let start = process_start(pid).unwrap();
+        // The others are gone: one has no process at all, and the pid of the other has another one by now.
+        let mut gone = LeftRunning::start();
+        let (gone_pid, gone_start) = (gone.0.id(), process_start(gone.0.id()).unwrap());
+        gone.0.kill().unwrap();
+        gone.0.wait().unwrap();
+        left_by_a_daemon(&dir, &[(gone_pid, gone_start), (pid, start), (pid, start + 1)]);
+        let mut h = hub();
+        h.report_leftovers(kept::leftovers(dir.path(), &process_start));
+        assert_eq!(h.log.len(), 1, "{:?}", h.log);
+        let entry = h.log_entry(0).unwrap();
+        assert_eq!((entry.level, entry.title.as_str()), (LogLevel::Warn, "left running"));
+        let body = format!("a program of a daemon that is gone still runs: {pid} claude {pid}");
+        assert_eq!(entry.body, body);
+        assert!(child.0.try_wait().unwrap().is_none(), "it still runs");
+
+        // The next daemon, should this one die as well, is to know of it too.
+        assert_eq!(h.leftovers().len(), 1);
+        h.save_again();
+        let kept = h.take_unsaved(VIEW).unwrap();
+        assert_eq!(kept.programs, h.leftovers());
+
+        let mut quiet = hub();
+        quiet.report_leftovers(Vec::new());
+        assert!(quiet.log.is_empty(), "nothing to tell");
+    }
+
+    #[test]
+    fn ctrl_bracket_k_kills_listed_pids() {
+        let (mut listed, mut recycled, mut other) = (LeftRunning::start(), LeftRunning::start(), LeftRunning::start());
+        let [a, b, c] = [&listed, &recycled, &other].map(|child| child.0.id());
+        let known = |pid| Known {
+            pid,
+            start: process_start(pid).unwrap(),
+            command: "claude".into(),
+        };
+        let mut h = hub();
+        h.report_leftovers(vec![known(a), known(b)]);
+        // As if the second had ended and its pid were another one's.
+        let start_of = |pid| process_start(pid).map(|start| if pid == b { start + 1 } else { start });
+        let shown = kept::still_running(h.leftovers(), &start_of);
+        let commands: Vec<(u32, &str)> = shown.iter().map(|p| (p.pid, p.command.as_str())).collect();
+        assert_eq!(commands, [(a, testing::shell())], "with what it runs now");
+
+        let end = |h: &Hub, pid| kept::end_leftover(h.leftovers(), pid, &start_of);
+        assert_eq!(end(&h, b), LeftoverEnd::Recycled);
+        assert_eq!(end(&h, c), LeftoverEnd::Refused, "it was never one of them");
+        assert_eq!(end(&h, 1), LeftoverEnd::Refused);
+        assert!([&mut listed, &mut recycled, &mut other].map(|child| child.0.try_wait().unwrap()) == [None; 3]);
+        assert_eq!(end(&h, a), LeftoverEnd::Ended);
+        assert!(!listed.0.wait().unwrap().success());
+        assert!([&mut recycled, &mut other].map(|child| child.0.try_wait().unwrap()) == [None; 2]);
+        assert_eq!(end(&h, a), LeftoverEnd::Gone);
+        h.forget_leftovers(&[a]);
+        assert_eq!(h.leftovers(), [known(b)]);
     }
 
     #[test]
@@ -2300,6 +2731,7 @@ mod tests {
         .expect("spawn");
         h.next_id += 1;
         h.panes.push(pane);
+        h.panes.last_mut().unwrap().endings = h.endings.clone();
         let i = h.panes.len() - 1;
         h.panes[i].kind = kind;
         Some(i)

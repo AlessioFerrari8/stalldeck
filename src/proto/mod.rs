@@ -146,6 +146,12 @@ pub enum Request {
         size: (u16, u16),
     },
     KillServer,
+    /// Which programs a daemon that died has left running. Answered with [`ReplyBody::Leftovers`].
+    Leftovers,
+    /// Ends these of them, at once. Answered with [`ReplyBody::LeftoversEnded`].
+    EndLeftovers {
+        pids: Vec<u32>,
+    },
 }
 
 /// What a request that went well answers. New ones go at the end.
@@ -160,6 +166,27 @@ pub enum ReplyBody {
     Loaded {
         ui: UiState,
     },
+    /// Those that still run. Empty when there are none.
+    Leftovers(Vec<Leftover>),
+    /// What came of each pid that was asked for, in that order.
+    LeftoversEnded(Vec<(u32, WireLeftoverEnd)>),
+}
+
+/// A program that a daemon which died has left running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leftover {
+    pub pid: u32,
+    /// What it runs now, for the user to recognise. It can have started another program since.
+    pub command: String,
+}
+
+/// What came of the wish to end a [`Leftover`]. See [`crate::kept::LeftoverEnd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireLeftoverEnd {
+    Ended,
+    Gone,
+    Recycled,
+    Refused,
 }
 
 /// What the daemon sends after `Welcome`. New ones go at the end.
@@ -709,6 +736,10 @@ pub(crate) mod tests {
                 size: (30, 100),
             },
             Request::KillServer,
+            Request::Leftovers,
+            Request::EndLeftovers {
+                pids: vec![4242, u32::MAX],
+            },
         ]
     }
 
@@ -749,6 +780,11 @@ pub(crate) mod tests {
             ReplyBody::Pane(8),
             ReplyBody::Saved("/c/stalldeck/layouts/work.json".into()),
             ReplyBody::Loaded { ui: view() },
+            ReplyBody::Leftovers(vec![Leftover {
+                pid: 4242,
+                command: "claude --resume abc".into(),
+            }]),
+            ReplyBody::LeftoversEnded(vec![(4242, WireLeftoverEnd::Ended), (4243, WireLeftoverEnd::Recycled)]),
         ]
     }
 
