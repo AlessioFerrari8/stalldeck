@@ -132,7 +132,7 @@ impl Attached {
         self.deck
             .open_pane(kind, cwd, None, true)
             .map_err(|e| format!("{e:#}"))?;
-        let refused = self.deck.wait_for_answers(&mut self.link, SOON);
+        let refused = self.deck.wait_for_answers(&mut self.link, SOON).unwrap();
         self.settle();
         refused.map_or(Ok(()), Err)
     }
@@ -757,6 +757,21 @@ fn scrollback_note_shows_lines_up() {
 /// A deck on `NullStats`, as on a system without stalltop or without a process table.
 fn deck_without_process_data() -> Attached {
     Attached::to(Box::new(NullStats), |_| {})
+}
+
+#[test]
+fn the_footer_and_the_help_say_how_to_leave() {
+    let mut d = deck();
+    d.on_key(Prefix(']').key());
+    let footer = draw(&mut d, 240, 30);
+    assert!(footer.contains(" q  detach"), "{footer}");
+    d.on_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    let help = draw(&mut d, 120, 40);
+    let row = help.lines().find(|row| row.contains("q / d"));
+    assert!(
+        row.is_some_and(|row| row.contains("detach: every pane goes on running")),
+        "{help}"
+    );
 }
 
 /// Draws `d` until `ready` holds for the screen, for up to 15 seconds: the user's

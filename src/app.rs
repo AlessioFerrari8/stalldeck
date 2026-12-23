@@ -131,9 +131,21 @@ impl Asked {
     }
 }
 
-/// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]). A program that
-/// takes longer to start does not take the keyboard away.
-const HOLD_FOR: Duration = Duration::from_secs(2);
+/// Whether `key` leaves the deck, after the prefix.
+fn is_detach(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('d' | 'q'))
+}
+
+/// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]) before the user is
+/// told so.
+const HOLD_QUIETLY: Duration = Duration::from_secs(2);
+
+/// Something typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Typed {
+    Key(KeyEvent),
+    Paste(String),
+}
 
 /// The longest reason for a lost connection, in characters.
 const LOST_MAX: usize = 300;
@@ -185,6 +197,8 @@ pub struct Deck {
     asked: HashMap<u32, (Asked, Instant)>,
     /// The error of the last request that was refused, for [`Deck::wait_for_answers`].
     refusal: Option<String>,
+    /// What was typed since the panes began to change, for the panes as they are after that.
+    held: Vec<Typed>,
     /// A pane to be focused as soon as it is in the list.
     awaited: Option<PaneId>,
     /// The pane the rename dialog was opened for: another client can close it meanwhile.
@@ -218,6 +232,7 @@ impl Deck {
             outgoing: Vec::new(),
             asked: HashMap::new(),
             refusal: None,
+            held: Vec::new(),
             awaited: None,
             renaming: None,
         }
@@ -236,6 +251,7 @@ impl Deck {
         self.shown.clear();
         self.outgoing.clear();
         self.asked.clear();
+        self.held.clear();
         if let Err(e) = self.take_first(link, limit) {
             (self.remote, self.focus) = before;
             return Err(e);
@@ -293,17 +309,21 @@ impl Deck {
     }
 
     /// Exchanges messages until every request has its answer, for `limit` at most: for the panes opened
-    /// before the first draw. Returns the error of the last one that was refused.
-    pub fn wait_for_answers(&mut self, link: &mut Link, limit: Duration) -> Option<String> {
+    /// before the first draw. Returns why the last one was refused, if one was. That there is no answer, or
+    /// no daemon any more, is an error.
+    pub fn wait_for_answers(&mut self, link: &mut Link, limit: Duration) -> Result<Option<String>> {
         let until = Instant::now() + limit;
         self.refusal = None;
-        while !self.asked.is_empty() && Instant::now() < until {
+        while !self.asked.is_empty() {
             self.send(link);
-            if let Some(incoming) = link.recv(until.saturating_duration_since(Instant::now())) {
-                self.take(incoming);
-            }
+            let left = until.saturating_duration_since(Instant::now());
+            let incoming = link.recv(left).context("the daemon does not answer")?;
+            self.take(incoming);
         }
-        self.refusal.take()
+        match &self.lost {
+            Some(why) => bail!("{why}"),
+            None => Ok(self.refusal.take()),
+        }
     }
 
     /// Says goodbye, with the view as it is now for the next client to start from.
@@ -325,9 +345,62 @@ impl Deck {
 
     /// Whether what is typed has to wait, since the panes are about to change: what follows `Enter` in the
     /// new pane dialog is meant for the new pane, and until the answer is here it would go to the old one.
+    /// There is no limit: the daemon does one thing after the other, so what went to the old pane meanwhile
+    /// would not get there before the answer either.
     pub fn holds_input(&self) -> bool {
-        let holds = |(asked, at): &(Asked, Instant)| asked.changes_panes() && at.elapsed() < HOLD_FOR;
-        self.asked.values().any(holds)
+        self.asked.values().any(|(asked, _)| asked.changes_panes())
+    }
+
+    /// Keeps `typed` until the panes have changed. Only leaving does not wait for that.
+    fn hold(&mut self, typed: Typed) -> Action {
+        let leaves = matches!(typed, Typed::Key(key) if self.held_prefix() && is_detach(&key));
+        if leaves {
+            return Action::Detach;
+        }
+        self.held.push(typed);
+        let late = |(asked, at): &(Asked, Instant)| asked.changes_panes() && at.elapsed() >= HOLD_QUIETLY;
+        if self.asked.values().any(late) {
+            let prefix = self.prefix.label();
+            self.flash(format!(
+                "what you type waits until the daemon answers · {prefix} q leaves"
+            ));
+        }
+        Action::None
+    }
+
+    /// Whether what is held ends with a prefix that waits for its command, and not with one that is the
+    /// command of another.
+    fn held_prefix(&self) -> bool {
+        let is_prefix = |typed: &&Typed| matches!(typed, Typed::Key(key) if self.prefix.matches(key));
+        self.held.iter().rev().take_while(is_prefix).count() % 2 == 1
+    }
+
+    /// Does what was typed meanwhile, now that the panes have changed, up to what changes them again.
+    fn release_held(&mut self) {
+        let mut held = std::mem::take(&mut self.held).into_iter();
+        while !self.holds_input()
+            && let Some(typed) = held.next()
+        {
+            match typed {
+                // To leave is never held.
+                Typed::Key(key) => {
+                    self.on_key(key);
+                }
+                Typed::Paste(text) => self.on_paste(&text),
+            }
+        }
+        self.held.extend(held);
+    }
+
+    /// Flashes `why` the panes are not as they were to be, and forgets what was typed for that: no other pane
+    /// is to get it.
+    fn drop_held(&mut self, why: &str) {
+        if self.held.is_empty() {
+            self.flash(why);
+        } else {
+            self.held.clear();
+            self.flash(format!("{why} · what was typed for it is dropped"));
+        }
     }
 
     /// Takes one thing that came from the daemon.
@@ -355,6 +428,9 @@ impl Deck {
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
                     self.answered(asked, result);
+                    if !self.holds_input() {
+                        self.release_held();
+                    }
                 }
             }
             Some(Effect::Resync(pane)) => self.outgoing.push(ClientMsg::Resync { pane }),
@@ -367,6 +443,7 @@ impl Deck {
         self.lost = Some(plain(why, LOST_MAX));
         self.mode = Mode::Normal;
         self.asked.clear();
+        self.held.clear();
         self.outgoing.clear();
     }
 
@@ -380,12 +457,21 @@ impl Deck {
 
     fn answered(&mut self, asked: Asked, result: Result<ReplyBody, String>) {
         match (asked, result) {
-            (Asked::NewPane { focus: true }, Ok(ReplyBody::Pane(pane))) => self.focus_when_there(pane),
+            (Asked::NewPane { focus: true }, Ok(ReplyBody::Pane(pane))) => {
+                self.focus_when_there(pane);
+                // The daemon sends the list first, so it was closed again already.
+                if self.awaited.is_some() && !self.held.is_empty() {
+                    self.drop_held("the new pane is closed");
+                }
+            }
             (Asked::Load, Ok(ReplyBody::Loaded { ui })) => self.start_from(ui.into()),
             (Asked::Save(name), Ok(_)) => self.flash(format!("layout saved as {name}")),
             (_, Ok(_)) => {}
-            (_, Err(why)) => {
-                self.flash(why.clone());
+            (asked, Err(why)) => {
+                match asked.changes_panes() {
+                    true => self.drop_held(&why),
+                    false => self.flash(why.clone()),
+                }
                 self.refusal = Some(why);
             }
         }
@@ -598,6 +684,9 @@ impl Deck {
         }
         if self.lost.is_some() {
             return Self::on_key_when_lost(key);
+        }
+        if self.holds_input() {
+            return self.hold(Typed::Key(key));
         }
         match self.mode.clone() {
             Mode::Normal => {
@@ -877,7 +966,7 @@ impl Deck {
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('d') | KeyCode::Char('q') => return Action::Detach,
+            _ if is_detach(&key) => return Action::Detach,
             _ => {}
         }
         Action::None
@@ -908,8 +997,18 @@ impl Deck {
         self.outgoing.push(ClientMsg::Scroll { pane, by });
     }
 
+    /// A click on a pane or on its card. Without a daemon there is no picture of another one to show.
+    pub fn click(&mut self, index: usize) {
+        if self.lost.is_none() {
+            self.focus_index(index);
+        }
+    }
+
     /// Mouse wheel over a pane: scroll its history.
     pub fn scroll_pane(&mut self, index: usize, up: bool) {
+        if self.lost.is_some() {
+            return;
+        }
         self.focus_index(index);
         if let Some(pane) = self.remote.panes.get(index).map(|p| p.state.id) {
             let by = if up { 3 } else { -3 };
@@ -936,6 +1035,10 @@ impl Deck {
 
     pub fn on_paste(&mut self, text: &str) {
         if self.lost.is_some() {
+            return;
+        }
+        if self.holds_input() {
+            self.hold(Typed::Paste(text.into()));
             return;
         }
         match &mut self.mode {
@@ -1047,7 +1150,7 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{End, attach};
+    use crate::client::{End, Opened, attach};
     use crate::frame::{Attrs, Rgbish, Row, Run};
     use crate::hub::LOG_CAP;
     use crate::keys;
@@ -1320,6 +1423,132 @@ mod tests {
         assert_eq!((d.focus, d.holds_input()), (0, false));
     }
 
+    /// Types `text` and `Enter`.
+    fn types(d: &mut Deck, text: &str) {
+        for c in text.chars() {
+            assert_eq!(d.on_key(key(c)), Action::None);
+        }
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// What was typed and pasted, by pane.
+    fn inputs(d: &mut Deck) -> Vec<(PaneId, String)> {
+        let input = |msg| match msg {
+            ClientMsg::Key { pane, key } => match KeyEvent::from(key).code {
+                KeyCode::Char(c) => (pane, c.to_string()),
+                code => (pane, format!("{code:?}")),
+            },
+            ClientMsg::Paste { pane, text } => (pane, text),
+            other => panic!("no input: {other:?}"),
+        };
+        d.take_outgoing().into_iter().map(input).collect()
+    }
+
+    #[test]
+    fn what_is_typed_for_a_new_pane_waits_for_it() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        let (id, _) = d.request();
+        // However long that takes.
+        for (_, at) in d.asked.values_mut() {
+            *at -= HOLD_QUIETLY;
+        }
+        types(&mut d, "l");
+        assert!(d.current_flash().unwrap().contains("waits until the daemon answers"));
+        d.on_paste("pasted");
+        // A second one, and what is typed for that.
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('s'));
+        types(&mut d, "");
+        types(&mut d, "2");
+        assert_eq!(inputs(&mut d), [], "nothing goes to the old one");
+        d.list(&[1, 2]);
+        let result = Ok(ReplyBody::Pane(2));
+        d.hears(DaemonMsg::Reply { id, result });
+        let mut sent = d.take_outgoing();
+        let Some(ClientMsg::Req { id, .. }) = sent.pop() else {
+            panic!("the second one is not asked for");
+        };
+        d.outgoing = sent;
+        let first = [(2, "l"), (2, "Enter"), (2, "pasted")].map(|(pane, text)| (pane, text.into()));
+        assert_eq!(inputs(&mut d), first);
+        d.list(&[1, 2, 3]);
+        let result = Ok(ReplyBody::Pane(3));
+        d.hears(DaemonMsg::Reply { id, result });
+        assert_eq!(inputs(&mut d), [(3, "2".into()), (3, "Enter".into())]);
+    }
+
+    #[test]
+    fn what_was_typed_for_a_pane_that_does_not_come_is_dropped() {
+        // It is refused, or it is closed again by the time of the answer.
+        for (answer, why) in [
+            (Err("no such folder"), "no such folder"),
+            (Ok(ReplyBody::Pane(9)), "the new pane is closed"),
+        ] {
+            let mut d = deck_with(&[1]);
+            d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+            let (id, _) = d.request();
+            types(&mut d, "rm");
+            let result = answer.map_err(String::from);
+            d.hears(DaemonMsg::Reply { id, result });
+            assert_eq!(inputs(&mut d), []);
+            let told = format!("{why} · what was typed for it is dropped");
+            assert_eq!(d.current_flash(), Some(&*told));
+            types(&mut d, "");
+            assert_eq!(inputs(&mut d), [(1, "Enter".into())], "and nothing more");
+        }
+    }
+
+    #[test]
+    fn leaving_does_not_wait_for_a_pane() {
+        for c in ['d', 'q'] {
+            let mut d = deck_with(&[1]);
+            d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+            assert_eq!(d.on_key(key(c)), Action::None, "a letter");
+            assert_eq!(d.on_key(ctrl('b')), Action::None);
+            assert_eq!(
+                d.command(KeyCode::Char(c)),
+                Action::None,
+                "after the prefix twice it is one, too"
+            );
+            assert_eq!(d.command(KeyCode::Char(c)), Action::Detach);
+        }
+    }
+
+    /// The other end of a link that says nothing more once it has welcomed the client.
+    #[test]
+    fn a_request_without_an_answer_is_an_error() {
+        let at = testing::endpoint();
+        let listener = Listener::bind(at.path()).unwrap();
+        in_thread(move || {
+            let theirs = listener.accept().unwrap();
+            read_frame(&theirs, PRE_WELCOME_MAX).unwrap();
+            let welcome = HandshakeAnswer::Welcome {
+                proto: PROTO_MAJOR,
+                minor: PROTO_MINOR,
+                daemon: "0".into(),
+                pid: 4242,
+            };
+            write_frame(&theirs, &welcome).unwrap();
+            while read_frame(&theirs, PRE_WELCOME_MAX).is_ok() {}
+        });
+        let conn = Conn::connect(at.path()).unwrap();
+        let answer = Duration::from_secs(10);
+        let Opened::Attached(mut link) = Link::open(conn, at.path(), crate::ctl::TERM, answer, Arc::default()).unwrap()
+        else {
+            panic!("not welcomed");
+        };
+        let mut d = deck();
+        d.load_layout("work", false);
+        let silent = d.wait_for_answers(&mut link, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(silent.to_string(), "the daemon does not answer");
+        d.take(Incoming::End(End::Closed));
+        assert!(
+            d.wait_for_answers(&mut link, answer).is_err(),
+            "nor is there one to come"
+        );
+    }
+
     #[test]
     fn d_detaches() {
         detaches('d');
@@ -1400,6 +1629,9 @@ mod tests {
             assert_eq!(d.on_key(typed), Action::None, "{typed:?}");
         }
         d.on_paste("text");
+        // Nor with the mouse: there is no picture of the other pane.
+        d.click(1);
+        d.scroll_pane(1, true);
         assert_eq!((d.mode.clone(), d.focus, d.grid), before);
         d.report_view();
         assert!(d.take_outgoing().is_empty());

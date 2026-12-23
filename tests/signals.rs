@@ -4,10 +4,16 @@
 
 mod common;
 
-use common::{OnTerminal, Scene, cpu_time, has, is_alive, wait_for};
-use stalldeck::proto::DaemonMsg;
+use chrono::DateTime;
+use common::{OnTerminal, SOON, Scene, cpu_time, has, is_alive, wait_for, write_program};
+use stalldeck::proto::{
+    ClientMsg, DaemonMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, LogEntryView, PRE_WELCOME_MAX,
+    PROTO_MAJOR, PROTO_MINOR, Request, StatsView, UiState, WireKind, WireLevel, decode, read_frame, write_frame,
+};
+use stalldeck::transport::Listener;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
 const MOUSE_OFF: &[u8] = b"\x1b[?1000l";
@@ -15,6 +21,14 @@ const ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
 const MAIN_SCREEN: &[u8] = b"\x1b[?1049l";
 /// Ctrl-], the prefix.
 const PREFIX: &str = "\x1d";
+
+fn send_signal(signal: &str, pid: u32) {
+    let sent = Command::new("kill")
+        .args([format!("-{signal}"), pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
 
 /// Runs the deck, sends it `signal` once it has drawn a frame and returns what it printed.
 fn printed_until_killed_by(signal: &str, env: &[(&str, &str)]) -> Vec<u8> {
@@ -24,11 +38,7 @@ fn printed_until_killed_by(signal: &str, env: &[(&str, &str)]) -> Vec<u8> {
         cmd.env(name, value);
     }
     let mut deck = scene.on_a_terminal(cmd);
-    let sent = Command::new("kill")
-        .args([format!("-{signal}"), deck.pid().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    send_signal(signal, deck.pid());
     deck.ends();
     deck.printed()
 }
@@ -154,8 +164,7 @@ fn a_client_that_leaves_does_not_write_the_last_layout() {
         wait_for("the daemon to write it", || last.is_file());
         std::fs::remove_file(&last).unwrap();
         if keys.is_empty() {
-            let sent = Command::new("kill").arg(deck.pid().to_string()).status().unwrap();
-            assert!(sent.success());
+            send_signal("TERM", deck.pid());
         } else {
             deck.types(&keys);
         }
@@ -169,12 +178,276 @@ fn a_client_that_leaves_does_not_write_the_last_layout() {
 /// The daemon opens the pane while the user types on, as they could when the deck did it by itself.
 #[test]
 fn what_is_typed_right_after_a_new_pane_goes_to_it() {
+    typed_ahead(None);
+}
+
+/// However long that takes.
+#[test]
+fn what_is_typed_while_the_daemon_stands_still_goes_to_the_new_pane() {
+    typed_ahead(Some(Duration::from_secs(3)));
+}
+
+/// Types a command right after a new pane was asked for, from a daemon that stands still for `pause`.
+fn typed_ahead(pause: Option<Duration>) {
     let scene = Scene::new("sig-ahead");
     let mut deck = deck_with_a_shell(&scene, "old");
     deck.types("WHERE=first\r");
+    let daemon = scene.attach().pid;
+    if pause.is_some() {
+        send_signal("STOP", daemon);
+    }
     deck.types(&format!("{PREFIX}ns\recho ${{WHERE:-new}}$((6*7))\r"));
+    if let Some(pause) = pause {
+        std::thread::sleep(pause);
+        send_signal("CONT", daemon);
+    }
     wait_for("an answer", || deck.shows("new42") || deck.shows("first42"));
     assert!(deck.shows("new42"), "it went to the pane that was focused before");
+}
+
+/// The names of the panes, and which of them the last view that the daemon was told has the focus on.
+fn panes_and_focus(scene: &Scene) -> (Vec<String>, Option<String>) {
+    let mut client = scene.attach();
+    let ui = view_of(&mut client);
+    let panes = client.until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => Some(panes.clone()),
+        _ => None,
+    });
+    let focused = panes.iter().find(|p| Some(p.id) == ui.focus);
+    let name = |p: &stalldeck::proto::PaneMeta| p.name.clone().unwrap_or_default();
+    (panes.iter().map(name).collect(), focused.map(name))
+}
+
+/// The view a client that attaches starts from.
+fn view_of(client: &mut common::Client) -> UiState {
+    client.until("the saved view", |msg| match msg {
+        DaemonMsg::Attached { ui, .. } => Some(*ui),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_panes_asked_for_at_the_start_open_and_the_first_has_the_focus() {
+    let scene = Scene::new("sig-specs");
+    let specs = ["shell:/no/such/folder=bad", "shell=one", "shell=two"];
+    let deck = scene.on_a_terminal(scene.deck(&specs));
+    assert!(deck.shows("/no/such/folder is not a directory"), "the refusal is told");
+    let focused = |name: &str| Some(name.to_string());
+    let mut found = panes_and_focus(&scene);
+    wait_for("the view", || {
+        found = panes_and_focus(&scene);
+        found.1.is_some()
+    });
+    assert_eq!(found, (vec!["one".into(), "two".into()], focused("one")));
+
+    // The panes of a layout come first, and its focus stays.
+    let mut client = scene.attach();
+    let last = client.until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => panes.last().map(|p| p.id),
+        _ => None,
+    });
+    client.show(last);
+    client.ask(Request::SaveLayout { name: "work".into() }).unwrap();
+    drop(client);
+    drop(deck);
+    assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
+    let deck = scene.on_a_terminal(scene.deck(&["-l", "work", "shell:/no/such/folder", "shell=three"]));
+    assert!(deck.shows("/no/such/folder is not a directory"));
+    let names = ["one", "two", "three"].map(String::from).to_vec();
+    wait_for("the view of the layout", || {
+        found = panes_and_focus(&scene);
+        found.1.is_some()
+    });
+    assert_eq!(found, (names, focused("two")));
+}
+
+/// Its program sees the size at once, and need not draw everything a second time.
+#[test]
+fn the_first_pane_starts_with_the_size_it_is_drawn_with() {
+    let scene = Scene::new("sig-size");
+    let (shell, size) = (scene.path("shell"), scene.path("size"));
+    write_program(&shell, &format!("stty size >> '{}'\nexec /bin/sh\n", size.display()));
+    let mut cmd = scene.deck(&["shell"]);
+    cmd.env("SHELL", &shell);
+    let _deck = scene.on_a_terminal(cmd);
+    let mut client = scene.attach();
+    let drawn = client.until("the size it is drawn with", |msg| match msg {
+        DaemonMsg::Panes(panes) => panes.first().map(|p| format!("{} {}\n", p.rows, p.cols)),
+        _ => None,
+    });
+    wait_for("the program to look", || {
+        std::fs::read_to_string(&size).is_ok_and(|s| !s.is_empty())
+    });
+    assert_eq!(std::fs::read_to_string(&size).unwrap(), drawn);
+    assert_ne!(drawn, "24 80\n", "the size nobody has given it");
+}
+
+/// A daemon that never answers. Says when a client has come.
+fn silent_daemon(scene: &Scene) -> Receiver<()> {
+    let listener = Listener::bind(scene.socket()).unwrap();
+    let (tell, came) = channel();
+    std::thread::spawn(move || {
+        let conn = listener.accept().unwrap();
+        read_frame(&conn, PRE_WELCOME_MAX).unwrap();
+        tell.send(()).unwrap();
+        let _ = read_frame(&conn, PRE_WELCOME_MAX);
+    });
+    came
+}
+
+#[test]
+fn a_signal_ends_a_deck_that_reconnects_to_a_silent_daemon() {
+    let scene = Scene::new("sig-silent-again");
+    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+    assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
+    wait_for("the footer", || deck.shows("reconnect"));
+    wait_for("the daemon to go", || !scene.socket().exists());
+    let came = silent_daemon(&scene);
+    deck.types("r");
+    came.recv_timeout(SOON).unwrap();
+    let from = Instant::now();
+    send_signal("TERM", deck.pid());
+    assert_eq!(deck.ends(), 0);
+    assert!(from.elapsed() < Duration::from_secs(4), "{:?}", from.elapsed());
+    assert_restored(&deck.printed(), "TERM");
+    assert!(deck.shows("stalldeck: the daemon was told to end"), "why it was lost");
+}
+
+/// It is not asked for the second pane, and the deck does not show itself as if there were one.
+#[test]
+fn a_daemon_that_opens_no_pane_is_an_error() {
+    let scene = Scene::new("sig-mute");
+    let asked = scripted_daemon(&scene, vec![]);
+    let mut deck = OnTerminal::start(scene.deck(&["shell", "shell"]));
+    assert_eq!(deck.ends(), 1);
+    assert!(deck.shows("does not answer") && !has(&deck.printed(), ALTERNATE_SCREEN));
+    let requests = asked.iter().filter(|msg| matches!(msg, ClientMsg::Req { .. }));
+    assert_eq!(requests.count(), 1);
+}
+
+/// The daemon is there and says nothing. Nothing is on the screen yet that would have to be put back.
+#[test]
+fn ctrl_c_ends_a_deck_that_waits_for_a_silent_daemon() {
+    let scene = Scene::new("sig-silent");
+    let came = silent_daemon(&scene);
+    let mut deck = OnTerminal::start(scene.deck(&["shell"]));
+    came.recv_timeout(SOON).unwrap();
+    let from = Instant::now();
+    deck.types("\x03");
+    assert_ne!(deck.ends(), 0);
+    // It would wait for an answer for five.
+    assert!(from.elapsed() < Duration::from_secs(4), "{:?}", from.elapsed());
+    assert!(!deck.shows("does not answer") && !has(&deck.printed(), ALTERNATE_SCREEN));
+}
+
+/// What is set right before leaving counts too, though no frame has shown it.
+#[test]
+fn leaving_tells_the_daemon_the_last_view() {
+    let scene = Scene::new("sig-view");
+    let mut deck = deck_with_a_shell(&scene, "seen");
+    deck.types(&format!("{PREFIX}s{PREFIX}z{PREFIX}d"));
+    deck.ends();
+    let ui = view_of(&mut scene.attach());
+    assert_eq!((ui.grid, ui.sidebar), (true, false));
+}
+
+/// A daemon that welcomes one client, tells it what a real one tells first and then `news`, and says nothing
+/// more. Hands on what the client sends.
+fn scripted_daemon(scene: &Scene, news: Vec<DaemonMsg>) -> Receiver<ClientMsg> {
+    let listener = Listener::bind(scene.socket()).unwrap();
+    let (tell, sent) = channel();
+    std::thread::spawn(move || {
+        let conn = listener.accept().unwrap();
+        read_frame(&conn, PRE_WELCOME_MAX).unwrap();
+        let welcome = HandshakeAnswer::Welcome {
+            proto: PROTO_MAJOR,
+            minor: PROTO_MINOR,
+            daemon: "0".into(),
+            pid: std::process::id(),
+        };
+        write_frame(&conn, &welcome).unwrap();
+        let ui = UiState {
+            focus: None,
+            grid: false,
+            sidebar: true,
+        };
+        let attached = DaemonMsg::Attached {
+            ui,
+            log: vec![],
+            process_data: true,
+            layouts_dir: None,
+        };
+        let first = [
+            attached,
+            DaemonMsg::Panes(vec![]),
+            DaemonMsg::Limits(LimitsView { agents: vec![] }),
+        ];
+        for msg in first.iter().chain(&news) {
+            write_frame(&conn, msg).unwrap();
+        }
+        while let Ok(body) = read_frame(&conn, FRAME_MAX) {
+            let _ = tell.send(decode(&body).unwrap());
+        }
+    });
+    sent
+}
+
+#[test]
+fn a_bell_rings_unless_it_is_not_to() {
+    for quiet in [false, true] {
+        let scene = Scene::new("sig-bell");
+        let alert = LogEntryView {
+            at: DateTime::UNIX_EPOCH,
+            pane: None,
+            level: WireLevel::Info,
+            title: "needs".into(),
+            body: "you".into(),
+        };
+        scripted_daemon(&scene, vec![DaemonMsg::Bell, DaemonMsg::Alert(alert)]);
+        let flags: &[&str] = if quiet { &["--no-bell"] } else { &[] };
+        let mut deck = OnTerminal::start(scene.deck_with_a_bell(flags));
+        wait_for("the alert", || deck.shows("needs"));
+        if !quiet {
+            wait_for("the bell", || deck.shows("\x07"));
+        }
+        deck.types(&format!("{PREFIX}q"));
+        assert_eq!(deck.ends(), 0);
+        assert_eq!(deck.shows("\x07"), !quiet);
+    }
+}
+
+#[test]
+fn leaving_with_summary_says_what_each_session_cost() {
+    let scene = Scene::new("sig-summary");
+    let at = DateTime::UNIX_EPOCH;
+    let cost = LedgerView {
+        kind: WireKind::Claude,
+        project: "api".into(),
+        name: None,
+        model: None,
+        cost: Some(12.5),
+        tokens: 1000,
+        first_seen: at,
+        last_seen: at,
+    };
+    let stats = StatsView {
+        at,
+        sessions: vec![],
+        links: vec![],
+        ledger: vec![("key".into(), cost)],
+        levels: vec![],
+    };
+    scripted_daemon(&scene, vec![DaemonMsg::Stats(stats)]);
+    let mut deck = scene.on_a_terminal(scene.deck(&["--summary"]));
+    // The costs are there once the dialog has them.
+    deck.types(&format!("{PREFIX}$"));
+    wait_for("the costs", || deck.shows("12.50"));
+    deck.types(&format!(" {PREFIX}d"));
+    assert_eq!(deck.ends(), 0);
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    assert!(after.contains("cost by session"), "{after:?}");
+    assert!(after.contains("api") && after.contains("12.50"), "{after:?}");
 }
 
 #[test]
@@ -255,6 +528,18 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
     wait_for("a new daemon", || scene.socket().exists());
     // An empty deck says how to start.
     wait_for("the empty deck", || deck.shows("Several"));
-    deck.types(&format!("{PREFIX}q"));
+    // The daemon goes again, and this time so does the deck: its last word is why.
+    assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
+    wait_for("the second loss", || {
+        let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+        printed.matches("reconnect ·").count() >= 2
+    });
+    deck.types("q");
     assert_eq!(deck.ends(), 0);
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    assert!(
+        after.contains("stalldeck: ") && after.contains("told to end"),
+        "{after:?}"
+    );
 }

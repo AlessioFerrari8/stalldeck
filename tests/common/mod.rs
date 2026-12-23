@@ -216,8 +216,18 @@ impl Scene {
 
     /// As [`Scene::deck`], reading the agents' data in `home`.
     pub fn deck_at_home(&self, home: &Path, args: &[&str]) -> CommandBuilder {
+        self.deck_that(&["--no-bell"], home, args)
+    }
+
+    /// As [`Scene::deck`], which rings the bell unless `args` say otherwise.
+    pub fn deck_with_a_bell(&self, args: &[&str]) -> CommandBuilder {
+        self.deck_that(&[], &self.path("home"), args)
+    }
+
+    fn deck_that(&self, flags: &[&str], home: &Path, args: &[&str]) -> CommandBuilder {
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
-        cmd.args(["--no-notify", "--no-bell", "--home"]);
+        cmd.args(flags);
+        cmd.args(["--no-notify", "--home"]);
         cmd.arg(home);
         cmd.args(args);
         cmd.cwd(self.base.path());

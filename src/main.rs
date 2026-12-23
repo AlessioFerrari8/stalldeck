@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
@@ -26,6 +26,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -191,31 +192,49 @@ struct Way {
 }
 
 impl Way {
-    /// Attaches `deck` to the daemon, which is started when there is none.
-    fn attach(&self, deck: &mut Deck) -> Result<Link> {
+    /// Attaches `deck` to the daemon, which is started when there is none. Gives up when `stop` is set.
+    fn attach(&self, deck: &mut Deck, stop: &AtomicBool) -> Result<Link> {
         let exe = std::env::current_exe().context("cannot find the program to start the daemon with")?;
         let args = self.start.daemon_args(self.place.socket(), &self.cwd);
-        let connect = || {
-            let mut daemon = std::process::Command::new(&exe);
-            runtime::autostart(&self.place, daemon.args(&args), StartLimits::default())
+        let (place, term, wake) = (self.place.clone(), self.term, self.wake.clone());
+        // On a thread of its own, which can be left alone: a daemon that hangs is waited for in many places.
+        let (tell, attached) = channel();
+        let work = move || {
+            let connect = || {
+                let mut daemon = std::process::Command::new(&exe);
+                runtime::autostart(&place, daemon.args(&args), StartLimits::default())
+            };
+            // Nobody listens any more after a stop.
+            let _ = tell.send(client::attach(&place, term, &wake, connect));
         };
-        let (mut link, started) = client::attach(&self.place, self.term, &self.wake, connect)?;
+        let spawned = std::thread::Builder::new().name("attach".into()).spawn(work);
+        spawned.context("cannot start a thread to attach to the daemon")?;
+        let (mut link, started) = loop {
+            match attached.recv_timeout(TURN) {
+                Ok(attached) => break attached?,
+                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => bail!("stopped"),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("cannot attach to the daemon"),
+            }
+        };
         deck.attach(&mut link, ANSWER, started)?;
         Ok(link)
     }
 }
 
 /// Opens what the command line asks for, before the first draw. A layout that is refused is an error, a pane
-/// that is refused is only told of, and the others still open.
+/// that is refused is only told of, and the others still open. The daemon has `limit` for each, and when it
+/// does not answer one it is asked for no more.
 fn open_panes(
     deck: &mut Deck,
     link: &mut Link,
     saved: Option<(&str, bool)>,
     specs: Vec<(Kind, PathBuf, Option<String>)>,
+    limit: Duration,
 ) -> Result<()> {
     if let Some((name, resume)) = saved {
         deck.load_layout(name, resume);
-        if let Some(why) = deck.wait_for_answers(link, END) {
+        if let Some(why) = deck.wait_for_answers(link, limit)? {
             bail!("{why}");
         }
     }
@@ -223,7 +242,7 @@ fn open_panes(
     let mut focus = saved.is_none();
     for (kind, dir, name) in specs {
         let refused = match deck.open_pane(kind, &dir, name, focus) {
-            Ok(()) => deck.wait_for_answers(link, END),
+            Ok(()) => deck.wait_for_answers(link, limit)?,
             Err(e) => Some(format!("{e:#}")),
         };
         match refused {
@@ -231,10 +250,7 @@ fn open_panes(
             None => focus = false,
         }
     }
-    match &deck.lost {
-        Some(why) => Err(anyhow!("{why}")),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// What is said on leaving, when `running` programs go on in the daemon.
@@ -315,9 +331,6 @@ fn main() -> Result<ExitCode> {
     if !std::io::stdout().is_terminal() {
         bail!("stalldeck needs a terminal");
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    platform::register_shutdown(&stop).context("cannot listen for signals")?;
-
     let wake = Arc::new(Wake::default());
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
@@ -344,8 +357,9 @@ fn main() -> Result<ExitCode> {
         term: term_caps(palette, depth),
         wake,
     };
-    let mut link = way.attach(&mut deck)?;
-    if let Err(e) = open_panes(&mut deck, &mut link, saved.map(|name| (name, args.resume)), specs) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut link = way.attach(&mut deck, &stop)?;
+    if let Err(e) = open_panes(&mut deck, &mut link, saved.map(|name| (name, args.resume)), specs, END) {
         link.detach(GOODBYE);
         return Err(e);
     }
@@ -359,6 +373,9 @@ fn main() -> Result<ExitCode> {
         deck.flash(text);
     }
 
+    // Not before: until here there is no screen to restore, and Ctrl-C or a signal ends the deck at once, also
+    // while it waits for a daemon that hangs.
+    platform::register_shutdown(&stop).context("cannot listen for signals")?;
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
@@ -455,15 +472,6 @@ fn run(
                 let _ = out.write_all(b"\x07").and_then(|()| out.flush());
             }
         }
-        // What was typed after a request for a pane is meant for that pane, and stays with the terminal
-        // until it is there.
-        if deck.holds_input() {
-            if gone() {
-                return Ok(());
-            }
-            way.wake.wait(raised, Some(Instant::now() + TURN));
-            continue;
-        }
         // For a moment after a key its echo is what is waited for, and not the next key: the echo comes
         // from the daemon, and the wait for the terminal does not end for it.
         let echo_until = typed.map(|at| at + TURN).filter(|&until| Instant::now() < until);
@@ -507,10 +515,15 @@ fn run(
                     Action::None => {}
                     Action::Detach => return Ok(()),
                     Action::Reconnect => {
+                        let lost = deck.lost.take();
                         deck.lose("reconnecting…");
                         terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
-                        match way.attach(deck) {
+                        match way.attach(deck, stop) {
                             Ok(new) => *link = new,
+                            Err(_) if stop.load(Ordering::Relaxed) => {
+                                deck.lost = lost;
+                                return Ok(());
+                            }
                             Err(e) => deck.lose(&format!("{e:#}")),
                         }
                     }
@@ -520,7 +533,7 @@ fn run(
                 _ => {}
             }
             way.wake.raise();
-            if deck.holds_input() || gone() || !crossterm::event::poll(Duration::ZERO)? {
+            if gone() || !crossterm::event::poll(Duration::ZERO)? {
                 break;
             }
         }
@@ -534,7 +547,7 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some(i) = frames.focus_at(at) {
-                deck.focus_index(i);
+                deck.click(i);
             }
         }
         MouseEventKind::ScrollUp => {
