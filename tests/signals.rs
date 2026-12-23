@@ -569,12 +569,11 @@ fn what_is_typed_right_before_leaving_reaches_a_daemon_that_is_behind() {
     let daemon = scene.attach().pid;
     let typed = scene.path("typed");
     let stopped = Stopped::new(daemon);
-    // Long, so that the daemon is still at it when it has something to say to the deck.
+    // Long, so that the daemon is still at it when it has something to say to the deck. Each key is a message
+    // of its own, and a socket holds a few hundred: the file is named from the folder the shell is in, so that
+    // how many there are does not depend on where that folder is.
     let comment = "-".repeat(200);
-    deck.types(&format!(
-        "echo last > '{}' #{comment}\r{PREFIX}z{PREFIX}d",
-        typed.display()
-    ));
+    deck.types(&format!("echo last > typed #{comment}\r{PREFIX}z{PREFIX}d"));
     assert_eq!(deck.ends(), 0);
     drop(stopped);
     wait_for("the command", || {
