@@ -725,12 +725,13 @@ fn meta(client: &Client, pane: PaneId) -> PaneMeta {
     client.panes.iter().find(|p| p.id == pane).expect("the pane").clone()
 }
 
-/// A program that does not mind a hang-up. It ends with the folders of `scene` if nobody ends it, and has made
-/// `file` there once it is ready.
+/// A program that does not mind a hang-up. If nobody ends it, it ends with the folders of `scene`, or after a
+/// minute when a killed test has left them. It has made `file` there once it is ready.
 fn stubborn(scene: &Scene, file: &str) -> String {
     let (dir, file) = (scene.path(""), scene.path(file));
     let (dir, file) = (dir.display(), file.display());
-    format!("trap '' HUP; echo $$ > '{file}'; while [ -e '{dir}' ]; do sleep 0.1; done")
+    let loops = format!("i=0; while [ -e '{dir}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done");
+    format!("trap '' HUP; echo $$ > '{file}'; {loops}")
 }
 
 /// The pid that a program has written to `file` in the folders of `scene`.
@@ -805,8 +806,9 @@ fn attach_after_exit_shows_the_code() {
     let _daemon = scene.start(&[]);
     let mut client = scene.attach();
     let (dir, go) = (scene.path(""), scene.path("go"));
+    // For a minute at most, should the test be killed and its folders stay.
     let waits = format!(
-        "while [ -d '{}' ] && ! [ -e '{}' ]; do sleep 0.05; done; exit 3",
+        "i=0; while [ -d '{}' ] && ! [ -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; exit 3",
         dir.display(),
         go.display()
     );
@@ -919,7 +921,7 @@ fn closing_a_hup_ignoring_pane_does_not_block_other_clients() {
 fn three_programs(scene: &Scene, client: &mut Client) -> [u32; 4] {
     let (dir, cleaned, ready) = (scene.path(""), scene.path("cleaned"), scene.path("cleans"));
     let (dir, cleaned, ready) = (dir.display(), cleaned.display(), ready.display());
-    let loops = format!("while [ -d '{dir}' ]; do sleep 0.05; done");
+    let loops = format!("i=0; while [ -d '{dir}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done");
     let cleans = format!("trap \"echo > '{cleaned}'; exit\" HUP; echo $$ > '{ready}'; {loops}");
     run(client, &cleans).unwrap();
     run(client, &stubborn(scene, "minds-not")).unwrap();
@@ -1367,7 +1369,11 @@ fn detaching_counts_only_the_panes_whose_program_runs() {
     let ends_at_once = run(&mut client, "exit 0").unwrap().id;
     let waits = run(
         &mut client,
-        &format!("while [ -e '{}' ]; do sleep 0.1; done", go.display()),
+        // For a minute at most, should the test be killed and `go` stay.
+        &format!(
+            "i=0; while [ -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+            go.display()
+        ),
     );
     let ends_later = waits.unwrap().id;
     let mut ended = |pane: PaneId| {
@@ -1389,7 +1395,7 @@ fn detaching_counts_only_the_panes_whose_program_runs() {
 }
 
 /// A claude that has cost something: it writes what stalldeck reads of one, and waits while the folders of
-/// `scene` are there. It starts nothing and reads nothing of the user's.
+/// `scene` are there, for two minutes at most. It starts nothing and reads nothing of the user's.
 #[cfg(all(unix, stalltop))]
 fn costly_claude(scene: &Scene) -> std::path::PathBuf {
     let bin = scene.path("bin");
@@ -1404,7 +1410,7 @@ printf '{{"type":"assistant","timestamp":"%s","requestId":"r1","message":{{"id":
     > '{claude}/projects/-test/{session}.jsonl'
 printf '{{"pid":%s,"sessionId":"{session}","cwd":"%s","startedAt":%s000,"status":"busy"}}' "$$" "$PWD" "$(date +%s)" \
     > "{claude}/sessions/$$.json"
-while [ -d '{folders}' ]; do sleep 0.1; done
+i=0; while [ -d '{folders}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
 "#
     );
     common::write_program(&bin.join("claude"), &body);

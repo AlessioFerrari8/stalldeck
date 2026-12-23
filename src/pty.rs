@@ -954,8 +954,9 @@ mod tests {
         // In a group of its own it is not ended with the pane, and it keeps the terminal open.
         let dir = TempDir::new("left-running");
         let (stop, pid_file) = (dir.path().join("stop"), dir.path().join("pid"));
+        // A killed test's terminals hang nothing up in that group, and leave the folder: the loop ends by itself.
         let prints = format!(
-            "while [ -d '{}' ] && ! [ -e '{}' ]; do echo on; sleep 0.02; done",
+            "i=0; while [ -d '{}' ] && ! [ -e '{}' ] && [ $i -lt 3000 ]; do echo on; sleep 0.02; i=$((i+1)); done",
             dir.path().display(),
             stop.display()
         );

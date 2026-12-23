@@ -68,12 +68,13 @@ fn a_slow_client_skips_frames() {
     let scene = Scene::new("slow");
     let stop = scene.path("stop");
     // Another colour in each cell makes the pictures large. The first lines fill the history, which grows
-    // as well. Then it prints for as long as the client is silent, or until the folder of `stop` is gone.
+    // as well. Then it prints for as long as the client is silent. It also stops when the folder of `stop` is
+    // gone, and at 30 000 lines, about a minute's worth, since a killed test leaves the folder.
     let dir = scene.path("");
     let rows = format!(
         r#"x=; n=0; while [ $n -lt 90 ]; do x="$x\033[31ma\033[32mb"; n=$((n+1)); done; x=$(printf "$x\033[0m")
         i=0; while [ $i -lt 300 ]; do printf '%s\n' "$i $x"; i=$((i+1)); done; echo ready; read go
-        while [ -d '{}' ] && [ ! -e '{}' ]; do
+        while [ -d '{}' ] && [ ! -e '{}' ] && [ $i -lt 30000 ]; do
             printf '%s\n' "$i $x"; i=$((i+1)); [ $((i % 5)) -ne 0 ] || sleep 0.01
         done; echo the last line; exec sleep 60"#,
         dir.display(),
