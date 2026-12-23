@@ -2,7 +2,6 @@
 //! program ends is in [`crate::program`].
 
 use crate::emu::Emulator;
-use crate::frame::Frame;
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
 use crate::program::{Endings, GRACE, Program};
@@ -246,12 +245,6 @@ pub struct Pane {
     /// Id of the session the program was asked to continue when it started, until the pane is
     /// linked to another one.
     pub resumed: Option<String>,
-    /// History rows scrolled back from the live screen (0 = live); the scroll keys and `frame`
-    /// keep it within `history()`, and `frame` moves it up with the output so the view stays on
-    /// the same text.
-    pub scroll: usize,
-    /// The emulator's [`Emulator::pushed`] when the last frame was built.
-    pushed: u64,
     /// The screen, fed by the reader thread.
     screen: Screen,
     /// Bytes for the program, written to the pty by a thread of its own: what the user types,
@@ -340,8 +333,6 @@ impl Pane {
             name: None,
             last_session: None,
             resumed: None,
-            scroll: 0,
-            pushed: 0,
             screen: screen.clone(),
             input: input.clone(),
             sizing: Arc::new(sizing),
@@ -390,6 +381,7 @@ impl Pane {
 
     /// Resizes the pty and the emulated screen, which it waits for. No-op when the size is
     /// unchanged.
+    #[cfg(test)]
     pub fn resize(&mut self, rows: u16, cols: u16) {
         if let Some(resize) = self.ask_size(rows, cols) {
             resize.carry_out();
@@ -478,23 +470,6 @@ impl Pane {
             spawned_at: self.spawned_at,
             workspace: None,
         }
-    }
-
-    /// The screen as it shows `self.scroll` lines back. A view scrolled back first moves up by
-    /// the rows the program pushed into the history since the last frame, the one the user was
-    /// reading, so it keeps showing the same text; then it is clamped to the history there is.
-    /// The lock is held only while the frame is built, not while it is drawn.
-    pub fn frame(&mut self) -> Option<Frame> {
-        self.screen.read(|emu| {
-            let pushed = emu.pushed();
-            if self.scroll > 0 {
-                let rows = usize::try_from(pushed - self.pushed).unwrap_or(usize::MAX);
-                self.scroll = self.scroll.saturating_add(rows);
-            }
-            self.pushed = pushed;
-            self.scroll = self.scroll.min(emu.history());
-            emu.frame(self.scroll)
-        })
     }
 
     /// The screen's revision, which changes whenever the program's output or a resize changes
@@ -703,7 +678,7 @@ mod tests {
 
     /// The live screen as text, one line per row.
     fn screen_text(pane: &mut Pane) -> String {
-        let Some(frame) = pane.frame() else {
+        let Some(frame) = pane.screen().read(|emu| emu.frame(0)) else {
             return String::new();
         };
         let rows: Vec<String> = frame
@@ -1215,49 +1190,6 @@ mod tests {
         }
         assert!(pane.exited());
         assert_eq!(pane.title(), "last");
-    }
-
-    #[test]
-    fn a_scrolled_back_view_stays_on_its_text_while_output_comes() {
-        let Some((mut pane, _)) = run("seq -f 'line %g' 50; read x; seq -f 'line %g' 51 55; sleep 30", None) else {
-            return;
-        };
-        wait_for(&mut pane, "line 50");
-        let top = |pane: &mut Pane| screen_text(pane).lines().next().unwrap_or_default().to_string();
-        pane.scroll = 10;
-        let before = top(&mut pane);
-        assert!(before.starts_with("line "), "top row: {before:?}");
-        let history = pane.history();
-        pane.write(b"\r");
-        let end = Instant::now() + Duration::from_secs(5);
-        while pane.history() < history + 6 && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(top(&mut pane), before);
-        assert_eq!(pane.scroll, 16);
-        // On the live screen the view follows the output, as before.
-        pane.scroll = 0;
-        assert!(screen_text(&mut pane).contains("line 55"));
-    }
-
-    #[test]
-    fn the_offset_is_clamped_when_the_history_goes_away() {
-        let Some((mut pane, _)) = run(r"seq 200; read x; printf '\033[?1049hfull screen'; sleep 30", None) else {
-            return;
-        };
-        wait_for(&mut pane, "200");
-        pane.scroll = 150;
-        pane.frame();
-        assert_eq!(pane.scroll, 150);
-        pane.write(b"\r");
-        // The alternate screen has no history: the view is the live screen, and says so.
-        let end = Instant::now() + Duration::from_secs(5);
-        while pane.history() > 0 && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let text = wait_for(&mut pane, "full screen");
-        assert!(text.contains("full screen"), "screen: {text:?}");
-        assert_eq!(pane.scroll, 0);
     }
 
     #[test]

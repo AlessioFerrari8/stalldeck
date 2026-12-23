@@ -17,7 +17,7 @@ use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// The daemon's socket, in the runtime directory.
@@ -275,6 +275,7 @@ pub fn autostart(place: &Place, daemon: &mut Command, limits: StartLimits) -> Re
         // Asked first, so that whoever listens when it has ended is found.
         let ended = child.try_wait()?;
         if let Some(conn) = place.connect()? {
+            reap(child);
             return Ok(Connected { conn, started: true });
         }
         let looked_in = looked_in(&place.socket);
@@ -289,6 +290,15 @@ pub fn autostart(place: &Place, daemon: &mut Command, limits: StartLimits) -> Re
         }
         std::thread::sleep(RETRY);
     }
+}
+
+/// Takes note of the end of a daemon that this process started, whenever that is: a deck can outlive it, and
+/// it would stay in the list of processes as one that ended and nobody asked about.
+fn reap(mut child: Child) {
+    // Without the thread it stays there until the deck ends, which does no harm.
+    let _ = std::thread::Builder::new()
+        .name("daemon-end".into())
+        .spawn(move || child.wait());
 }
 
 #[cfg(test)]

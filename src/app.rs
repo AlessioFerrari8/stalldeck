@@ -1,17 +1,17 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
-use crate::hub::{self, Hub, HubEvent, View};
-use crate::layout::{self, SavedPane};
-use crate::model::Status;
+use crate::client::{AHEAD, Effect, Incoming, Link, Remote};
+use crate::hub::{self, LogEntry, View, plain};
+use crate::layout;
+use crate::model::PaneState;
 use crate::platform;
+use crate::proto::{ClientMsg, DaemonMsg, PaneId, ReplyBody, Request, UiState};
 use crate::pty::Kind;
-use crate::stats::Stats;
-use crate::wake::Wake;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long an alert or error stays in the footer.
@@ -52,14 +52,16 @@ pub enum Mode {
     },
     /// Everything known about the focused pane's session.
     Inspect,
-    ConfirmQuit,
     Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     None,
-    Quit,
+    /// Leave the daemon and its panes as they are, and end.
+    Detach,
+    /// Attach to a daemon again, after the last one has gone.
+    Reconnect,
 }
 
 /// The key that starts a deck command, `Ctrl-]` by default.
@@ -106,11 +108,47 @@ impl Prefix {
     }
 }
 
-/// What one person at one terminal sees and does, on top of the [`Hub`], which has the panes and
-/// what is known about them.
+/// What a request that is on its way will change here when its answer comes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    /// A new pane, and whether it is to be focused.
+    NewPane {
+        focus: bool,
+    },
+    /// A layout, whose view this deck takes on.
+    Load,
+    /// Another change of the panes.
+    Panes,
+    Rename,
+    /// The layout is saved under this name.
+    Save(String),
+}
+
+impl Asked {
+    /// Whether what is typed next may be meant for the panes as they are after it.
+    fn changes_panes(&self) -> bool {
+        matches!(self, Asked::NewPane { .. } | Asked::Load | Asked::Panes)
+    }
+}
+
+/// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]). A program that
+/// takes longer to start does not take the keyboard away.
+const HOLD_FOR: Duration = Duration::from_secs(2);
+
+/// The longest reason for a lost connection, in characters.
+const LOST_MAX: usize = 300;
+
+/// What this client shows: each pane on the screen with its rows and columns, and the rest of the view.
+type Shown = (Vec<(PaneId, u16, u16)>, UiState);
+
+/// What one person at one terminal sees and does. The panes and all that is known about them are the
+/// daemon's: here is a copy of it, [`Deck::remote`], and what changes it is a message.
+///
+/// The deck itself has no connection. It takes what came with [`Deck::take`], and what it wants to send
+/// waits until [`Deck::take_outgoing`]; [`Deck::exchange`] does both over a [`Link`].
 pub struct Deck {
-    pub hub: Hub,
-    /// The place of the focused pane among the Hub's.
+    pub remote: Remote,
+    /// The place of the focused pane among the panes.
     pub focus: usize,
     /// All panes tiled, instead of only the focused one.
     pub grid: bool,
@@ -123,23 +161,42 @@ pub struct Deck {
     pub launch_cwd: PathBuf,
     /// Inner size (rows, cols) a new pane starts with; refreshed on every draw.
     pub pane_size: (u16, u16),
+    /// The panes the last draw had on the screen, with the rows and columns each has there. Drawing
+    /// resizes nothing: [`Deck::report_view`] tells the daemon.
+    pub shown: Vec<(PaneId, u16, u16)>,
     /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
     /// start; a shell is always available.
     pub available: [bool; 4],
+    /// The variables of this client that the panes it starts get (see [`platform::client_env`]).
+    pub env: Vec<(String, String)>,
     /// Alerts that arrived since the log was last opened.
     pub unread: usize,
     /// Whether an alert rings the terminal bell (`--no-bell` turns it off).
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
     pub pending_bell: bool,
+    /// The daemon is gone, and why. What it had last stays on the screen.
+    pub lost: Option<String>,
+    /// Whether the daemon has said which panes there are.
+    listed: bool,
+    /// What the daemon was last told of the view.
+    reported: Option<Shown>,
+    outgoing: Vec<ClientMsg>,
+    asked: HashMap<u32, (Asked, Instant)>,
+    /// The error of the last request that was refused, for [`Deck::wait_for_answers`].
+    refusal: Option<String>,
+    /// A pane to be focused as soon as it is in the list.
+    awaited: Option<PaneId>,
+    /// The pane the rename dialog was opened for: another client can close it meanwhile.
+    renaming: Option<PaneId>,
 }
 
 impl Deck {
-    pub fn new(prefix: Prefix, stats: Stats, wake: Arc<Wake>, launch_cwd: PathBuf) -> Self {
+    pub fn new(prefix: Prefix, launch_cwd: PathBuf) -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let available = Kind::ALL.map(|k| k == Kind::Shell || platform::on_path(&k.program(), &path));
         Self {
-            hub: Hub::new(stats, wake),
+            remote: Remote::new(),
             focus: 0,
             grid: false,
             zoom: false,
@@ -149,10 +206,231 @@ impl Deck {
             flash: None,
             launch_cwd,
             pane_size: (24, 80),
+            shown: Vec::new(),
             available,
+            env: Vec::new(),
             unread: 0,
             bell: false,
             pending_bell: false,
+            lost: None,
+            listed: false,
+            reported: None,
+            outgoing: Vec::new(),
+            asked: HashMap::new(),
+            refusal: None,
+            awaited: None,
+            renaming: None,
+        }
+    }
+
+    /// Starts over with the daemon at the other end of `link`, and returns when it has said all it says
+    /// to a client that attaches, so that the first draw has the panes. With `news`, for who started
+    /// that daemon, its alerts so far are news: they were raised before anybody could see them. What was
+    /// there before stays when this fails.
+    pub fn attach(&mut self, link: &mut Link, limit: Duration, news: bool) -> Result<()> {
+        let before = (std::mem::take(&mut self.remote), self.focus);
+        (self.mode, self.unread) = (Mode::Normal, 0);
+        (self.lost, self.flash, self.refusal) = (None, None, None);
+        (self.awaited, self.renaming) = (None, None);
+        (self.listed, self.reported) = (false, None);
+        self.shown.clear();
+        self.outgoing.clear();
+        self.asked.clear();
+        if let Err(e) = self.take_first(link, limit) {
+            (self.remote, self.focus) = before;
+            return Err(e);
+        }
+        if news && let Some(entry) = self.remote.log.back().cloned() {
+            self.flash_alert(&entry);
+            self.unread = self.remote.log.len();
+        }
+        Ok(())
+    }
+
+    fn take_first(&mut self, link: &mut Link, limit: Duration) -> Result<()> {
+        let until = Instant::now() + limit;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let incoming = link.recv(left).context("the daemon does not say which panes it has")?;
+            // The first messages end with the limits.
+            let last = matches!(incoming, Incoming::Msg(DaemonMsg::Limits(_)));
+            self.take(incoming);
+            if let Some(why) = &self.lost {
+                bail!("{why}");
+            }
+            if last {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Sends what is to be sent, and takes what has come, but for a limited number of messages: a pane that
+    /// floods its screen must not keep the deck from drawing or from the keyboard. Returns whether there
+    /// may be more.
+    pub fn exchange(&mut self, link: &mut Link) -> bool {
+        self.send(link);
+        let mut taken = 0;
+        while taken < AHEAD
+            && self.lost.is_none()
+            && let Some(incoming) = link.recv(Duration::ZERO)
+        {
+            self.take(incoming);
+            taken += 1;
+        }
+        // What came may have to be answered.
+        self.send(link);
+        taken == AHEAD
+    }
+
+    /// Sends what is to be sent, which never waits.
+    pub fn send(&mut self, link: &Link) {
+        for msg in self.take_outgoing() {
+            // That a connection is over, and why, comes over the link.
+            if let Err(e) = link.send(msg) {
+                self.flash(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// Exchanges messages until every request has its answer, for `limit` at most: for the panes opened
+    /// before the first draw. Returns the error of the last one that was refused.
+    pub fn wait_for_answers(&mut self, link: &mut Link, limit: Duration) -> Option<String> {
+        let until = Instant::now() + limit;
+        self.refusal = None;
+        while !self.asked.is_empty() && Instant::now() < until {
+            self.send(link);
+            if let Some(incoming) = link.recv(until.saturating_duration_since(Instant::now())) {
+                self.take(incoming);
+            }
+        }
+        self.refusal.take()
+    }
+
+    /// Says goodbye, with the view as it is now for the next client to start from.
+    pub fn detach(mut self, link: Link, limit: Duration) {
+        self.report_view();
+        self.send(&link);
+        link.detach(limit);
+    }
+
+    /// The messages for the daemon since the last call, in their order.
+    pub fn take_outgoing(&mut self) -> Vec<ClientMsg> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    /// Whether a request has no answer yet.
+    pub fn is_waiting(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// Whether what is typed has to wait, since the panes are about to change: what follows `Enter` in the
+    /// new pane dialog is meant for the new pane, and until the answer is here it would go to the old one.
+    pub fn holds_input(&self) -> bool {
+        let holds = |(asked, at): &(Asked, Instant)| asked.changes_panes() && at.elapsed() < HOLD_FOR;
+        self.asked.values().any(holds)
+    }
+
+    /// Takes one thing that came from the daemon.
+    pub fn take(&mut self, incoming: Incoming) {
+        let lists = matches!(incoming, Incoming::Msg(DaemonMsg::Panes(_)));
+        let focused = self.focused();
+        let effect = self.remote.take(incoming);
+        if lists {
+            self.listed = true;
+            self.follow(focused);
+        }
+        match effect {
+            None => {}
+            Some(Effect::Attached(view)) => self.start_from(view),
+            Some(Effect::Alert(entry)) => {
+                self.flash_alert(&entry);
+                match &mut self.mode {
+                    // It counts from the newest: it moves down with the entry it was on, and when that was
+                    // the oldest and fell off, it stays on the oldest.
+                    Mode::Log { sel } => *sel = (*sel + 1).min(self.remote.log.len().saturating_sub(1)),
+                    _ => self.unread += 1,
+                }
+            }
+            Some(Effect::Bell) => self.pending_bell |= self.bell,
+            Some(Effect::Reply { id, result }) => {
+                if let Some((asked, _)) = self.asked.remove(&id) {
+                    self.answered(asked, result);
+                }
+            }
+            Some(Effect::Resync(pane)) => self.outgoing.push(ClientMsg::Resync { pane }),
+            Some(Effect::End(end)) => self.lose(&end.to_string()),
+        }
+    }
+
+    /// The connection is over: nothing more is asked or sent, and the picture stays.
+    pub fn lose(&mut self, why: &str) {
+        self.lost = Some(plain(why, LOST_MAX));
+        self.mode = Mode::Normal;
+        self.asked.clear();
+        self.outgoing.clear();
+    }
+
+    /// Takes on a view that was saved, as soon as its pane is in the list.
+    fn start_from(&mut self, view: View) {
+        (self.grid, self.sidebar, self.zoom) = (view.grid, view.sidebar, false);
+        if let Some(pane) = view.focus {
+            self.focus_when_there(pane);
+        }
+    }
+
+    fn answered(&mut self, asked: Asked, result: Result<ReplyBody, String>) {
+        match (asked, result) {
+            (Asked::NewPane { focus: true }, Ok(ReplyBody::Pane(pane))) => self.focus_when_there(pane),
+            (Asked::Load, Ok(ReplyBody::Loaded { ui })) => self.start_from(ui.into()),
+            (Asked::Save(name), Ok(_)) => self.flash(format!("layout saved as {name}")),
+            (_, Ok(_)) => {}
+            (_, Err(why)) => {
+                self.flash(why.clone());
+                self.refusal = Some(why);
+            }
+        }
+    }
+
+    /// Keeps the focus where it was after the list of panes has changed: on the pane `focused`, or, when
+    /// that was closed or restarted by whomever, on the one now in its place, or else on the last.
+    fn follow(&mut self, focused: Option<PaneId>) {
+        let awaited = self.awaited.is_some_and(|id| self.focus_pane(id));
+        if awaited {
+            self.awaited = None;
+        } else if !focused.is_some_and(|id| self.focus_pane(id)) {
+            self.focus = self.focus.min(self.remote.panes.len().saturating_sub(1));
+        }
+        // These are about a pane.
+        if self.remote.panes.is_empty() && matches!(self.mode, Mode::Scroll | Mode::Inspect | Mode::Rename { .. }) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// Queues a request, whose answer is dealt with as `asked` says.
+    fn ask(&mut self, asked: Asked, req: Request) {
+        let (id, msg) = self.remote.request(req);
+        self.asked.insert(id, (asked, Instant::now()));
+        self.outgoing.push(msg);
+    }
+
+    /// Tells the daemon which panes this client shows, at which sizes, and the view that is saved, when any
+    /// of it is not what it was last told. To be called after each draw.
+    pub fn report_view(&mut self) {
+        // Before the list has come there is no focus to tell, and the daemon would keep that for the next
+        // client.
+        if !self.listed || self.lost.is_some() {
+            return;
+        }
+        let ui = UiState {
+            focus: self.focused(),
+            grid: self.grid,
+            sidebar: self.sidebar,
+        };
+        let view = (self.shown.clone(), ui);
+        if self.reported.as_ref() != Some(&view) {
+            let panes = view.0.clone();
+            self.outgoing.push(ClientMsg::View { panes, ui });
+            self.reported = Some(view);
         }
     }
 
@@ -168,26 +446,8 @@ impl Deck {
         self.flash = Some((text.into(), Instant::now()));
     }
 
-    /// Takes what happened in the Hub since the last time; every change made to it is followed by
-    /// this. An alert is shown in the footer as `title: body` and counted as unread unless the log
-    /// is open. With the log open the selection moves down with the entry it was on, since it
-    /// counts from the newest; when that entry was the oldest and fell off, it stays on the oldest.
-    pub fn apply_events(&mut self) {
-        for event in self.hub.take_events() {
-            match event {
-                HubEvent::Alert(entry) => {
-                    self.flash(format!("{}: {}", entry.title, entry.body));
-                    match &mut self.mode {
-                        Mode::Log { sel } => *sel = (*sel + 1).min(self.hub.log.len().saturating_sub(1)),
-                        _ => self.unread += 1,
-                    }
-                }
-                HubEvent::Bell => self.pending_bell |= self.bell,
-                HubEvent::PanesChanged => {
-                    self.focus = self.focus.min(self.hub.panes.len().saturating_sub(1));
-                }
-            }
-        }
+    fn flash_alert(&mut self, entry: &LogEntry) {
+        self.flash(format!("{}: {}", entry.title, entry.body));
     }
 
     pub fn current_flash(&self) -> Option<&str> {
@@ -197,160 +457,147 @@ impl Deck {
             .map(|(t, _)| t.as_str())
     }
 
-    /// Starts `kind` in `cwd` and focuses it.
-    pub fn add_pane(&mut self, kind: Kind, cwd: &Path) -> Result<()> {
-        self.add_pane_with_args(kind, cwd, &[])
-    }
-
-    /// Starts `kind`'s program with `args` (like `Kind::resume_args`) in `cwd`, and focuses it.
-    /// A relative `cwd` is taken from the folder the deck was started in and kept absolute, so
-    /// a saved layout opens the same folders wherever it is restored from.
-    pub fn add_pane_with_args(&mut self, kind: Kind, cwd: &Path, args: &[String]) -> Result<()> {
-        let cwd = self.in_launch_cwd(cwd);
-        let added = self.hub.add_pane_with_args(kind, &cwd, args, self.pane_size);
-        self.apply_events();
-        self.focus_pane(added?);
-        Ok(())
-    }
-
-    /// Opens a pane of the layout named `layout` again (see `Hub::prepare_saved`), and focuses it.
-    pub fn add_saved_pane(&mut self, layout: &str, saved: &SavedPane, resume: bool) -> Result<()> {
-        let saved = SavedPane {
-            cwd: self.in_launch_cwd(&saved.cwd),
-            ..saved.clone()
+    /// Has `kind` started in `cwd`, in a pane called `name` which, with `focus`, is focused when it is there.
+    /// A relative `cwd` is taken from the folder the deck was started in and sent absolute: the daemon has
+    /// another one, and a saved layout opens the same folders wherever it is restored from.
+    pub fn open_pane(&mut self, kind: Kind, cwd: &Path, name: Option<String>, focus: bool) -> Result<()> {
+        let joined = self.launch_cwd.join(cwd);
+        let cwd = std::path::absolute(&joined).unwrap_or(joined);
+        let Some(cwd) = cwd.to_str() else {
+            let shown = plain(&cwd.to_string_lossy(), usize::MAX);
+            bail!("{shown} cannot be sent to the daemon: its name is not UTF-8");
         };
-        let started = self.hub.prepare_saved(layout, &saved, resume, self.pane_size)?.spawn();
-        let added = self.hub.insert(started).0;
-        self.apply_events();
-        self.focus_pane(added?);
+        let req = Request::NewPane {
+            kind: kind.into(),
+            cwd: cwd.into(),
+            name,
+            args: Vec::new(),
+            env: self.env.clone(),
+            size: self.pane_size,
+        };
+        self.ask(Asked::NewPane { focus }, req);
         Ok(())
     }
 
-    /// `dir` made absolute, from the folder the deck was started in.
-    fn in_launch_cwd(&self, dir: &Path) -> PathBuf {
-        let joined = self.launch_cwd.join(dir);
-        std::path::absolute(&joined).unwrap_or(joined)
+    /// Has the panes of the layout `name` opened, and takes on its view.
+    pub fn load_layout(&mut self, name: &str, resume: bool) {
+        let req = Request::LoadLayout {
+            name: name.into(),
+            resume,
+            env: self.env.clone(),
+            size: self.pane_size,
+        };
+        self.ask(Asked::Load, req);
     }
 
     pub fn close_focused(&mut self) {
-        if let Some(id) = self.focused() {
-            drop(self.hub.close(id));
-            self.apply_events();
+        if let Some(pane) = self.focused() {
+            self.ask(Asked::Panes, Request::Close { pane });
         }
     }
 
     /// `r` and `R`: restarts the focused pane once its program has exited. A pane that still
     /// runs is left alone: closing it is `x`, never a side effect.
     fn restart_focused(&mut self, resume: bool) {
-        let Some(pane) = self.hub.panes.get(self.focus) else {
+        let Some(pane) = self.focused_pane() else {
             self.flash("no pane to restart");
             return;
         };
-        if !pane.exited() {
+        if !pane.exited {
             self.flash(format!("still running · {} x closes it", self.prefix.label()));
             return;
         }
-        let restarted = self.hub.respawn(pane.id, resume, self.pane_size);
-        self.apply_events();
-        if let Err(e) = restarted {
-            self.flash(format!("{e:#}"));
-        }
+        let req = Request::Restart {
+            pane: pane.id,
+            resume,
+            env: self.env.clone(),
+        };
+        self.ask(Asked::Panes, req);
+    }
+
+    pub fn focused_pane(&self) -> Option<&PaneState> {
+        self.remote.panes.get(self.focus).map(|p| &p.state)
     }
 
     /// The id of the focused pane.
-    fn focused(&self) -> Option<u64> {
-        self.hub.panes.get(self.focus).map(|p| p.id)
+    fn focused(&self) -> Option<PaneId> {
+        self.focused_pane().map(|p| p.id)
     }
 
     /// Focuses pane `id`, when it is still open. Returns whether it is.
-    fn focus_pane(&mut self, id: u64) -> bool {
-        let place = self.hub.panes.iter().position(|p| p.id == id);
+    fn focus_pane(&mut self, id: PaneId) -> bool {
+        let place = self.remote.panes.iter().position(|p| p.state.id == id);
         self.focus = place.unwrap_or(self.focus);
         place.is_some()
     }
 
+    /// Focuses pane `id` now, or when a list has it: an answer that names it can come before that.
+    fn focus_when_there(&mut self, id: PaneId) {
+        self.awaited = (!self.focus_pane(id)).then_some(id);
+    }
+
     pub fn focus_index(&mut self, i: usize) {
-        if i < self.hub.panes.len() {
+        if i < self.remote.panes.len() {
             self.focus = i;
         }
     }
 
     pub fn focus_next(&mut self, step: isize) {
-        let n = self.hub.panes.len() as isize;
+        let n = self.remote.panes.len() as isize;
         if n > 0 {
             self.focus = (self.focus as isize + step).rem_euclid(n) as usize;
         }
     }
 
-    /// Takes the newest poll, if any. Returns true when something changed.
-    pub fn poll_stats(&mut self) -> bool {
-        let changed = self.hub.poll_stats();
-        self.apply_events();
-        changed
-    }
-
-    /// The view a saved layout keeps.
-    fn view(&self) -> View {
-        View {
-            focus: self.focused(),
-            grid: self.grid,
-            sidebar: self.sidebar,
+    /// Has the daemon save the layout as `name`.
+    fn save_layout(&mut self, name: &str) {
+        if self.remote.layouts_dir.is_none() {
+            self.flash(format!("no place to save layouts: {}", platform::config_dir_missing()));
+            return;
         }
-    }
-
-    /// Saves the deck's layout as `name`. Returns where it went.
-    pub fn save_layout(&self, name: &str) -> Result<PathBuf> {
-        let dir = self
-            .hub
-            .layouts_dir
-            .as_deref()
-            .with_context(|| format!("no place to save layouts: {}", platform::config_dir_missing()))?;
-        layout::save(dir, name, &self.hub.snapshot(self.view()))
+        // The view that is saved is the one the daemon was last told.
+        self.report_view();
+        let req = Request::SaveLayout { name: name.into() };
+        self.ask(Asked::Save(name.into()), req);
     }
 
     /// The directories the new pane dialog offers.
     pub fn recent_dirs(&self) -> Vec<PathBuf> {
-        hub::existing_dirs(self.hub.recent_dirs())
+        hub::existing_dirs(self.remote.recent_dirs())
     }
 
-    pub fn needs_you(&self) -> usize {
-        self.hub
-            .panes
-            .iter()
-            .filter(|p| {
-                self.hub
-                    .session(p)
-                    .is_some_and(|s| matches!(s.status, Status::NeedsYou { .. }))
-            })
-            .count()
-    }
-
-    /// Panes whose agent waits: (pane index, status rank, since when). Rank 0 needs you,
-    /// rank 1 hit a usage limit.
-    pub fn waiting(&self) -> Vec<(usize, u8, Option<DateTime<Utc>>)> {
-        self.hub
-            .panes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                let (rank, since) = self.hub.session(p)?.status.waits()?;
-                Some((i, rank, since))
-            })
-            .collect()
+    /// The place and the state of the pane that the rename dialog is about. `None` when it is closed by now.
+    pub fn renamed(&self) -> Option<(usize, &PaneState)> {
+        let id = self.renaming.or(self.focused())?;
+        let mut panes = self.remote.panes.iter().map(|p| &p.state).enumerate();
+        panes.find(|(_, p)| p.id == id)
     }
 
     /// Focuses the next pane that waits: the one that has needed you longest first, then
     /// the rate-limited ones, round again from the top.
     pub fn focus_waiting(&mut self) {
-        match next_waiting(&self.waiting(), self.focus) {
+        match next_waiting(&self.remote.waiting(), self.focus) {
             Some(i) => self.focus_index(i),
             None => self.flash("nobody is waiting"),
+        }
+    }
+
+    /// What a key does once the daemon is gone.
+    fn on_key_when_lost(key: KeyEvent) -> Action {
+        match key.code {
+            _ if key.modifiers.contains(KeyModifiers::CONTROL) => Action::None,
+            KeyCode::Char('r') => Action::Reconnect,
+            KeyCode::Char('q') => Action::Detach,
+            _ => Action::None,
         }
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
+        }
+        if self.lost.is_some() {
+            return Self::on_key_when_lost(key);
         }
         match self.mode.clone() {
             Mode::Normal => {
@@ -379,9 +626,7 @@ impl Deck {
                         return Action::None;
                     }
                     let dir = self
-                        .hub
-                        .panes
-                        .get(self.focus)
+                        .focused_pane()
                         .map(|p| p.cwd.clone())
                         .unwrap_or_else(|| self.launch_cwd.clone());
                     self.mode = Mode::NewDir {
@@ -409,10 +654,7 @@ impl Deck {
                             return Action::None;
                         }
                         self.mode = Mode::Normal;
-                        match self.save_layout(name) {
-                            Ok(_) => self.flash(format!("layout saved as {name}")),
-                            Err(e) => self.flash(format!("{e:#}")),
-                        }
+                        self.save_layout(name);
                     }
                     KeyCode::Backspace => {
                         input.pop();
@@ -434,12 +676,9 @@ impl Deck {
                     KeyCode::Esc => self.mode = Mode::Normal,
                     KeyCode::Enter => {
                         self.mode = Mode::Normal;
-                        if let Some(id) = self.focused() {
-                            let renamed = self.hub.rename(id, Some(&input));
-                            self.apply_events();
-                            if let Err(e) = renamed {
-                                self.flash(format!("{e:#}"));
-                            }
+                        if let Some(pane) = self.renaming.take().or(self.focused()) {
+                            let name = Some(input);
+                            self.ask(Asked::Rename, Request::Rename { pane, name });
                         }
                     }
                     KeyCode::Backspace => {
@@ -454,13 +693,6 @@ impl Deck {
                 }
                 Action::None
             }
-            Mode::ConfirmQuit => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::Quit,
-                _ => {
-                    self.mode = Mode::Normal;
-                    Action::None
-                }
-            },
             Mode::Log { sel } => {
                 self.on_log_key(key, sel);
                 Action::None
@@ -497,7 +729,7 @@ impl Deck {
             KeyCode::Enter => {
                 self.mode = Mode::Normal;
                 let dir = expand_home(input.trim());
-                if let Err(e) = self.add_pane(kind, &dir) {
+                if let Err(e) = self.open_pane(kind, &dir, None, true) {
                     self.flash(format!("{e:#}"));
                 }
                 return;
@@ -559,7 +791,7 @@ impl Deck {
     /// The log dialog: move with ↑↓ (or k j), Enter goes to the pane of the entry if it is
     /// still open, Esc or q closes.
     fn on_log_key(&mut self, key: KeyEvent, sel: usize) {
-        let last = self.hub.log.len().saturating_sub(1);
+        let last = self.remote.log.len().saturating_sub(1);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Log {
@@ -572,7 +804,7 @@ impl Deck {
                 }
             }
             KeyCode::Enter => {
-                if let Some(pane) = self.hub.log_entry(sel).map(|e| e.pane)
+                if let Some(pane) = self.remote.log_entry(sel).map(|e| e.pane)
                     && !pane.is_some_and(|id| self.focus_pane(id))
                 {
                     self.flash("that pane is closed");
@@ -603,10 +835,10 @@ impl Deck {
             KeyCode::Char('r') => self.restart_focused(false),
             KeyCode::Char('R') => self.restart_focused(true),
             KeyCode::Char(',') => {
-                if let Some(p) = self.hub.panes.get(self.focus) {
-                    self.mode = Mode::Rename {
-                        input: p.name.clone().unwrap_or_default(),
-                    };
+                if let Some(pane) = self.focused_pane() {
+                    let (id, input) = (pane.id, pane.name.clone().unwrap_or_default());
+                    self.renaming = Some(id);
+                    self.mode = Mode::Rename { input };
                 }
             }
             KeyCode::Char('$') => self.mode = Mode::Costs,
@@ -620,7 +852,7 @@ impl Deck {
                 self.mode = Mode::Log { sel: 0 };
             }
             KeyCode::Char('i') => {
-                if self.hub.panes.is_empty() {
+                if self.remote.panes.is_empty() {
                     self.flash("no pane to inspect");
                 } else {
                     self.mode = Mode::Inspect;
@@ -640,74 +872,72 @@ impl Deck {
             }
             KeyCode::Char('s') => self.sidebar = !self.sidebar,
             KeyCode::Char('[') | KeyCode::PageUp => {
-                if !self.hub.panes.is_empty() {
+                if !self.remote.panes.is_empty() {
                     self.mode = Mode::Scroll;
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('q') => {
-                return if self.hub.panes.iter().any(|p| !p.exited()) {
-                    self.mode = Mode::ConfirmQuit;
-                    Action::None
-                } else {
-                    Action::Quit
-                };
-            }
+            KeyCode::Char('d') | KeyCode::Char('q') => return Action::Detach,
             _ => {}
         }
         Action::None
     }
 
+    /// The keys of the scroll mode ask for steps. The daemon has the place, and stops at the oldest row.
     fn on_scroll_key(&mut self, key: KeyEvent) {
-        let page = self.pane_size.0.saturating_sub(1).max(1) as usize;
-        let Some(pane) = self.hub.panes.get_mut(self.focus) else {
+        let Some(pane) = self.remote.panes.get(self.focus) else {
             self.mode = Mode::Normal;
             return;
         };
-        // The offset counts history rows, so it stops at the oldest one: the note then says
-        // how far up the view really is.
-        let top = pane.history();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => pane.scroll = (pane.scroll + 1).min(top),
-            KeyCode::Down | KeyCode::Char('j') => pane.scroll = pane.scroll.saturating_sub(1),
-            KeyCode::PageUp => pane.scroll = (pane.scroll + page).min(top),
-            KeyCode::PageDown => pane.scroll = pane.scroll.saturating_sub(page),
-            KeyCode::Home | KeyCode::Char('g') => pane.scroll = top,
-            KeyCode::End | KeyCode::Char('G') => pane.scroll = 0,
+        let rows = pane.picture.as_ref().map_or(pane.state.size.0, |p| p.frame.rows);
+        let page = i32::from(rows.saturating_sub(1).max(1));
+        let by = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => 1,
+            KeyCode::Down | KeyCode::Char('j') => -1,
+            KeyCode::PageUp => page,
+            KeyCode::PageDown => -page,
+            KeyCode::Home | KeyCode::Char('g') => i32::MAX,
+            KeyCode::End | KeyCode::Char('G') => i32::MIN,
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
-                pane.scroll = 0;
                 self.mode = Mode::Normal;
+                i32::MIN
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        let pane = pane.state.id;
+        self.outgoing.push(ClientMsg::Scroll { pane, by });
     }
 
     /// Mouse wheel over a pane: scroll its history.
     pub fn scroll_pane(&mut self, index: usize, up: bool) {
         self.focus_index(index);
-        if let Some(p) = self.hub.panes.get_mut(index) {
-            p.scroll = if up {
-                (p.scroll + 3).min(p.history())
-            } else {
-                p.scroll.saturating_sub(3)
-            };
+        if let Some(pane) = self.remote.panes.get(index).map(|p| p.state.id) {
+            let by = if up { 3 } else { -3 };
+            self.outgoing.push(ClientMsg::Scroll { pane, by });
         }
     }
 
     fn send_key(&mut self, key: KeyEvent) {
-        if let Some(id) = self.focused_live() {
-            self.hub.key(id, key);
-        }
+        self.send_input(|pane| ClientMsg::Key { pane, key: key.into() });
     }
 
-    /// The id of the focused pane, taken back to its live screen for an input.
-    fn focused_live(&mut self) -> Option<u64> {
-        let pane = self.hub.panes.get_mut(self.focus)?;
-        pane.scroll = 0;
-        Some(pane.id)
+    /// Sends an input for the focused pane, which takes the view back to the live screen. With nothing
+    /// running there the daemon drops an input, and only the view is moved.
+    fn send_input(&mut self, input: impl FnOnce(PaneId) -> ClientMsg) {
+        let msg = self.focused_pane().map(|p| match p.exited {
+            false => input(p.id),
+            true => ClientMsg::Scroll {
+                pane: p.id,
+                by: i32::MIN,
+            },
+        });
+        self.outgoing.extend(msg);
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        if self.lost.is_some() {
+            return;
+        }
         match &mut self.mode {
             Mode::NewDir {
                 input,
@@ -723,9 +953,10 @@ impl Deck {
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
-                if let Some(id) = self.focused_live() {
-                    self.hub.paste(id, text);
-                }
+                self.send_input(|pane| ClientMsg::Paste {
+                    pane,
+                    text: text.into(),
+                });
             }
             _ => {}
         }
@@ -816,16 +1047,133 @@ pub fn expand_home(s: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::testing::{context_update, needs_you_update, shows, stats, wait_until};
-    use crate::hub::{LOG_CAP, LogLevel};
+    use crate::client::{End, attach};
+    use crate::frame::{Attrs, Rgbish, Row, Run};
+    use crate::hub::LOG_CAP;
     use crate::keys;
-    use crate::platform::testing::{self, TempDir};
-    use crate::stats::AlertMsg;
-    use std::sync::mpsc::channel;
+    use crate::platform::testing::{self, TempDir, in_thread};
+    use crate::proto::{
+        FrameMsg, HandshakeAnswer, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneMeta, StatsView,
+        WireKind, WireLevel, read_frame, write_frame,
+    };
+    use crate::runtime::{Connected, Place};
+    use crate::transport::{Conn, Listener};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::sync::Arc;
 
+    /// A deck whose daemon has no panes yet. The tests are the daemon: they hand it messages, and look at
+    /// what it wants to send.
     fn deck() -> Deck {
-        let wake = Arc::new(Wake::default());
-        Deck::new(Prefix('b'), stats(&wake), wake, PathBuf::from("/tmp"))
+        let mut d = Deck::new(Prefix('b'), PathBuf::from("/tmp"));
+        d.list(&[]);
+        d
+    }
+
+    /// As [`deck`], with panes of these numbers, each a shell in the temporary directory.
+    fn deck_with(panes: &[PaneId]) -> Deck {
+        let mut d = deck();
+        d.list(panes);
+        d
+    }
+
+    fn meta(id: PaneId) -> PaneMeta {
+        PaneMeta {
+            id,
+            kind: WireKind::Shell,
+            cwd: "/tmp".into(),
+            name: None,
+            title: String::new(),
+            pid: Some(4242),
+            exited: false,
+            exit_code: None,
+            rows: 24,
+            cols: 80,
+            history: 0,
+            last_session: None,
+            spawned_at: Utc::now(),
+            workspace: None,
+        }
+    }
+
+    /// A whole picture of `pane` with `text` in its first row, `offset` rows back.
+    fn frame(pane: PaneId, seq: u64, text: &str, offset: u32) -> FrameMsg {
+        let run = |text: &str| Run {
+            text: format!("{text:80}"),
+            fg: Rgbish::Default,
+            bg: Rgbish::Default,
+            attrs: Attrs::default(),
+            width: 80,
+            wide: false,
+        };
+        let row = |y| Row {
+            runs: vec![run(if y == 0 { text } else { "" })],
+        };
+        let rows = (0..24).map(|y| (y, row(y)));
+        FrameMsg {
+            pane,
+            seq,
+            rows: 24,
+            cols: 80,
+            others_size: false,
+            full: true,
+            lines: rows.collect(),
+            cursor: None,
+            history: 200,
+            offset,
+        }
+    }
+
+    impl Deck {
+        fn hears(&mut self, msg: DaemonMsg) {
+            self.take(Incoming::Msg(msg));
+        }
+
+        fn list(&mut self, panes: &[PaneId]) {
+            self.hears(DaemonMsg::Panes(panes.iter().copied().map(meta).collect()));
+        }
+
+        /// The one request that is on its way, with its number.
+        fn request(&mut self) -> (u32, Request) {
+            match self.take_outgoing().as_slice() {
+                [ClientMsg::Req { id, req }] => (*id, req.clone()),
+                other => panic!("not one request: {other:?}"),
+            }
+        }
+
+        /// Takes the one request and answers it.
+        fn answer(&mut self, result: Result<ReplyBody, &str>) -> Request {
+            let (id, req) = self.request();
+            let result = result.map_err(String::from);
+            self.hears(DaemonMsg::Reply { id, result });
+            req
+        }
+
+        /// Types the prefix and then `code`.
+        fn command(&mut self, code: KeyCode) -> Action {
+            self.on_key(ctrl('b'));
+            self.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+        }
+
+        fn draw(&mut self, w: u16, h: u16) -> String {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| crate::ui::render(f, self, Utc::now())).unwrap();
+            t.backend().to_string()
+        }
+
+        fn ids(&self) -> Vec<PaneId> {
+            self.remote.panes.iter().map(|p| p.state.id).collect()
+        }
+
+        /// The message of a view, as the daemon is told of it.
+        fn views(&mut self) -> Vec<Shown> {
+            self.report_view();
+            let views = self.take_outgoing().into_iter().map(|msg| match msg {
+                ClientMsg::View { panes, ui } => (panes, ui),
+                other => panic!("no view: {other:?}"),
+            });
+            views.collect()
+        }
     }
 
     fn key(c: char) -> KeyEvent {
@@ -871,65 +1219,262 @@ mod tests {
 
     #[test]
     fn a_pane_is_created_focused_and_closed() {
-        let other = TempDir::new("other");
         let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, other.path()).unwrap();
-        assert_eq!((d.hub.panes.len(), d.focus), (2, 1));
-        d.on_key(ctrl('b'));
-        d.on_key(key('1'));
+        d.env = vec![("VIRTUAL_ENV".into(), "/venv".into())];
+        d.pane_size = (30, 100);
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('s'));
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(d.mode, Mode::Normal);
+        let asked = d.answer(Ok(ReplyBody::Pane(1)));
+        let expected = Request::NewPane {
+            kind: WireKind::Shell,
+            cwd: "/tmp".into(),
+            name: None,
+            args: vec![],
+            env: d.env.clone(),
+            size: (30, 100),
+        };
+        assert_eq!(asked, expected);
+        d.list(&[1, 2]);
         assert_eq!(d.focus, 0);
-        d.on_key(ctrl('b'));
-        d.on_key(key('x'));
-        assert_eq!((d.hub.panes.len(), d.focus), (1, 0));
-        assert_eq!(d.hub.panes[0].cwd, other.path());
+        d.command(KeyCode::Char('2'));
+        assert_eq!(d.focus, 1);
+        d.command(KeyCode::Char('1'));
+        d.command(KeyCode::Char('x'));
+        assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Close { pane: 1 });
+        d.list(&[2]);
+        assert_eq!((d.ids(), d.focus), (vec![2], 0));
+    }
+
+    #[test]
+    fn a_new_pane_is_focused_when_it_arrives() {
+        for reply_first in [true, false] {
+            let mut d = deck_with(&[1, 2]);
+            d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+            assert!(d.holds_input(), "what is typed next is meant for the new pane");
+            if reply_first {
+                d.answer(Ok(ReplyBody::Pane(9)));
+                assert_eq!(d.focus, 0, "it is not there yet");
+                d.list(&[1, 2, 9]);
+            } else {
+                d.list(&[1, 2, 9]);
+                assert_eq!(d.focus, 0, "nobody has said whose it is");
+                d.answer(Ok(ReplyBody::Pane(9)));
+            }
+            assert_eq!(d.focus, 2, "the answer first: {reply_first}");
+            assert!(!d.holds_input());
+            // Once: a later list does not take the focus back.
+            d.focus_index(0);
+            d.list(&[1, 2, 9, 10]);
+            assert_eq!(d.focus, 0);
+        }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_focus_on_its_slot() {
+        let mut d = deck_with(&[1, 2, 3]);
+        d.focus_index(1);
+        // Of this client or of another: the pane has a new number and the old place.
+        d.list(&[1, 9, 3]);
+        assert_eq!(d.focus, 1);
+        // Closed by another client: the next one has its place, and after the last there is none.
+        d.list(&[1, 3]);
+        assert_eq!(d.focus, 1);
+        d.list(&[1]);
+        assert_eq!(d.focus, 0);
+        // A pane closed before it moves the focused one.
+        d.list(&[1, 2, 3]);
+        d.focus_index(2);
+        d.list(&[2, 3]);
+        assert_eq!(d.focus, 1);
+    }
+
+    #[test]
+    fn an_attaching_deck_starts_from_the_saved_view() {
+        let mut d = Deck::new(Prefix('b'), PathBuf::from("/tmp"));
+        let ui = UiState {
+            focus: Some(2),
+            grid: true,
+            sidebar: false,
+        };
+        d.hears(DaemonMsg::Attached {
+            ui,
+            log: vec![entry(None, "old")],
+            process_data: true,
+            layouts_dir: None,
+        });
+        d.report_view();
+        assert!(d.take_outgoing().is_empty(), "it would tell of a focus on nothing");
+        d.list(&[1, 2, 3]);
+        assert_eq!((d.focus, d.grid, d.sidebar), (1, true, false));
+        assert_eq!((d.unread, d.current_flash()), (0, None), "the log so far is no news");
+    }
+
+    #[test]
+    fn a_refused_request_is_flashed() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/nowhere"), None, true).unwrap();
+        d.answer(Err("/nowhere is not a directory"));
+        assert_eq!(d.current_flash(), Some("/nowhere is not a directory"));
+        assert_eq!((d.focus, d.holds_input()), (0, false));
+    }
+
+    #[test]
+    fn d_detaches() {
+        detaches('d');
+    }
+
+    #[test]
+    fn q_detaches() {
+        detaches('q');
+    }
+
+    fn detaches(c: char) {
+        let mut d = deck_with(&[1]);
+        assert_eq!(d.command(KeyCode::Char(c)), Action::Detach);
+        assert_eq!(d.mode, Mode::Normal, "nothing is asked");
+        assert!(d.take_outgoing().is_empty(), "and nothing is closed");
+    }
+
+    #[test]
+    fn drawing_sends_no_resize() {
+        let mut d = deck_with(&[1, 2]);
+        d.draw(120, 30);
+        assert!(d.take_outgoing().is_empty(), "a draw sends nothing");
+        assert_eq!(d.remote.panes[0].state.size, (24, 80), "and changes no size");
+        let ui = UiState {
+            focus: Some(1),
+            grid: false,
+            sidebar: true,
+        };
+        let [(panes, told)] = d.views().try_into().unwrap();
+        assert_eq!(told, ui);
+        assert_eq!(panes.len(), 1, "only what is on the screen: {panes:?}");
+        let (pane, rows, cols) = panes[0];
+        assert!(pane == 1 && rows > 20 && cols < 118, "{panes:?}");
+
+        // Only a change is told of.
+        d.draw(120, 30);
+        assert_eq!(d.views(), []);
+        d.draw(100, 30);
+        let [(panes, told)] = d.views().try_into().unwrap();
+        assert_eq!((panes, told), (vec![(1, rows, cols - 20)], ui));
+        d.focus_index(1);
+        d.draw(100, 30);
+        let [(panes, told)] = d.views().try_into().unwrap();
+        assert_eq!((panes[0].0, told.focus), (2, Some(2)));
+        d.grid = true;
+        d.draw(100, 30);
+        let [(panes, told)] = d.views().try_into().unwrap();
+        assert_eq!((panes.len(), told.grid), (2, true));
+        d.draw(100, 30);
+        assert_eq!(d.views(), []);
+    }
+
+    #[test]
+    fn a_seq_that_goes_back_asks_for_a_resync() {
+        let mut d = deck_with(&[1]);
+        d.hears(DaemonMsg::Frame(frame(1, 5, "five", 0)));
+        assert!(d.take_outgoing().is_empty());
+        let part = FrameMsg {
+            full: false,
+            ..frame(1, 4, "four", 0)
+        };
+        d.hears(DaemonMsg::Frame(part));
+        assert_eq!(d.take_outgoing(), [ClientMsg::Resync { pane: 1 }]);
+    }
+
+    #[test]
+    fn a_lost_daemon_offers_to_reconnect() {
+        let mut d = deck_with(&[1, 2]);
+        d.hears(DaemonMsg::Frame(frame(1, 1, "last words", 0)));
+        d.command(KeyCode::Char('n'));
+        d.take(Incoming::End(End::Closed));
+        let screen = d.draw(120, 30);
+        assert!(screen.contains("daemon gone — r reconnect · q quit"), "{screen}");
+        assert!(screen.contains("last words"), "{screen}");
+        let before = (d.mode.clone(), d.focus, d.grid);
+        assert_eq!(before.0, Mode::Normal, "no dialog hides what is left to do");
+        for typed in [key('x'), key('1'), ctrl('b'), key('n'), key('z'), ctrl('r'), ctrl('q')] {
+            assert_eq!(d.on_key(typed), Action::None, "{typed:?}");
+        }
+        d.on_paste("text");
+        assert_eq!((d.mode.clone(), d.focus, d.grid), before);
+        d.report_view();
+        assert!(d.take_outgoing().is_empty());
+        assert_eq!(d.on_key(key('r')), Action::Reconnect);
+        assert_eq!(d.on_key(key('q')), Action::Detach);
+    }
+
+    /// A daemon that is on its way out is not an error: the client waits until it is gone and starts again,
+    /// once.
+    #[test]
+    fn leaving_starts_over() {
+        let at = testing::endpoint();
+        let place = Place::find(&|_: &str| None, Some(at.path())).unwrap();
+        let mut starts = 0;
+        let connect = || {
+            starts += 1;
+            let _ = std::fs::remove_file(at.path());
+            let listener = Listener::bind(at.path())?;
+            let answer = match starts {
+                1 => HandshakeAnswer::Leaving,
+                _ => HandshakeAnswer::Welcome {
+                    proto: PROTO_MAJOR,
+                    minor: PROTO_MINOR,
+                    daemon: "0".into(),
+                    pid: 4242,
+                },
+            };
+            let conn = Conn::connect(at.path())?;
+            in_thread(move || {
+                let theirs = listener.accept().unwrap();
+                read_frame(&theirs, PRE_WELCOME_MAX).unwrap();
+                write_frame(&theirs, &answer).unwrap();
+                // Until the client goes.
+                let _ = read_frame(&theirs, PRE_WELCOME_MAX);
+            });
+            Ok(Connected {
+                conn,
+                started: starts == 2,
+            })
+        };
+        let (link, started) = attach(&place, crate::ctl::TERM, &Arc::default(), connect).unwrap();
+        assert_eq!((link.pid, started, starts), (4242, true, 2));
     }
 
     #[test]
     fn a_relative_folder_is_kept_absolute() {
         let base = TempDir::new("relative");
         let folder = base.path().join("sub");
-        std::fs::create_dir(&folder).unwrap();
         let mut d = deck();
         d.launch_cwd = base.path().to_path_buf();
-        d.add_pane(Kind::Shell, Path::new("sub")).unwrap();
-        d.add_pane(Kind::Shell, Path::new("./sub")).unwrap();
-        assert_eq!(d.hub.panes[0].cwd, folder);
-        assert_eq!(d.hub.panes[1].cwd, folder);
-        assert_eq!(
-            d.hub.snapshot(d.view()).panes[0].cwd,
-            folder,
-            "the layout saves it absolute"
-        );
-        assert!(d.add_pane(Kind::Shell, Path::new("no-such-folder")).is_err());
+        for typed in ["sub", "./sub"] {
+            d.open_pane(Kind::Shell, Path::new(typed), None, true).unwrap();
+            let (_, req) = d.request();
+            let Request::NewPane { cwd, .. } = req else {
+                panic!("{req:?}");
+            };
+            assert_eq!(Path::new(&cwd), folder, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_not_utf8_cannot_be_sent() {
+        let mut d = deck();
+        let e = d.open_pane(Kind::Shell, &testing::path_not_utf8(), None, true);
+        assert!(e.unwrap_err().to_string().contains("not UTF-8"));
+        assert!(d.take_outgoing().is_empty());
     }
 
     #[test]
     fn focus_wraps_around() {
-        let mut d = deck();
-        for _ in 0..3 {
-            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        }
-        d.focus_next(1);
-        assert_eq!(d.focus, 0);
+        let mut d = deck_with(&[1, 2, 3]);
         d.focus_next(-1);
         assert_eq!(d.focus, 2);
-    }
-
-    #[test]
-    fn quitting_asks_only_while_something_runs() {
-        let mut d = deck();
-        d.on_key(ctrl('b'));
-        assert_eq!(d.on_key(key('q')), Action::Quit);
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.on_key(ctrl('b'));
-        assert_eq!(d.on_key(key('q')), Action::None);
-        assert_eq!(d.mode, Mode::ConfirmQuit);
-        assert_eq!(d.on_key(key('n')), Action::None);
-        assert_eq!(d.mode, Mode::Normal);
-        d.on_key(ctrl('b'));
-        d.on_key(key('q'));
-        assert_eq!(d.on_key(key('y')), Action::Quit);
+        d.focus_next(1);
+        assert_eq!(d.focus, 0);
     }
 
     #[test]
@@ -950,22 +1495,30 @@ mod tests {
 
     #[test]
     fn jumping_with_nobody_waiting_says_so() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        let mut d = deck_with(&[1, 2]);
+        d.focus_index(1);
         d.focus_waiting();
         assert_eq!(d.focus, 1);
         assert!(d.current_flash().is_some_and(|f| f.contains("nobody")));
     }
 
+    /// A poll in which the Claude session of `pane` waits for its user.
+    fn needs_you(pane: PaneId) -> DaemonMsg {
+        let update = crate::hub::testing::needs_you_update(pane, Utc::now());
+        DaemonMsg::Stats(StatsView {
+            at: update.snapshot.at,
+            sessions: update.snapshot.sessions.iter().map(Into::into).collect(),
+            links: vec![(pane, 0)],
+            ledger: vec![],
+            levels: vec![],
+        })
+    }
+
     #[test]
     fn prefix_space_jumps_to_the_pane_that_needs_you() {
-        let mut d = deck();
-        for _ in 0..3 {
-            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        }
-        d.hub.update = Some(needs_you_update(d.hub.panes[1].id, Utc::now()));
-        assert_eq!(d.focus, 2);
+        let mut d = deck_with(&[1, 2, 3]);
+        d.focus_index(2);
+        d.hears(needs_you(2));
         d.on_key(ctrl('b'));
         d.on_key(key(' '));
         assert_eq!(d.focus, 1);
@@ -982,9 +1535,7 @@ mod tests {
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!d.zoom, "no zoom outside the grid");
         assert!(d.current_flash().is_some_and(|f| f.contains("grid")));
-        for _ in 0..3 {
-            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        }
+        d.list(&[1, 2, 3]);
         d.focus_index(1);
         d.grid = true;
         d.on_key(ctrl('b'));
@@ -1011,28 +1562,30 @@ mod tests {
         assert!(d.current_flash().is_some_and(|f| f.contains("codex is not on PATH")));
     }
 
-    /// Two shells, the second one in `other`; the first one exits with code 3 and is focused.
-    fn deck_with_an_exited_shell(other: &TempDir) -> Deck {
+    /// Two panes, of which the first one, which is focused, has exited.
+    fn deck_with_an_exited_pane() -> Deck {
         let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, other.path()).unwrap();
-        d.focus_index(0);
-        d.hub.panes[0].write(b"exit 3\r");
-        wait_until("the shell to exit", || d.hub.panes[0].exited());
+        let gone = PaneMeta {
+            exited: true,
+            exit_code: Some(3),
+            pid: None,
+            ..meta(1)
+        };
+        d.hears(DaemonMsg::Panes(vec![gone, meta(2)]));
         d
     }
 
     #[test]
     fn r_and_shift_r_restart_the_focused_pane() {
-        let other = TempDir::new("other");
-        for c in ['r', 'R'] {
-            let mut d = deck_with_an_exited_shell(&other);
-            let (old, neighbour) = (d.hub.panes[0].id, d.hub.panes[1].id);
-            d.on_key(ctrl('b'));
-            d.on_key(key(c));
-            assert_ne!(d.hub.panes[0].id, old, "{c}");
-            assert!(!d.hub.panes[0].exited());
-            assert_eq!(d.hub.panes[1].id, neighbour);
+        for (c, resume) in [('r', false), ('R', true)] {
+            let mut d = deck_with_an_exited_pane();
+            d.env = vec![("LANG".into(), "C".into())];
+            d.command(KeyCode::Char(c));
+            assert!(d.holds_input(), "{c}");
+            let asked = d.answer(Ok(ReplyBody::Pane(9)));
+            let env = d.env.clone();
+            assert_eq!(asked, Request::Restart { pane: 1, resume, env });
+            d.list(&[9, 2]);
             assert_eq!(d.focus, 0);
             assert!(d.current_flash().is_none(), "{:?}", d.current_flash());
         }
@@ -1040,62 +1593,71 @@ mod tests {
 
     #[test]
     fn resuming_a_session_that_is_open_says_so() {
-        let other = TempDir::new("other");
-        let mut d = deck_with_an_exited_shell(&other);
-        // Shells stand in for Claude, and the folder is none: nothing starts the real program.
-        for pane in &mut d.hub.panes {
-            pane.kind = Kind::Claude;
-            pane.cwd = "/definitely/not/here".into();
-        }
-        d.hub.panes[0].last_session = Some("abc".into());
-        d.hub.absorb(needs_you_update(d.hub.panes[1].id, Utc::now()));
-        let old = d.hub.panes[0].id;
-        d.on_key(ctrl('b'));
-        d.on_key(key('R'));
+        let mut d = deck_with_an_exited_pane();
+        d.command(KeyCode::Char('R'));
+        d.answer(Err("its session is open in pane 2"));
         assert_eq!(d.current_flash(), Some("its session is open in pane 2"));
-        assert_eq!(d.hub.panes[0].id, old);
+        assert_eq!(d.focus, 0);
     }
 
     #[test]
     fn restart_leaves_a_running_pane_alone() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        let id = d.hub.panes[0].id;
-        d.on_key(ctrl('b'));
-        d.on_key(key('r'));
-        assert_eq!(d.hub.panes[0].id, id);
-        assert!(!d.hub.panes[0].exited());
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('r'));
+        assert!(d.take_outgoing().is_empty());
         assert!(d.current_flash().is_some_and(|f| f.contains("still running")));
     }
 
     #[test]
     fn rename_sets_and_clears_the_name() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        d.on_key(ctrl('b'));
-        d.on_key(key(','));
+        let mut d = deck_with(&[1, 2]);
+        let named = |name: &str| Request::Rename {
+            pane: 1,
+            name: Some(name.into()),
+        };
+        d.command(KeyCode::Char(','));
         assert_eq!(d.mode, Mode::Rename { input: String::new() });
         for c in ['r', 'v', 'w'] {
             d.on_key(key(c));
         }
-        d.on_key(enter);
-        assert_eq!(d.hub.panes[0].name.as_deref(), Some("rvw"));
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(d.answer(Ok(ReplyBody::Done)), named("rvw"));
+        let renamed = PaneMeta {
+            name: Some("rvw".into()),
+            ..meta(1)
+        };
+        d.hears(DaemonMsg::Panes(vec![renamed, meta(2)]));
 
-        d.on_key(ctrl('b'));
-        d.on_key(key(','));
+        d.command(KeyCode::Char(','));
         assert_eq!(d.mode, Mode::Rename { input: "rvw".into() }, "it starts from the name");
         d.on_key(key('x'));
         d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(d.hub.panes[0].name.as_deref(), Some("rvw"), "Esc keeps the name");
+        assert!(d.take_outgoing().is_empty(), "Esc keeps the name");
 
-        d.on_key(ctrl('b'));
-        d.on_key(key(','));
+        d.command(KeyCode::Char(','));
         for _ in 0..3 {
             d.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         }
-        d.on_key(enter);
-        assert_eq!(d.hub.panes[0].name, None, "empty goes back to the project");
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            d.answer(Ok(ReplyBody::Done)),
+            named(""),
+            "empty goes back to the project"
+        );
+    }
+
+    #[test]
+    fn a_name_goes_to_the_pane_it_was_typed_for() {
+        let mut d = deck_with(&[1, 2]);
+        d.command(KeyCode::Char(','));
+        d.on_key(key('a'));
+        // Another client closes it meanwhile. The dialog stays: what is typed must not reach a program.
+        d.list(&[2]);
+        assert!(d.draw(120, 30).contains("that pane is closed"));
+        d.on_key(key('b'));
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let name = Some("ab".into());
+        assert_eq!(d.request().1, Request::Rename { pane: 1, name });
     }
 
     #[test]
@@ -1116,71 +1678,48 @@ mod tests {
         assert_eq!(d.mode, Mode::Normal);
     }
 
+    fn entry(pane: Option<PaneId>, title: &str) -> LogEntryView {
+        LogEntryView {
+            at: Utc::now(),
+            pane,
+            level: WireLevel::Warn,
+            title: title.into(),
+            body: "Bash: ls".into(),
+        }
+    }
+
     #[test]
     fn every_alert_of_a_poll_is_unread_and_the_last_one_shows() {
-        let (tx, rx) = channel();
-        let stats = Stats {
-            rx,
-            panes: Arc::default(),
-            process_data: true,
-            polling: None,
-        };
-        let mut d = Deck::new(Prefix('b'), stats, Arc::default(), PathBuf::from("/tmp"));
+        let mut d = deck();
         d.bell = true;
-        assert!(!d.poll_stats(), "no poll yet");
-        let mut update = needs_you_update(999, Utc::now());
-        update.alerts = ["api needs you", "web needs you"]
-            .map(|title| AlertMsg {
-                pane: None,
-                level: LogLevel::Warn,
-                title: title.into(),
-                body: "Bash: ls".into(),
-            })
-            .into();
-        tx.send(update).unwrap();
-        assert!(d.poll_stats());
-        assert_eq!((d.hub.log.len(), d.unread), (2, 2));
+        for title in ["api needs you", "web needs you"] {
+            alert(&mut d, None, title);
+        }
+        d.hears(DaemonMsg::Bell);
+        assert_eq!((d.remote.log.len(), d.unread), (2, 2));
         assert_eq!(d.current_flash(), Some("web needs you: Bash: ls"), "the last one shows");
         assert!(d.pending_bell);
     }
 
     #[test]
-    fn a_context_warning_rings_the_bell() {
+    fn without_a_bell_an_alert_stays_quiet() {
         let mut d = deck();
-        d.bell = true;
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.hub.panes[0].kind = Kind::Claude;
-        d.hub.absorb(context_update(d.hub.panes[0].id, 190_000));
-        d.apply_events();
-        assert!(d.pending_bell);
-    }
-
-    #[test]
-    fn without_a_bell_a_context_warning_stays_quiet() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.hub.panes[0].kind = Kind::Claude;
-        d.hub.absorb(context_update(d.hub.panes[0].id, 190_000));
-        d.apply_events();
-        assert_eq!(d.hub.log.len(), 1);
+        alert(&mut d, None, "api");
+        d.hears(DaemonMsg::Bell);
+        assert_eq!(d.remote.log.len(), 1);
         assert!(!d.pending_bell);
     }
 
     /// An alert about `pane`, as it reaches the deck.
-    fn alert(d: &mut Deck, pane: Option<u64>, level: LogLevel, title: &str, body: &str) {
-        d.hub.alert(pane, level, title.into(), body.into());
-        d.apply_events();
+    fn alert(d: &mut Deck, pane: Option<PaneId>, title: &str) {
+        d.hears(DaemonMsg::Alert(entry(pane, title)));
     }
 
     #[test]
     fn the_log_opens_marks_read_and_goes_to_the_pane() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.focus_index(0);
-        let pane = d.hub.panes[1].id;
-        alert(&mut d, Some(pane), LogLevel::Warn, "2 claude", "x");
-        alert(&mut d, None, LogLevel::Info, "other", "y");
+        let mut d = deck_with(&[1, 2]);
+        alert(&mut d, Some(2), "2 claude");
+        alert(&mut d, None, "other");
         assert_eq!(d.unread, 2);
         d.on_key(ctrl('b'));
         d.on_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT));
@@ -1202,43 +1741,41 @@ mod tests {
     fn an_alert_while_the_log_is_open_keeps_the_selected_entry() {
         let mut d = deck();
         for t in ["a", "b", "c"] {
-            alert(&mut d, None, LogLevel::Info, t, "");
+            alert(&mut d, None, t);
         }
         d.mode = Mode::Log { sel: 2 };
-        assert_eq!(d.hub.log_entry(2).unwrap().title, "a");
-        alert(&mut d, None, LogLevel::Bad, "d", "");
+        assert_eq!(d.remote.log_entry(2).unwrap().title, "a");
+        alert(&mut d, None, "d");
         assert_eq!(d.mode, Mode::Log { sel: 3 });
         assert_eq!(
-            d.hub.log_entry(3).unwrap().title,
+            d.remote.log_entry(3).unwrap().title,
             "a",
             "still the entry the user picked"
         );
         assert_eq!(d.unread, 3, "the open log reads the new one");
 
         // A full log drops its oldest: a selection on it stays on the new oldest.
-        while d.hub.log.len() < LOG_CAP {
-            alert(&mut d, None, LogLevel::Info, "x", "");
+        while d.remote.log.len() < LOG_CAP {
+            alert(&mut d, None, "x");
         }
         d.mode = Mode::Log { sel: LOG_CAP - 1 };
-        alert(&mut d, None, LogLevel::Info, "y", "");
+        alert(&mut d, None, "y");
         assert_eq!(d.mode, Mode::Log { sel: LOG_CAP - 1 });
-        assert!(d.hub.log_entry(LOG_CAP - 1).is_some());
+        assert!(d.remote.log_entry(LOG_CAP - 1).is_some());
     }
 
     #[test]
     fn enter_on_the_entry_of_a_closed_pane_stays_put() {
-        let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        let pane = d.hub.panes[1].id;
-        alert(&mut d, Some(pane), LogLevel::Warn, "2 claude", "x");
-        d.close_focused();
+        let mut d = deck_with(&[1, 2]);
+        d.focus_index(1);
+        alert(&mut d, Some(2), "2 claude");
+        d.list(&[1]);
         d.mode = Mode::Log { sel: 0 };
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 0));
         assert_eq!(d.current_flash(), Some("that pane is closed"));
         // An empty log does not mind either.
-        d.hub.log.clear();
+        d.remote.log.clear();
         d.mode = Mode::Log { sel: 0 };
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(d.mode, Mode::Normal);
@@ -1250,13 +1787,17 @@ mod tests {
         d.on_key(ctrl('b'));
         d.on_key(key('i'));
         assert_eq!(d.mode, Mode::Normal);
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.list(&[1]);
         d.on_key(ctrl('b'));
         d.on_key(key('i'));
         assert_eq!(d.mode, Mode::Inspect);
         d.on_key(key('x'));
         assert_eq!(d.mode, Mode::Normal, "any key closes it");
-        assert_eq!(d.hub.panes.len(), 1, "and does nothing else");
+        assert!(d.take_outgoing().is_empty(), "and does nothing else");
+        // It cannot stay without its pane.
+        d.command(KeyCode::Char('i'));
+        d.list(&[]);
+        assert_eq!(d.mode, Mode::Normal);
     }
 
     #[test]
@@ -1359,8 +1900,14 @@ mod tests {
     fn arrows_walk_the_recent_directories() {
         let newest = TempDir::new("newest");
         let mut d = deck();
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.add_pane(Kind::Shell, newest.path()).unwrap();
+        let cwd = std::env::temp_dir().to_str().unwrap().into();
+        let older = PaneMeta { cwd, ..meta(1) };
+        let cwd = newest.path().to_str().unwrap().into();
+        let gone = PaneMeta {
+            cwd: "/definitely/not/here".into(),
+            ..meta(3)
+        };
+        d.hears(DaemonMsg::Panes(vec![older, PaneMeta { cwd, ..meta(2) }, gone]));
         d.mode = new_dir("/x");
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
@@ -1380,52 +1927,55 @@ mod tests {
 
     #[test]
     fn w_saves_the_layout_under_a_valid_name() {
-        let tmp = TempDir::new("save");
-        let dir = tmp.path().join("layouts");
-        std::fs::create_dir(&dir).unwrap();
-        let mut d = deck();
-        d.hub.layouts_dir = Some(dir.clone());
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        let mut d = deck_with(&[1, 2]);
+        d.remote.layouts_dir = Some("/c/layouts".into());
+        d.focus_index(1);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        d.on_key(ctrl('b'));
-        d.on_key(key('w'));
+        d.command(KeyCode::Char('w'));
         assert_eq!(d.mode, Mode::SaveLayout { input: "last".into() });
         d.on_key(ctrl('u'));
         for c in "demo".chars() {
             d.on_key(key(c));
         }
         d.on_key(enter);
-        let saved = dir.join("demo.json").is_file();
-        let flash = d.current_flash().map(String::from);
+        let sent = d.take_outgoing();
+        let [ClientMsg::View { ui, .. }, ClientMsg::Req { id, req }] = &sent[..] else {
+            panic!("the view goes first, since it is saved with the panes: {sent:?}");
+        };
+        assert_eq!(ui.focus, Some(2));
+        assert_eq!(*req, Request::SaveLayout { name: "demo".into() });
+        assert!(d.current_flash().is_none(), "not before it is saved");
+        let result = Ok(ReplyBody::Saved("/c/layouts/demo.json".into()));
+        d.hears(DaemonMsg::Reply { id: *id, result });
+        assert_eq!(d.current_flash(), Some("layout saved as demo"));
 
-        d.on_key(ctrl('b'));
-        d.on_key(key('w'));
+        d.command(KeyCode::Char('w'));
         d.on_key(ctrl('u'));
         for c in "../x".chars() {
             d.on_key(key(c));
         }
         d.on_key(enter);
-        let refused = d.current_flash().map(String::from);
-        let still_open = d.mode.clone();
-        let files: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        let outside = dir.parent().unwrap().join("x.json").exists();
-
-        assert!(saved);
-        assert_eq!(flash.as_deref(), Some("layout saved as demo"));
-        assert_eq!(refused.as_deref(), Some("use letters, digits, . _ -"));
-        assert_eq!(
-            still_open,
-            Mode::SaveLayout { input: "../x".into() },
-            "the name can be fixed"
-        );
-        assert_eq!(files, ["demo.json"]);
-        assert!(!outside);
+        assert_eq!(d.current_flash(), Some("use letters, digits, . _ -"));
+        let still_open = Mode::SaveLayout { input: "../x".into() };
+        assert_eq!(d.mode, still_open, "the name can be fixed");
+        assert!(d.take_outgoing().is_empty());
         d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_layout_brings_its_view() {
+        let mut d = deck();
+        d.load_layout("work", true);
+        let ui = UiState {
+            focus: Some(5),
+            grid: true,
+            sidebar: false,
+        };
+        let asked = d.answer(Ok(ReplyBody::Loaded { ui }));
+        assert!(matches!(asked, Request::LoadLayout { name, resume: true, .. } if name == "work"));
+        d.list(&[4, 5, 6]);
+        assert_eq!((d.focus, d.grid, d.sidebar), (1, true, false));
     }
 
     #[test]
@@ -1442,109 +1992,79 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_layout_has_the_view() {
-        let tmp = TempDir::new("view");
-        let mut d = deck();
-        d.hub.layouts_dir = Some(tmp.path().to_path_buf());
-        for _ in 0..3 {
-            d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        }
-        d.focus_index(1);
-        d.grid = true;
-        d.sidebar = false;
-        d.save_layout("work").unwrap();
-        let l = layout::load(tmp.path(), "work").unwrap();
-        assert_eq!((l.panes.len(), l.focus, l.grid, l.sidebar), (3, 1, true, false));
-    }
-
-    /// A deck with one pane, a shell that runs `script`; None where the system has no form of it.
-    fn deck_running(script: &str) -> Option<Deck> {
-        let (_, args) = testing::script(script, None)?;
-        let mut d = deck();
-        d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
-        Some(d)
-    }
-
-    #[test]
     fn the_prefix_twice_types_its_own_key() {
-        let Some(mut d) = deck_running("stty raw -echo; printf 'ready '; head -c 1 | cat -v; sleep 30") else {
-            return;
-        };
-        shows(&d.hub, 0, "ready");
-        d.hub.panes[0].scroll = 1;
+        let mut d = deck_with(&[1]);
         d.on_key(ctrl('b'));
         d.on_key(ctrl('b'));
-        shows(&d.hub, 0, "ready ^B");
-        assert_eq!((d.mode.clone(), d.hub.panes[0].scroll), (Mode::Normal, 0));
+        let key = ctrl('b').into();
+        assert_eq!(d.take_outgoing(), [ClientMsg::Key { pane: 1, key }]);
+        assert_eq!(d.mode, Mode::Normal);
     }
 
     #[test]
     fn a_paste_goes_to_the_program_unless_a_dialog_takes_it() {
-        let Some(mut d) = deck_running("stty raw -echo; printf 'ready '; head -c 3 | cat -v; sleep 30") else {
-            return;
-        };
-        shows(&d.hub, 0, "ready");
+        let mut d = deck_with(&[1]);
         d.mode = Mode::Rename { input: String::new() };
         d.on_paste("logs");
         assert_eq!(d.mode, Mode::Rename { input: "logs".into() });
+        assert!(d.take_outgoing().is_empty());
         d.mode = Mode::Normal;
-        d.hub.panes[0].scroll = 1;
         d.on_paste("a\nb");
-        shows(&d.hub, 0, "ready a^Mb");
-        assert_eq!(d.hub.panes[0].scroll, 0, "back to the live screen");
-    }
-
-    /// A shell that prints `line 0` to `line 199`, then stays, so the history keeps still.
-    fn deck_with_history() -> Option<Deck> {
-        let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
-        let mut d = deck_running(script)?;
-        wait_until("the last line", || {
-            d.hub.panes[0].frame().is_some_and(|f| {
-                f.lines.iter().any(|r| {
-                    r.runs
-                        .iter()
-                        .map(|r| r.text.as_str())
-                        .collect::<String>()
-                        .contains("line 199")
-                })
-            })
-        });
-        Some(d)
+        let text = "a\nb".into();
+        assert_eq!(d.take_outgoing(), [ClientMsg::Paste { pane: 1, text }]);
     }
 
     #[test]
     fn scroll_mode_moves_through_history() {
-        let Some(mut d) = deck_with_history() else {
-            return;
-        };
-        let h = d.hub.panes[0].history();
-        assert!(h > 100, "{h}");
-        let code = |c| KeyEvent::new(c, KeyModifiers::NONE);
-        d.on_key(ctrl('b'));
-        d.on_key(key('['));
+        let mut d = deck_with(&[1, 2]);
+        d.hears(DaemonMsg::Frame(frame(1, 1, "x", 0)));
+        d.command(KeyCode::Char('['));
         assert_eq!(d.mode, Mode::Scroll);
-        d.on_key(key('g'));
-        assert_eq!(d.hub.panes[0].scroll, h, "g goes to the oldest row");
-        d.on_key(key('k'));
-        d.on_key(code(KeyCode::PageUp));
-        assert_eq!(d.hub.panes[0].scroll, h, "no further than the history");
-        d.on_key(key('j'));
-        assert_eq!(d.hub.panes[0].scroll, h - 1);
-        d.on_key(key('G'));
-        assert_eq!(d.hub.panes[0].scroll, 0);
-        d.on_key(key('k'));
-        assert_eq!(d.hub.panes[0].scroll, 1);
-        d.on_key(code(KeyCode::Esc));
-        assert_eq!((d.mode.clone(), d.hub.panes[0].scroll), (Mode::Normal, 0));
-
-        d.scroll_pane(0, true);
-        assert_eq!(d.hub.panes[0].scroll, 3);
-        for _ in 0..200 {
-            d.scroll_pane(0, true);
+        // The picture has 24 rows, and a page leaves one of them.
+        let steps = [
+            (KeyCode::Char('g'), i32::MAX),
+            (KeyCode::Home, i32::MAX),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 1),
+            (KeyCode::PageUp, 23),
+            (KeyCode::Char('j'), -1),
+            (KeyCode::Down, -1),
+            (KeyCode::PageDown, -23),
+            (KeyCode::Char('G'), i32::MIN),
+            (KeyCode::End, i32::MIN),
+        ];
+        for (code, by) in steps {
+            d.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(d.take_outgoing(), [ClientMsg::Scroll { pane: 1, by }], "{code:?}");
+            assert_eq!(d.mode, Mode::Scroll);
         }
-        assert_eq!(d.hub.panes[0].scroll, h, "the wheel stops at the oldest row too");
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter] {
+            d.mode = Mode::Scroll;
+            d.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+            let by = i32::MIN;
+            assert_eq!(d.take_outgoing(), [ClientMsg::Scroll { pane: 1, by }], "{code:?}");
+            assert_eq!(d.mode, Mode::Normal);
+        }
+
+        d.scroll_pane(1, true);
+        assert_eq!(d.focus, 1, "the wheel focuses the pane under it");
+        d.scroll_pane(0, false);
+        let steps = [
+            ClientMsg::Scroll { pane: 2, by: 3 },
+            ClientMsg::Scroll { pane: 1, by: -3 },
+        ];
+        assert_eq!(d.take_outgoing(), steps);
         d.on_key(key('x'));
-        assert_eq!(d.hub.panes[0].scroll, 0, "typing goes back to the live screen");
+        let typed = d.take_outgoing();
+        assert!(matches!(typed[..], [ClientMsg::Key { pane: 1, .. }]), "{typed:?}");
+    }
+
+    #[test]
+    fn typing_brings_an_exited_pane_back_to_its_last_screen() {
+        let mut d = deck_with_an_exited_pane();
+        d.on_key(key('x'));
+        let by = i32::MIN;
+        assert_eq!(d.take_outgoing(), [ClientMsg::Scroll { pane: 1, by }]);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
 use crate::screen::Screen;
-use crate::stats::{self, PaneInfo, Polling, Stats, Update};
+use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
@@ -488,6 +488,7 @@ impl Hub {
     }
 
     /// The log entry `sel` places from the newest, as the log dialog lists them.
+    #[cfg(test)]
     pub fn log_entry(&self, sel: usize) -> Option<&LogEntry> {
         self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
     }
@@ -752,6 +753,7 @@ impl Hub {
 
     /// Restarts pane `id` in one go and gives its new id. Only for a Hub that no other thread
     /// waits for; see `prepare_restart`.
+    #[cfg(test)]
     pub fn respawn(&mut self, id: u64, resume: bool, size: (u16, u16)) -> Result<u64> {
         let started = self.prepare_restart(id, resume, size)?.spawn();
         self.insert(started).0
@@ -907,6 +909,7 @@ impl Hub {
 
     /// Reads the limit messages on the agents' screens in one go. Only for a Hub that no other thread
     /// waits for; see `due_scans`.
+    #[cfg(test)]
     pub fn scan_screens(&mut self, now: Instant, utc: DateTime<Utc>, local: FixedOffset) {
         let scans = self.due_scans(now).into_iter();
         let scanned = scans.filter_map(|scan| scan.read(utc, local)).collect();
@@ -1096,6 +1099,7 @@ impl Hub {
     }
 
     /// The context warning level of `s` as of the last poll (0, 1 or 2).
+    #[cfg(test)]
     pub fn ctx_level(&self, s: &Session) -> u8 {
         self.ctx_levels.get(&s.key).copied().unwrap_or(0)
     }
@@ -1122,17 +1126,20 @@ impl Hub {
     }
 
     /// Directories worth offering for a new pane (see [`stats::recent_dirs`]).
+    #[cfg(test)]
     pub fn recent_dirs(&self) -> Vec<PathBuf> {
         let panes = self.panes.iter().map(|p| (p.id, p.cwd.as_path(), p.spawned_at));
-        stats::recent_dirs(panes, self.update.as_ref())
+        crate::stats::recent_dirs(panes, self.update.as_ref())
     }
 
     /// The ledger's entries in the order their sessions were first seen.
+    #[cfg(test)]
     pub fn ledger_rows(&self) -> Vec<&LedgerEntry> {
         rows(&self.ledger)
     }
 
     /// The ledger as text (see [`summary`]), printed when the deck ends.
+    #[cfg(test)]
     pub fn summary(&self) -> Vec<String> {
         summary(&self.ledger)
     }
@@ -1143,6 +1150,7 @@ impl Hub {
 
     /// Cost and tokens of every session this deck has run, closed panes included. The cost
     /// leaves out sessions whose model has no known price.
+    #[cfg(test)]
     pub fn totals(&self) -> (f64, u64) {
         totals(&self.ledger)
     }

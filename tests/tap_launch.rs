@@ -6,143 +6,54 @@
 
 mod common;
 
-use common::TempDir;
-use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use common::{OnTerminal, Scene, wait_for, write_program};
+use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 const DOCS: &str = r#"{"session_id":"abc123-def","model":{"display_name":"Opus"},
 "workspace":{"current_dir":"/home/x/secret"},
 "rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},
 "seven_day":{"used_percentage":41.2,"resets_at":1738857600}}}"#;
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
+/// A scene with a fake `claude`, which writes its arguments to the file `args`.
+fn scene(tag: &str) -> Scene {
+    let scene = Scene::new(tag);
+    for dir in ["bin", "work"] {
+        std::fs::create_dir(scene.path(dir)).unwrap();
     }
+    let body = format!(
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{0}.part'\nmv '{0}.part' '{0}'\n",
+        scene.path("args").display()
+    );
+    write_program(&scene.path("bin/claude"), &body);
+    scene
 }
 
-/// `mkdir -m 0700`, so that no test names a platform item.
-fn private_dir(path: &Path) {
-    let made = Command::new("mkdir").args(["-m", "0700"]).arg(path).status().unwrap();
-    assert!(made.success());
+/// Starts the deck with `args`, and `home` as `--home`. It starts the daemon, which launches Claude.
+fn start(scene: &Scene, home: &Path, args: &[&str]) -> OnTerminal {
+    let mut cmd = scene.deck_at_home(home, args);
+    cmd.cwd(scene.path("work"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(scene.path("bin")).chain(std::env::split_paths(&path));
+    cmd.env("PATH", std::env::join_paths(path).unwrap());
+    scene.on_a_terminal(cmd)
 }
 
-/// The deck, killed and waited for when dropped.
-struct Deck(Box<dyn Child + Send + Sync>);
-
-impl Drop for Deck {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// What one run needs: a fake `claude`, a runtime directory, a working directory and the
-/// file the fake writes its arguments to.
-struct Scene {
-    base: TempDir,
-}
-
-impl Scene {
-    fn new(tag: &str) -> Scene {
-        let base = TempDir::new(tag);
-        for dir in ["bin", "run", "work", "config", "state"] {
-            private_dir(&base.path().join(dir));
-        }
-        let args_file = base.path().join("args");
-        let fake = base.path().join("bin/claude");
-        let body = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{0}.part'\nmv '{0}.part' '{0}'\n",
-            args_file.display()
-        );
-        std::fs::write(&fake, body).unwrap();
-        let made = Command::new("chmod").arg("755").arg(&fake).status().unwrap();
-        assert!(made.success());
-        Scene { base }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.base.path().join(name)
-    }
-
-    /// Starts the deck with `args`, and `home` as `--home`.
-    fn start(&self, home: &Path, args: &[&str]) -> (Deck, Screen) {
-        let pty = native_pty_system()
-            .openpty(PtySize {
-                rows: 30,
-                cols: 100,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
-        cmd.args(["--no-notify", "--no-bell", "--home"]);
-        cmd.arg(home);
-        cmd.args(args);
-        cmd.cwd(self.path("work"));
-        cmd.env("TERM", "xterm-256color");
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(std::env::split_paths(&path))).unwrap();
-        cmd.env("PATH", path);
-        cmd.env("XDG_RUNTIME_DIR", self.path("run"));
-        cmd.env("XDG_CONFIG_HOME", self.path("config"));
-        cmd.env("XDG_STATE_HOME", self.path("state"));
-        for var in [
-            "STALLDECK_CLAUDE_TAP",
-            "STALLDECK_LIMITS_DIR",
-            "STALLDECK_SOCKET",
-            "CLAUDE_CONFIG_DIR",
-        ] {
-            cmd.env_remove(var);
-        }
-        let child = pty.slave.spawn_command(cmd).unwrap();
-        drop(pty.slave);
-        let deck = Deck(child);
-        // Drain the screen, or the deck stalls on a full pty.
-        let mut reader = pty.master.try_clone_reader().unwrap();
-        let screen = Screen::default();
-        let sink = screen.clone();
-        std::thread::spawn(move || {
-            let _master = pty.master;
-            let mut buf = [0u8; 4096];
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
-                sink.0.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
-        });
-        (deck, screen)
-    }
-
-    /// Starts the deck with one Claude pane, `home` as `--home`, and waits for the fake's
-    /// arguments. The screen so far comes back too.
-    fn launch(&self, home: &Path) -> (Deck, Vec<String>, Screen) {
-        let (deck, screen) = self.start(home, &["claude"]);
-        let args_file = self.path("args");
-        wait_for("the fake claude to start", || args_file.exists());
-        let args = std::fs::read_to_string(&args_file).unwrap();
-        (deck, args.lines().map(String::from).collect(), screen)
-    }
-}
-
-/// What the deck printed.
-#[derive(Clone, Default)]
-struct Screen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl Screen {
-    fn shows(&self, text: &str) -> bool {
-        let printed = self.0.lock().unwrap();
-        printed.windows(text.len()).any(|w| w == text.as_bytes())
-    }
+/// Starts the deck with one Claude pane, `home` as `--home`, and waits for the fake's
+/// arguments.
+fn launch(scene: &Scene, home: &Path) -> (OnTerminal, Vec<String>) {
+    let deck = start(scene, home, &["claude"]);
+    let args_file = scene.path("args");
+    wait_for("the fake claude to start", || args_file.exists());
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    (deck, args.lines().map(String::from).collect())
 }
 
 #[test]
 fn claude_gets_the_tap_and_the_tap_writes_the_state_file() {
-    let scene = Scene::new("tap-launch");
-    let (deck, args, _) = scene.launch(Path::new("/nonexistent"));
+    let scene = scene("tap-launch");
+    let (deck, args) = launch(&scene, Path::new("/nonexistent"));
     drop(deck);
     let limits = scene.path("run/stalldeck/limits");
     let settings = limits.join("claude-settings.json");
@@ -168,7 +79,7 @@ fn claude_gets_the_tap_and_the_tap_writes_the_state_file() {
 
 #[test]
 fn a_user_status_line_is_left_alone() {
-    let scene = Scene::new("tap-launch-user");
+    let scene = scene("tap-launch-user");
     let home = scene.path("home");
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     std::fs::write(
@@ -176,32 +87,47 @@ fn a_user_status_line_is_left_alone() {
         r#"{"statusLine":{"type":"command","command":"my-line"}}"#,
     )
     .unwrap();
-    let (deck, args, screen) = scene.launch(&home);
+    let (deck, args) = launch(&scene, &home);
     // The footer says why, as an alert.
-    wait_for("the alert", || screen.shows("tap skipped"));
+    wait_for("the alert", || deck.shows("tap skipped"));
     drop(deck);
     assert!(args.is_empty(), "{args:?}");
     assert!(!scene.path("run/stalldeck/limits/claude-settings.json").exists());
 }
 
+/// The daemon raises it before anybody can see it. Who started the daemon is told, as v2 did; for who comes
+/// later it is in the log.
+#[test]
+fn a_note_of_the_daemons_start_is_news_to_who_started_it() {
+    let scene = scene("tap-launch-note");
+    let mut cmd = scene.deck(&["shell"]);
+    cmd.env("STALLDECK_CLAUDE_TAP", "sometimes");
+    // The header counts it as unread, beside the flash in the footer.
+    let first = OnTerminal::start(cmd);
+    wait_for("the note", || first.shows("limits:") && first.shows("! 1"));
+    let second = OnTerminal::start(scene.deck(&[]));
+    wait_for("the last row", || second.shows("NORMAL"));
+    assert!(!second.shows("limits:") && !second.shows("! 1"));
+}
+
 #[test]
 fn a_layout_resumes_one_session_in_one_pane() {
-    let scene = Scene::new("tap-launch-layout");
+    let scene = scene("tap-launch-layout");
     // One that stays, as Claude does, and writes to a file of its own.
     let seen = scene.path("seen");
-    private_dir(&seen);
+    std::fs::create_dir(&seen).unwrap();
     let body = format!(
-        "#!/bin/sh\necho \"$3 $4\" > '{0}/.'$$\nmv '{0}/.'$$ '{0}/'$$\nread line\n",
+        "echo \"$3 $4\" > '{0}/.'$$\nmv '{0}/.'$$ '{0}/'$$\nread line\n",
         seen.display()
     );
-    std::fs::write(scene.path("bin/claude"), body).unwrap();
+    write_program(&scene.path("bin/claude"), &body);
     let layouts = scene.path("config/stalldeck/layouts");
     std::fs::create_dir_all(&layouts).unwrap();
     let pane = serde_json::json!({ "kind": "claude", "cwd": scene.path("work"), "name": null, "session": "abc" });
     let layout = serde_json::json!({ "version": 1, "panes": [pane, pane], "focus": 0, "grid": false, "sidebar": true });
     std::fs::write(layouts.join("work.json"), layout.to_string()).unwrap();
 
-    let (deck, screen) = scene.start(Path::new("/nonexistent"), &["--layout", "work", "--resume"]);
+    let deck = start(&scene, Path::new("/nonexistent"), &["--layout", "work", "--resume"]);
     // What each one got after `--settings <file>`.
     let mut args = Vec::new();
     wait_for("both panes to start", || {
@@ -214,6 +140,6 @@ fn a_layout_resumes_one_session_in_one_pane() {
     });
     args.sort();
     assert_eq!(args, ["", "--resume abc"]);
-    wait_for("the alert", || screen.shows("started fresh"));
+    wait_for("the alert", || deck.shows("started fresh"));
     drop(deck);
 }

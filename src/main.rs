@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, bail};
-use chrono::{Local, Offset, Utc};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -9,15 +9,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use stalldeck::app::{Action, Deck, Prefix};
-use stalldeck::ctl;
+use stalldeck::client::{self, Link};
+use stalldeck::ctl::{self, ANSWER, END};
 use stalldeck::daemon::process::{self, Flags};
-use stalldeck::hub::{LogLevel, clean_name};
-use stalldeck::layout::{self, Layout};
-use stalldeck::limits::launch::TapSetup;
+use stalldeck::hub::clean_name;
+use stalldeck::layout;
 use stalldeck::platform::{self, Tty, TtyWatch};
+use stalldeck::proto::{self, TermCaps};
 use stalldeck::pty::Kind;
-use stalldeck::runtime::Place;
-use stalldeck::stats::{self, Options};
+use stalldeck::runtime::{self, Place, StartLimits};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
 use stalldeck::wake::Wake;
@@ -58,10 +58,8 @@ struct Args {
     /// Do not ring the terminal bell on alerts.
     #[arg(long)]
     no_bell: bool,
-    /// Print what each session cost when the deck ends.
-    // Hidden, since for now the deck does that in any case.
-    #[arg(long, hide = true)]
-    #[expect(dead_code, reason = "read once the deck is a client that can also just detach")]
+    /// Print what each session cost on leaving the deck.
+    #[arg(long)]
     summary: bool,
     /// Colour theme. NO_COLOR, when set, forces mono.
     #[arg(long, value_enum, env = "STALLDECK_THEME", default_value = "ember")]
@@ -75,7 +73,7 @@ struct Args {
 #[derive(Subcommand, Debug, PartialEq)]
 enum Command {
     /// Attach to the running daemon.
-    // Hidden, since it does nothing yet but say so.
+    // Hidden, since it does nothing yet but say how.
     #[command(hide = true)]
     Attach,
     /// List the panes of the running daemon.
@@ -114,7 +112,7 @@ fn run_command(command: &Command, socket: Option<&Path>) -> Result<ExitCode> {
     let place = || Place::find(&platform::process_env, socket);
     let out = &mut std::io::stdout();
     let done = match command {
-        Command::Attach => bail!("this stalldeck cannot attach to a daemon yet: `stalldeck ls` lists its panes"),
+        Command::Attach => bail!("`stalldeck` without a subcommand attaches to the running daemon"),
         Command::Ls => ctl::ls(&place()?, out).map(|()| true),
         Command::KillServer { yes } => ctl::kill_server(&place()?, *yes, &mut std::io::stdin().lock(), out),
         Command::Daemon(flags) => process::run(flags).map(|()| true),
@@ -172,34 +170,80 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
     Ok((kind, dir, name))
 }
 
-/// Opens the panes of `l` (named `name`) in `deck`, then sets its focus and view. A pane that
-/// cannot start (unknown kind, missing directory, missing program) is skipped and noted in
-/// the alert log; the others still open.
-fn restore(deck: &mut Deck, name: &str, l: &Layout, resume: bool) {
-    // The saved focus, or the nearest pane before it that did open.
-    let mut focus = None;
-    for (at, saved) in l.panes.iter().enumerate() {
-        match deck.add_saved_pane(name, saved, resume) {
-            Ok(()) => {
-                if at <= l.focus || focus.is_none() {
-                    focus = Some(deck.focus);
-                }
-            }
-            Err(e) => {
-                let pane = Kind::parse(&saved.kind).map_or(format!("pane {}", at + 1), |k| k.label().into());
-                deck.hub.alert(
-                    None,
-                    LogLevel::Warn,
-                    format!("layout {name}"),
-                    format!("{pane} skipped: {e:#}"),
-                );
-            }
+/// What the daemon is told of this terminal.
+fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
+    let depth = match (palette, depth) {
+        (Palette::Mono, _) => proto::Depth::Mono,
+        (_, Depth::Ansi16) => proto::Depth::C16,
+        (_, Depth::Ansi256) => proto::Depth::C256,
+        (_, Depth::Truecolor) => proto::Depth::True,
+    };
+    TermCaps { depth, ..ctl::TERM }
+}
+
+/// How this deck gets to its daemon, at the start and when that one is gone.
+struct Way {
+    place: Place,
+    start: Flags,
+    cwd: PathBuf,
+    term: TermCaps,
+    wake: Arc<Wake>,
+}
+
+impl Way {
+    /// Attaches `deck` to the daemon, which is started when there is none.
+    fn attach(&self, deck: &mut Deck) -> Result<Link> {
+        let exe = std::env::current_exe().context("cannot find the program to start the daemon with")?;
+        let args = self.start.daemon_args(self.place.socket(), &self.cwd);
+        let connect = || {
+            let mut daemon = std::process::Command::new(&exe);
+            runtime::autostart(&self.place, daemon.args(&args), StartLimits::default())
+        };
+        let (mut link, started) = client::attach(&self.place, self.term, &self.wake, connect)?;
+        deck.attach(&mut link, ANSWER, started)?;
+        Ok(link)
+    }
+}
+
+/// Opens what the command line asks for, before the first draw. A layout that is refused is an error, a pane
+/// that is refused is only told of, and the others still open.
+fn open_panes(
+    deck: &mut Deck,
+    link: &mut Link,
+    saved: Option<(&str, bool)>,
+    specs: Vec<(Kind, PathBuf, Option<String>)>,
+) -> Result<()> {
+    if let Some((name, resume)) = saved {
+        deck.load_layout(name, resume);
+        if let Some(why) = deck.wait_for_answers(link, END) {
+            bail!("{why}");
         }
     }
-    deck.apply_events();
-    deck.grid = l.grid;
-    deck.sidebar = l.sidebar;
-    deck.focus_index(focus.unwrap_or(0));
+    // The first that opens, unless a layout has a focus of its own.
+    let mut focus = saved.is_none();
+    for (kind, dir, name) in specs {
+        let refused = match deck.open_pane(kind, &dir, name, focus) {
+            Ok(()) => deck.wait_for_answers(link, END),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        match refused {
+            Some(why) => deck.flash(why),
+            None => focus = false,
+        }
+    }
+    match &deck.lost {
+        Some(why) => Err(anyhow!("{why}")),
+        None => Ok(()),
+    }
+}
+
+/// What is said on leaving, when `running` programs go on in the daemon.
+fn detached(running: usize) -> String {
+    match running {
+        0 => "detached".into(),
+        1 => "detached · 1 agent running".into(),
+        n => format!("detached · {n} agents running"),
+    }
 }
 
 /// Panics of threads other than the main one, printed once the terminal is restored.
@@ -264,17 +308,10 @@ fn main() -> Result<ExitCode> {
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let specs: Vec<_> = args.specs.iter().map(|s| parse_spec(s, &cwd)).collect::<Result<_>>()?;
-    let layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
-    // Read before the screen changes, so a bad name is a plain error.
-    let saved = match args.layout.as_deref().or(args.last.then_some(layout::LAST)) {
-        Some(name) => {
-            let dir = layouts_dir
-                .as_deref()
-                .with_context(|| format!("cannot find layouts: {}", platform::config_dir_missing()))?;
-            Some((name.to_string(), layout::load(dir, name)?))
-        }
-        None => None,
-    };
+    let saved = args.layout.as_deref().or(args.last.then_some(layout::LAST));
+    if let Some(name) = saved {
+        layout::check_name(name)?;
+    }
     if !std::io::stdout().is_terminal() {
         bail!("stalldeck needs a terminal");
     }
@@ -282,33 +319,45 @@ fn main() -> Result<ExitCode> {
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
 
     let wake = Arc::new(Wake::default());
-    // Before any pane opens: Claude panes are tapped for their limits (spec §6.5.5), and the
-    // stats thread reads what the tap writes.
-    let (tap, notes) = TapSetup::from_env(start.home.as_deref());
-    let stats = stats::start(
-        Options {
-            home: start.home.clone(),
-            desktop: !start.no_notify,
-            interval: Duration::from_millis(start.interval),
-            limits_dir: tap.enabled.then(|| tap.limits_dir.clone()),
-        },
-        wake.clone(),
-    );
-    let mut deck = Deck::new(prefix, stats, wake.clone(), cwd);
-    deck.bell = !args.no_bell;
-    deck.hub.history = start.history;
-    deck.hub.layouts_dir = layouts_dir;
-    deck.hub.tap = tap;
-    for note in notes {
-        deck.hub.limits_note(note);
-    }
-    deck.apply_events();
     let (palette, depth) = look(&args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
     // resets bold and reverse video too. NO_COLOR has already chosen the mono theme, which
     // draws with attributes, so the colour codes it still sends must go through as they are.
     crossterm::style::Colored::set_ansi_color_disabled(false);
+
+    // All that can go wrong with the daemon does so before the screen changes, and is a plain error.
+    let mut deck = Deck::new(prefix, cwd.clone());
+    deck.bell = !args.no_bell;
+    let (env, left_out) = platform::client_env();
+    deck.env = env;
+    // Panes start at the size the first frame gives them.
+    let (width, height) = crossterm::terminal::size().context("cannot tell the size of the terminal")?;
+    deck.pane_size = (
+        height.saturating_sub(4).max(2),
+        width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
+    );
+    let way = Way {
+        place: Place::find(&platform::process_env, start.socket.as_deref())?,
+        start: start.clone(),
+        cwd,
+        term: term_caps(palette, depth),
+        wake,
+    };
+    let mut link = way.attach(&mut deck)?;
+    if let Err(e) = open_panes(&mut deck, &mut link, saved.map(|name| (name, args.resume)), specs) {
+        link.detach(GOODBYE);
+        return Err(e);
+    }
+    if !left_out.is_empty() {
+        // Never the values, which can be secrets.
+        let text = format!(
+            "not passed on to new panes, since not UTF-8 or too long: {}",
+            left_out.join(", ")
+        );
+        eprintln!("stalldeck: {text}");
+        deck.flash(text);
+    }
 
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
@@ -331,30 +380,8 @@ fn main() -> Result<ExitCode> {
         let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         restore_screen(info);
     }));
-    // Panes start at the size the first frame gives them.
-    let size = terminal.size()?;
-    deck.pane_size = (
-        size.height.saturating_sub(4).max(2),
-        size.width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
-    );
-    if let Some((name, l)) = &saved {
-        restore(&mut deck, name, l, args.resume);
-    }
-    let focus = deck.focus;
-    for (kind, dir, name) in specs {
-        match deck.add_pane(kind, &dir) {
-            Ok(()) => {
-                if let Some(p) = deck.hub.panes.last_mut() {
-                    p.name = name;
-                }
-            }
-            Err(e) => deck.flash(format!("{e:#}")),
-        }
-    }
-    deck.focus_index(if saved.is_some() { focus } else { 0 });
-
     let tty = TtyWatch::open();
-    let result = run(&mut terminal, &mut deck, &wake, &stop, tty.as_ref());
+    let result = run(&mut terminal, &mut deck, &mut link, &way, &stop, tty.as_ref());
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
@@ -363,27 +390,36 @@ fn main() -> Result<ExitCode> {
     for late in LATE_PANICS.lock().map(|l| l.lines()).unwrap_or_default() {
         let _ = writeln!(std::io::stderr(), "stalldeck: a thread panicked: {late}");
     }
-    // What the run cost, once the screen is back: also after a signal, which ends `run` too.
-    // With the terminal gone the write fails, and that is fine.
-    let _ = ctl::write_summary(&mut std::io::stdout(), &deck.hub.summary());
-    // What was open, for `--last`. Only after a normal end (a signal is one too: `run` returns
-    // for it), never from the signal handler itself, and never an empty deck over a real one.
-    if result.is_ok()
-        && !deck.hub.panes.is_empty()
-        && let Err(e) = deck.save_layout(layout::LAST)
-    {
-        // Not `eprintln!`: after a hang-up stderr is the terminal that went away.
-        let _ = writeln!(std::io::stderr(), "stalldeck: could not save the layout: {e:#}");
+    // Once the screen is back: also after a signal, which ends `run` too. With the terminal gone the writes
+    // fail, and that is fine.
+    let out = &mut std::io::stdout();
+    if args.summary {
+        let _ = ctl::write_summary(out, &deck.remote.summary());
+    }
+    match &deck.lost {
+        Some(why) => drop(writeln!(std::io::stderr(), "stalldeck: {why}")),
+        None => {
+            let running = deck.remote.panes.iter().filter(|p| !p.state.exited).count();
+            deck.detach(link, GOODBYE);
+            let _ = writeln!(out, "{}", detached(running));
+        }
     }
     result.map(|()| ExitCode::SUCCESS)
 }
 
+/// How long the daemon is given to take a goodbye: one that hangs must not hold up the shell.
+const GOODBYE: Duration = Duration::from_secs(1);
+
+/// How long the loop waits for the keyboard before it looks at what the daemon has sent.
+const TURN: Duration = Duration::from_millis(25);
+
 /// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
-/// ends the loop like `q` does; without it the deck relies on `SIGHUP` alone.
+/// ends the loop like `d` does; without it the deck relies on `SIGHUP` alone.
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     deck: &mut Deck,
-    wake: &Wake,
+    link: &mut Link,
+    way: &Way,
     stop: &AtomicBool,
     tty: Option<&TtyWatch>,
 ) -> Result<()> {
@@ -391,31 +427,53 @@ fn run(
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     // How often `wake` had been raised when the last frame was begun.
     let mut drawn = 0;
+    // Whether the last turn left messages for this one.
+    let mut more = false;
+    // When something was last typed.
+    let mut typed: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        deck.poll_stats();
-        // Limit messages on the agents' screens (spec §6.5.7): never waits for a pane.
-        deck.hub
-            .scan_screens(Instant::now(), Utc::now(), Local::now().offset().fix());
+        // Read before what has come is taken: what comes after this is seen in the next turn.
+        let raised = way.wake.count();
+        let news = raised != drawn || more;
+        more = deck.exchange(link);
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
-        let raised = wake.count();
-        if raised != drawn || last_draw.elapsed() >= Duration::from_millis(140) {
+        if news || last_draw.elapsed() >= Duration::from_millis(140) {
             drawn = raised;
             if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
                 // A terminal that hung up mid-frame is an end, not an error.
                 return if gone() { Ok(()) } else { Err(e.into()) };
             }
             last_draw = Instant::now();
+            deck.report_view();
+            deck.send(link);
             // After the frame, so the bell never lands in the middle of one.
             if std::mem::take(&mut deck.pending_bell) {
                 let mut out = std::io::stdout();
                 let _ = out.write_all(b"\x07").and_then(|()| out.flush());
             }
         }
+        // What was typed after a request for a pane is meant for that pane, and stays with the terminal
+        // until it is there.
+        if deck.holds_input() {
+            if gone() {
+                return Ok(());
+            }
+            way.wake.wait(raised, Some(Instant::now() + TURN));
+            continue;
+        }
+        // For a moment after a key its echo is what is waited for, and not the next key: the echo comes
+        // from the daemon, and the wait for the terminal does not end for it.
+        let echo_until = typed.map(|at| at + TURN).filter(|&until| Instant::now() < until);
+        let limit = if more || echo_until.is_some() {
+            Duration::ZERO
+        } else {
+            TURN
+        };
         let ready = match tty {
-            Some(tty) => match platform::tty_state(tty, Duration::from_millis(25))? {
+            Some(tty) => match platform::tty_state(tty, limit)? {
                 Tty::Gone => return Ok(()),
                 // crossterm is asked even when the wait saw no input. A resize reaches it as a
                 // wake-up of its own (a signal, which may also have cut the wait short), and its
@@ -428,30 +486,41 @@ fn run(
                 Tty::Input => {
                     let ready = crossterm::event::poll(Duration::ZERO)?;
                     if !ready {
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(TURN);
                     }
                     ready
                 }
             },
-            None => crossterm::event::poll(Duration::from_millis(25))?,
+            None => crossterm::event::poll(limit)?,
         };
         if !ready {
+            if !more && echo_until.is_some() {
+                way.wake.wait(raised, echo_until);
+            }
             continue;
         }
+        typed = Some(Instant::now());
         // Drain what is waiting so a burst of keys or paste draws once.
         loop {
             match crossterm::event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    if deck.on_key(k) == Action::Quit {
-                        return Ok(());
+                Event::Key(k) if k.kind != KeyEventKind::Release => match deck.on_key(k) {
+                    Action::None => {}
+                    Action::Detach => return Ok(()),
+                    Action::Reconnect => {
+                        deck.lose("reconnecting…");
+                        terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
+                        match way.attach(deck) {
+                            Ok(new) => *link = new,
+                            Err(e) => deck.lose(&format!("{e:#}")),
+                        }
                     }
-                }
+                },
                 Event::Paste(text) => deck.on_paste(&text),
                 Event::Mouse(m) => on_mouse(terminal, deck, m)?,
                 _ => {}
             }
-            wake.raise();
-            if gone() || !crossterm::event::poll(Duration::ZERO)? {
+            way.wake.raise();
+            if deck.holds_input() || gone() || !crossterm::event::poll(Duration::ZERO)? {
                 break;
             }
         }
@@ -524,50 +593,11 @@ mod tests {
         assert!(parse_spec("vim=x", cwd).is_err());
     }
 
-    fn deck() -> Deck {
-        let wake = Arc::new(Wake::default());
-        let stats = stats::start(
-            Options {
-                home: Some(PathBuf::from("/nonexistent")),
-                desktop: false,
-                interval: Duration::from_secs(3600),
-                limits_dir: None,
-            },
-            wake.clone(),
-        );
-        Deck::new(Prefix(']'), stats, wake, PathBuf::from("/tmp"))
-    }
-
     #[test]
-    fn a_missing_directory_skips_only_its_pane() {
-        let pane = |kind: &str, cwd: &str, name: &str| layout::SavedPane {
-            kind: kind.into(),
-            cwd: cwd.into(),
-            name: Some(name.into()),
-            session: Some("s1".into()),
-        };
-        let l = Layout {
-            version: layout::VERSION,
-            panes: vec![
-                pane("shell", "/tmp", "a"),
-                pane("vim", "/tmp", "b"),
-                pane("shell", "/definitely/not/here", "c"),
-                pane("shell", "/", "d"),
-            ],
-            focus: 2,
-            grid: true,
-            sidebar: false,
-        };
-        let mut d = deck();
-        restore(&mut d, "work", &l, false);
-        let names: Vec<_> = d.hub.panes.iter().map(|p| p.name.clone().unwrap()).collect();
-        assert_eq!(names, ["a", "d"]);
-        assert_eq!(d.focus, 0, "the focused pane is gone: the one before it");
-        assert!(d.grid && !d.sidebar);
-        assert_eq!(d.hub.panes[1].last_session.as_deref(), Some("s1"));
-        assert_eq!(d.hub.log.len(), 2, "one entry per skipped pane");
-        assert!(d.hub.log.iter().any(|e| e.body.contains("unknown kind `vim`")));
-        assert!(d.hub.log.iter().any(|e| e.body.contains("/definitely/not/here")));
+    fn leaving_says_how_many_go_on() {
+        assert_eq!(detached(0), "detached");
+        assert_eq!(detached(1), "detached · 1 agent running");
+        assert_eq!(detached(3), "detached · 3 agents running");
     }
 
     #[test]

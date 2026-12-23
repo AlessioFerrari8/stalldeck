@@ -28,7 +28,7 @@ use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 /// How many messages are read ahead of whoever takes them: enough for a picture of each pane in a grid.
-pub(super) const AHEAD: usize = 16;
+pub(crate) const AHEAD: usize = 16;
 
 /// What the daemon says to a client that wants to attach. A refusal is an error, with its reason.
 pub enum Opened {

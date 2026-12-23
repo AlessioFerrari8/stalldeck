@@ -59,10 +59,16 @@ pub fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn path(dir: &Path, name: &str) -> Result<PathBuf> {
+/// That `name` can be one, or an error that says what a name is.
+pub fn check_name(name: &str) -> Result<()> {
     if !valid_name(name) {
         bail!("`{name}` is not a layout name: use letters, digits, . _ -");
     }
+    Ok(())
+}
+
+fn path(dir: &Path, name: &str) -> Result<PathBuf> {
+    check_name(name)?;
     Ok(dir.join(format!("{name}.json")))
 }
 

@@ -212,8 +212,8 @@ fn tab_strip(area: Rect, right: usize, tabs: &[TabInfo]) -> (Vec<(usize, Placed)
 /// The right end of the header: `! N` while some alerts are unread, `▲ N` while some agents
 /// need you, then cost, tokens and the time.
 fn header_right(deck: &Deck, clock: &str) -> Vec<Span<'static>> {
-    let (cost, tokens) = deck.hub.totals();
-    let needs = deck.needs_you();
+    let (cost, tokens) = deck.remote.totals();
+    let needs = deck.remote.needs_you();
     let mut spans = Vec::new();
     if deck.unread > 0 {
         spans.push(Span::styled(
@@ -259,9 +259,9 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         (None, middle)
     };
 
-    let n = deck.hub.panes.len();
+    let n = deck.remote.panes.len();
     let (stack, note) = match sidebar {
-        Some(s) if !deck.hub.has_process_data() && s.height > 1 => {
+        Some(s) if !deck.remote.process_data && s.height > 1 => {
             let stack = Rect {
                 height: s.height - 1,
                 ..s
@@ -276,13 +276,13 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         other => (other, None),
     };
     let cards = match stack {
-        Some(s) => cards(s, &deck.hub.panes.iter().map(|p| p.kind).collect::<Vec<_>>()),
+        Some(s) => cards(s, &deck.remote.panes.iter().map(|p| p.state.kind).collect::<Vec<_>>()),
         None => Vec::new(),
     };
     // The cards are laid out first; the dock gets the rows under the last one, and none at all
     // when some cards did not fit and the `+N more` line is drawn.
     let dock = stack.and_then(|s| {
-        let agents: Vec<_> = deck.hub.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        let agents: Vec<_> = deck.remote.panes.iter().filter_map(|p| p.state.kind.agent()).collect();
         let end = cards.last().map_or(s.y, |(_, r, _)| r.y + r.height);
         let free = if cards.len() < n { 0 } else { s.y + s.height - end };
         sidebar::dock_rect(s, free, &agents)
@@ -296,10 +296,8 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         vec![(deck.focus.min(n - 1), body)]
     };
     // Every mark is one cell, so placeholders give the same widths as the real ones.
-    let tab_infos: Vec<TabInfo> = deck
-        .hub
-        .panes
-        .iter()
+    let states = deck.remote.panes.iter().map(|p| &p.state);
+    let tab_infos: Vec<TabInfo> = states
         .enumerate()
         .map(|(i, p)| TabInfo {
             number: i + 1,
@@ -413,32 +411,27 @@ impl Info {
     }
 }
 
-pub fn infos(deck: &mut Deck) -> Vec<Info> {
+pub fn infos(deck: &Deck) -> Vec<Info> {
     let home = platform::home_dir(&platform::process_env);
-    let codes: Vec<Option<u32>> = deck
-        .hub
-        .panes
-        .iter_mut()
-        .map(|p| if p.exited() { p.exit_code() } else { None })
-        .collect();
-    deck.hub
-        .panes
-        .iter()
-        .zip(codes)
+    let states = deck.remote.panes.iter().map(|p| &p.state);
+    states
         .enumerate()
-        .map(|(i, (p, exit_code))| Info {
-            number: i + 1,
-            kind: p.kind,
-            project: crate::model::project_name(&p.cwd),
-            name: p.name.clone(),
-            window_title: p.title(),
-            cwd: tilde(&p.cwd, home.as_deref()),
-            focused: i == deck.focus,
-            exited: p.exited(),
-            exit_code,
-            pid: p.pid,
-            session: deck.hub.session(p).cloned(),
-            ctx_level: deck.hub.session(p).map_or(0, |s| deck.hub.ctx_level(s)),
+        .map(|(i, p)| {
+            let session = deck.remote.session(p.id);
+            Info {
+                number: i + 1,
+                kind: p.kind,
+                project: crate::model::project_name(&p.cwd),
+                name: p.name.clone(),
+                window_title: p.title.clone(),
+                cwd: tilde(&p.cwd, home.as_deref()),
+                focused: i == deck.focus,
+                exited: p.exited,
+                exit_code: p.exit_code,
+                pid: p.pid,
+                session: session.cloned(),
+                ctx_level: session.map_or(0, |s| deck.remote.ctx_level(s)),
+            }
         })
         .collect()
 }
@@ -460,11 +453,12 @@ pub fn render(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>) {
 /// Draws the deck at `now`, with times of day in `zone`, which is read once per frame.
 pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: FixedOffset) {
     let frames = layout(f.area(), deck);
-    // Panes follow their rect: the program inside sees the real size.
-    for (i, r) in &frames.panes {
+    // The size each pane has here. Whether its program gets that size is for the daemon to say.
+    let shown = frames.panes.iter().map(|(i, r)| {
         let inner = inner(*r);
-        deck.hub.panes[*i].resize(inner.height, inner.width);
-    }
+        (deck.remote.panes[*i].state.id, inner.height, inner.width)
+    });
+    deck.shown = shown.collect();
     if let Some((_, r)) = frames.panes.first() {
         let inner = inner(*r);
         deck.pane_size = (inner.height.max(2), inner.width.max(2));
@@ -474,15 +468,15 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
 
     header(f, frames.header, deck, &infos, now, tick);
     if let Some(s) = frames.sidebar {
-        sidebar::render(f, s, &frames, &infos, &deck.hub.limits_view(now), now, zone, tick);
+        sidebar::render(f, s, &frames, &infos, &deck.remote.limits_at(now), now, zone, tick);
     }
-    if deck.hub.panes.is_empty() {
+    if deck.remote.panes.is_empty() {
         overlay::welcome(f, frames.body, deck);
     }
     let mut cursor = None;
     for (i, r) in &frames.panes {
         let showing_cursor = matches!(deck.mode, Mode::Normal | Mode::Prefix) && *i == deck.focus;
-        if let Some(c) = pane::render(f, *r, &mut deck.hub.panes[*i], &infos[*i], showing_cursor, tick) {
+        if let Some(c) = pane::render(f, *r, &deck.remote.panes[*i], &infos[*i], showing_cursor, tick) {
             cursor = Some(c);
         }
     }
@@ -595,7 +589,7 @@ const HINTS_PREFIX: &[Hint] = &[
     ("!", "log", 4),
     ("i", "inspect", 2),
     ("?", "help", 9),
-    ("q", "quit", 7),
+    ("q", "detach", 7),
 ];
 const HINTS_NORMAL: &[Hint] = &[("n", "new", 9), ("␣", "waiting", 7), ("?", "help", 9)];
 /// Normal mode while the focused pane's program has ended: what can be done with it.
@@ -637,7 +631,6 @@ const HINTS_NEW_DIR: &[Hint] = &[
 ];
 const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
 const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
-const HINTS_QUIT: &[Hint] = &[("y", "quit", 9), ("n", "stay", 9)];
 const HINTS_ANY_KEY: &[Hint] = &[("any key", "close", 9)];
 
 /// While a dialog is open it takes every key, so the footer names the dialog and lists its
@@ -650,7 +643,6 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
         Mode::Rename { .. } => (" RENAME ", HINTS_TYPE_NAME),
         Mode::SaveLayout { .. } => (" SAVE ", HINTS_TYPE_NAME),
         Mode::Log { .. } => (" LOG ", HINTS_LOG),
-        Mode::ConfirmQuit => (" QUIT ", HINTS_QUIT),
         Mode::Costs => (" COSTS ", HINTS_ANY_KEY),
         Mode::Inspect => (" INSPECT ", HINTS_ANY_KEY),
         Mode::Help => (" HELP ", HINTS_ANY_KEY),
@@ -707,10 +699,18 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
     let p = deck.prefix.label();
     let width = area.width as usize;
+    if let Some(why) = &deck.lost {
+        let style = theme::label(t.bad);
+        let gone = "daemon gone — r reconnect · q quit";
+        let why = clip(why, width.saturating_sub(cells(gone) + 5));
+        let line = Line::from(Span::styled(format!(" {gone}   {why}"), style));
+        f.render_widget(Paragraph::new(line).style(style), area);
+        return;
+    }
     let in_command = matches!(deck.mode, Mode::Prefix | Mode::Scroll);
     if let Some(text) = deck.current_flash().filter(|_| !in_command) {
         let style = theme::label(t.warn);
-        let chip = (!deck.waiting().is_empty()).then(|| format!("{p} ␣"));
+        let chip = (!deck.remote.waiting().is_empty()).then(|| format!("{p} ␣"));
         let chip_w = chip.as_ref().map_or(0, |c| cells(c) + 2 + cells(" jump "));
         let room = width.saturating_sub(chip_w + 4);
         let mut spans = vec![Span::styled(format!(" ▲ {} ", clip(text, room)), style)];
@@ -732,15 +732,11 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         Mode::Prefix => (" PREFIX ", theme::label(t.warn), HINTS_PREFIX),
         Mode::Scroll => (" SCROLL ", theme::label(t.good), HINTS_SCROLL),
         _ if deck.zoom && deck.grid => {
-            let accent = deck
-                .hub
-                .panes
-                .get(deck.focus)
-                .map_or(t.brand, |p| theme::accent(p.kind));
+            let accent = deck.focused_pane().map_or(t.brand, |p| theme::accent(p.kind));
             (" ZOOM ", theme::label(accent), HINTS_ZOOM)
         }
-        _ if deck.hub.panes.get(deck.focus).is_some_and(|p| p.exited()) => {
-            let shell = deck.hub.panes.get(deck.focus).is_some_and(|p| p.kind == Kind::Shell);
+        _ if deck.focused_pane().is_some_and(|p| p.exited) => {
+            let shell = deck.focused_pane().is_some_and(|p| p.kind == Kind::Shell);
             let hints = if shell { HINTS_EXITED_SHELL } else { HINTS_EXITED };
             (" EXITED ", theme::label(t.bad), hints)
         }
@@ -892,17 +888,7 @@ mod tests {
 
     #[test]
     fn a_dialog_puts_its_own_keys_in_the_footer() {
-        let wake = std::sync::Arc::new(crate::wake::Wake::default());
-        let stats = crate::stats::start(
-            crate::stats::Options {
-                home: Some("/nonexistent".into()),
-                desktop: false,
-                interval: std::time::Duration::from_secs(3600),
-                limits_dir: None,
-            },
-            wake.clone(),
-        );
-        let mut deck = Deck::new(crate::app::Prefix(']'), stats, wake, "/tmp".into());
+        let mut deck = Deck::new(crate::app::Prefix(']'), "/tmp".into());
         assert!(footer_text(&deck, 80).contains("NORMAL"));
         deck.mode = Mode::Log { sel: 0 };
         let log = footer_text(&deck, 80);
@@ -911,8 +897,8 @@ mod tests {
             !log.contains("NORMAL") && !log.contains("then"),
             "no prefix keys: {log}"
         );
-        deck.mode = Mode::ConfirmQuit;
-        assert!(footer_text(&deck, 80).contains("QUIT"));
+        deck.mode = Mode::Rename { input: String::new() };
+        assert!(footer_text(&deck, 80).contains("RENAME"));
         for mode in [Mode::Normal, Mode::Prefix, Mode::Scroll] {
             assert!(dialog_footer(&mode).is_none(), "{mode:?}");
         }

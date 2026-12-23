@@ -1,37 +1,241 @@
-//! Renders whole frames on a test backend with panes that really run.
+//! Renders whole frames on a test backend with panes that really run, in a daemon in this process that the
+//! deck is attached to.
 
 mod common;
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
-use common::TempDir;
+use common::{Endpoint, SOON, TempDir, endpoint};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Position, Rect};
-use stalldeck::app::{Deck, Prefix};
-use stalldeck::hub::LogLevel;
+use stalldeck::app::{Deck, Mode, Prefix};
+use stalldeck::client::{Link, Opened};
+use stalldeck::daemon::{Config, Daemon, Deadlines};
+use stalldeck::hub::{Hub, LogLevel};
 use stalldeck::limits::{Reading, Source, Window};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
+use stalldeck::platform;
+use stalldeck::proto::DaemonOpts;
 use stalldeck::pty::{ClientEnv, Kind, Pane};
-use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, start, start_with};
+use stalldeck::stats::{NullStats, Options, PaneInfo, StatsSource, Update, default_source, start_with};
+use stalldeck::transport::Conn;
 use stalldeck::ui;
 use stalldeck::wake::Wake;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
-fn deck() -> Deck {
-    let wake = Arc::new(Wake::default());
-    let stats = start(
-        Options {
-            home: Some(PathBuf::from("/nonexistent")),
-            desktop: false,
-            interval: Duration::from_secs(3600),
-            limits_dir: None,
-        },
-        wake.clone(),
-    );
-    Deck::new(Prefix(']'), stats, wake, std::env::temp_dir())
+/// A deck and the daemon it is attached to, both in this process. It is used as the [`Deck`] it holds.
+struct Attached {
+    deck: Deck,
+    link: Link,
+    hub: Handle,
+    _at: Endpoint,
+}
+
+/// The way to the daemon's Hub.
+struct Handle(Daemon);
+
+impl Handle {
+    /// Reads the Hub or changes it. After a change comes [`Attached::settle`].
+    fn with<T>(&self, step: impl FnOnce(&mut Hub) -> T) -> T {
+        self.0.change(step)
+    }
+}
+
+impl Deref for Attached {
+    type Target = Deck;
+
+    fn deref(&self) -> &Deck {
+        &self.deck
+    }
+}
+
+impl DerefMut for Attached {
+    fn deref_mut(&mut self) -> &mut Deck {
+        &mut self.deck
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        // With all its panes.
+        self.hub.0.shutdown();
+    }
+}
+
+impl Attached {
+    /// A deck on a daemon whose polls come from `source`, with a Hub that `edit` has changed.
+    fn to(source: Box<dyn StatsSource>, edit: impl FnOnce(&mut Hub)) -> Attached {
+        let wake = Arc::new(Wake::default());
+        let mut hub = Hub::new(start_with(source, options(), wake.clone()), wake);
+        edit(&mut hub);
+        let at = endpoint();
+        let config = Config {
+            socket: at.path().to_path_buf(),
+            hub,
+            opts: DaemonOpts {
+                home: None,
+                interval_ms: 3_600_000,
+                history: 5000,
+                notify: false,
+            },
+            deadlines: Deadlines {
+                first_client: SOON,
+                ..Deadlines::default()
+            },
+            // Nobody reads them.
+            reports: channel().0,
+        };
+        let hub = Handle(Daemon::start(config).unwrap());
+        let conn = Conn::connect(at.path()).unwrap();
+        let Opened::Attached(mut link) = Link::open(conn, at.path(), common::TERM, SOON, Arc::default()).unwrap()
+        else {
+            panic!("not welcomed: it is leaving");
+        };
+        let mut deck = Deck::new(Prefix(']'), std::env::temp_dir());
+        deck.env = platform::client_env().0;
+        deck.attach(&mut link, SOON, false).unwrap();
+        let mut d = Attached {
+            deck,
+            link,
+            hub,
+            _at: at,
+        };
+        // The first poll takes the place of whatever a test has put there. The next one is an hour away.
+        common::wait_for("the first poll", || d.hub.with(|h| h.update.is_some()));
+        d.settle();
+        d
+    }
+
+    /// Waits until the deck shows what the Hub has. Fails after 5 seconds, and says what differs.
+    fn settle(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.deck.exchange(&mut self.link);
+            assert_eq!(self.deck.lost, None, "the daemon is gone");
+            let deck = &self.deck;
+            let Some(difference) = self.hub.with(|hub| difference(deck, hub)) else {
+                return;
+            };
+            assert!(Instant::now() < until, "the deck does not follow the Hub: {difference}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Opens a pane, which is focused, and returns when it is there.
+    fn add_pane(&mut self, kind: Kind, cwd: &Path) -> Result<(), String> {
+        self.deck
+            .open_pane(kind, cwd, None, true)
+            .map_err(|e| format!("{e:#}"))?;
+        let refused = self.deck.wait_for_answers(&mut self.link, SOON);
+        self.settle();
+        refused.map_or(Ok(()), Err)
+    }
+
+    /// Opens a pane whose shell gets `args`.
+    fn add_scripted(&mut self, args: &[String]) {
+        self.hub
+            .with(|h| h.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), args, (24, 80)))
+            .unwrap();
+        self.settle();
+    }
+
+    /// Types `code`, and returns when what it asked for is done.
+    fn types(&mut self, code: KeyCode) {
+        self.deck.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        self.settle();
+    }
+
+    /// Types the prefix and then `code`.
+    fn command(&mut self, code: KeyCode) {
+        self.deck.on_key(Prefix(']').key());
+        self.types(code);
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.remote.panes.iter().map(|p| p.state.id).collect()
+    }
+}
+
+/// The first thing in which the deck's copy is not as the Hub is, if there is one.
+fn difference(deck: &Deck, hub: &mut Hub) -> Option<String> {
+    let differ = |what: &str, ours: &dyn std::fmt::Debug, theirs: &dyn std::fmt::Debug| {
+        let (ours, theirs) = (format!("{ours:?}"), format!("{theirs:?}"));
+        (ours != theirs).then(|| format!("{what} is {ours} and should be {theirs}"))
+    };
+    if deck.is_waiting() {
+        return Some("a request has no answer".into());
+    }
+    let mut ours: Vec<_> = deck.remote.panes.iter().map(|p| p.state.clone()).collect();
+    let mut theirs = hub.pane_states();
+    // It comes with a pane's picture, and only of those that are shown.
+    for pane in ours.iter_mut().chain(&mut theirs) {
+        pane.history = 0;
+    }
+    // In no order of their own.
+    let links = |update: &Update| {
+        let mut links: Vec<_> = update.links.iter().map(|(&pane, &i)| (pane, i)).collect();
+        links.sort_unstable();
+        links
+    };
+    let polled = |update: &Option<Update>| update.as_ref().map(|u| (u.snapshot.sessions.clone(), links(u)));
+    let levels = |levels: &HashMap<String, u8>| {
+        let mut levels: Vec<_> = levels.iter().map(|(key, &level)| (key.clone(), level)).collect();
+        levels.sort_unstable();
+        levels
+    };
+    differ("the list of panes", &ours, &theirs)
+        .or_else(|| differ("the last poll", &polled(&deck.remote.update), &polled(&hub.update)))
+        .or_else(|| differ("the ledger", &deck.remote.ledger, &hub.ledger))
+        .or_else(|| {
+            let (ours, theirs) = (levels(&deck.remote.ctx_levels), levels(&hub.ctx_levels));
+            differ("the warning levels", &ours, &theirs)
+        })
+        .or_else(|| {
+            // The Hub's are in local time, those of the wire in UTC.
+            let ours: Vec<_> = deck.remote.log.iter().map(|e| (&e.title, &e.body, e.pane)).collect();
+            let theirs: Vec<_> = hub.log.iter().map(|e| (&e.title, &e.body, e.pane)).collect();
+            differ("the log", &ours, &theirs)
+        })
+        .or_else(|| differ("the limits", &deck.remote.limits, &hub.limits_view(Utc::now())))
+        .or_else(|| differ("the process data", &deck.remote.process_data, &hub.has_process_data()))
+        .or_else(|| deck.shown.iter().find_map(|&shown| picture_differs(deck, hub, shown)))
+}
+
+/// What is not as it should be in the picture of a pane that the last draw gave `rows` and `cols`.
+fn picture_differs(deck: &Deck, hub: &Hub, (id, rows, cols): (u64, u16, u16)) -> Option<String> {
+    // One that was closed since that draw has none.
+    let (ours, theirs) = (deck.remote.pane(id)?, hub.pane(id)?);
+    let Some(picture) = &ours.picture else {
+        return Some(format!("pane {id} has no picture"));
+    };
+    let size = (picture.frame.rows, picture.frame.cols);
+    // No program has a smaller screen than this.
+    let given = (rows.max(2), cols.max(2));
+    if size != given {
+        return Some(format!("the picture of pane {id} is {size:?} and should be {given:?}"));
+    }
+    let frame = theirs.screen().read(|emu| emu.frame(picture.offset as usize))?;
+    (frame.lines != picture.frame.lines).then(|| format!("pane {id} shows another text"))
+}
+
+/// No home to read, no notification, and one poll at the start.
+fn options() -> Options {
+    Options {
+        home: Some(PathBuf::from("/nonexistent")),
+        desktop: false,
+        interval: Duration::from_secs(3600),
+        limits_dir: None,
+    }
+}
+
+fn deck() -> Attached {
+    Attached::to(default_source(&options()), |_| {})
 }
 
 /// The project name of a pane in the temporary directory: `tmp`, `T` or `Temp` by system.
@@ -43,9 +247,17 @@ fn project() -> String {
         .into_owned()
 }
 
-fn screen(deck: &mut Deck, w: u16, h: u16) -> String {
+/// What the deck shows at this size, when its panes have taken it.
+fn screen(d: &mut Attached, w: u16, h: u16) -> String {
+    draw(d, w, h);
+    d.report_view();
+    d.settle();
+    draw(d, w, h)
+}
+
+fn draw(d: &mut Attached, w: u16, h: u16) -> String {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-    t.draw(|f| ui::render(f, deck, Utc::now())).unwrap();
+    t.draw(|f| ui::render(f, d, Utc::now())).unwrap();
     t.backend().to_string()
 }
 
@@ -104,17 +316,14 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     let mut d = deck();
     // A shell stands in for the agent: a test must never start a real `claude`.
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    let id = d.hub.panes[0].id;
-    d.hub.panes[0].kind = Kind::Claude;
-    d.hub.absorb(session_update(
-        id,
-        Status::NeedsYou {
-            what: "Bash: rm -rf build".into(),
-            since: Utc::now(),
-        },
-        Utc::now(),
-    ));
-    d.apply_events();
+    let id = d.ids()[0];
+    d.hub.with(|h| h.panes[0].kind = Kind::Claude);
+    let what = Status::NeedsYou {
+        what: "Bash: rm -rf build".into(),
+        since: Utc::now(),
+    };
+    d.hub.with(|h| h.absorb(session_update(id, what, Utc::now())));
+    d.settle();
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("needs you"), "{text}");
     assert!(text.contains("opus-5-5"), "{text}");
@@ -157,15 +366,13 @@ fn at_80x24_tabs_show_who_waits() {
     for _ in 0..3 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
-    let id = d.hub.panes[1].id;
-    d.hub.update = Some(session_update(
-        id,
-        Status::NeedsYou {
-            what: "Bash: ls".into(),
-            since: Utc::now(),
-        },
-        Utc::now(),
-    ));
+    let id = d.ids()[1];
+    let what = Status::NeedsYou {
+        what: "Bash: ls".into(),
+        since: Utc::now(),
+    };
+    d.hub.with(|h| h.update = Some(session_update(id, what, Utc::now())));
+    d.settle();
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 80, 24), &d);
     assert!(frames.sidebar.is_none());
     let text = screen(&mut d, 80, 24);
@@ -205,8 +412,9 @@ fn many_panes_switch_the_sidebar_to_compact_cards() {
     // Shells stand in for agents: seven shell cards of four rows would still fit.
     for i in 0..7 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.hub.panes[i].kind = Kind::Claude;
+        d.hub.with(|h| h.panes[i].kind = Kind::Claude);
     }
+    d.settle();
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert!(frames.cards.iter().all(|(_, r, compact)| *compact && r.height == 3));
     assert_eq!(frames.cards.len(), 7);
@@ -244,13 +452,17 @@ fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert_eq!(frames.panes.len(), 4);
     let _ = screen(&mut d, 120, 30);
+    let sizes: Vec<_> = frames.panes.iter().map(|(_, r)| (r.height - 2, r.width - 2)).collect();
+    let theirs: Vec<_> = d.hub.with(|h| h.pane_states().iter().map(|p| p.size).collect());
+    assert_eq!(theirs, sizes, "each has the size of its rect");
 }
 
 #[test]
 fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.hub.panes[0].name = Some("logs".into());
+    d.hub.with(|h| h.panes[0].name = Some("logs".into()));
+    d.settle();
     let text = screen(&mut d, 120, 30);
     let title = text.lines().nth(1).unwrap_or_default();
     assert!(title.contains("logs"), "the pane's border: {text}");
@@ -266,12 +478,13 @@ fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
 fn the_costs_overlay_totals_every_session() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    let id = d.hub.panes[0].id;
-    d.hub.panes[0].kind = Kind::Claude;
-    d.hub.absorb(session_update(id, Status::Idle, Utc::now()));
-    d.apply_events();
+    let id = d.ids()[0];
+    d.hub.with(|h| h.panes[0].kind = Kind::Claude);
+    d.hub.with(|h| h.absorb(session_update(id, Status::Idle, Utc::now())));
     d.close_focused();
-    d.mode = stalldeck::app::Mode::Costs;
+    d.settle();
+    assert!(d.ids().is_empty());
+    d.mode = Mode::Costs;
     let text = screen(&mut d, 120, 30);
     let total = text
         .lines()
@@ -286,28 +499,36 @@ fn the_costs_overlay_totals_every_session() {
 fn an_exited_pane_says_how_to_restart_it() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.hub.panes[0].write(b"exit 3\r");
-    // The user's interactive `$SHELL` can take seconds to start on a loaded machine.
-    let end = std::time::Instant::now() + Duration::from_secs(15);
-    while !d.hub.panes[0].exited() && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    d.hub.with(|h| h.panes[0].write(b"exit 3\r"));
+    exits(&mut d, 0);
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("exited (code 3) · r restart · x close"), "{text}");
     let footer = text.lines().last().unwrap_or_default();
     assert!(footer.contains("EXITED") && footer.contains("restart"), "{footer}");
 }
 
+/// Waits until the program in pane `i` has ended, and its exit code is known. The user's interactive
+/// `$SHELL` can take seconds to start on a loaded machine.
+fn exits(d: &mut Attached, i: usize) {
+    // Either can be known before the other.
+    common::wait_for("the program to end", || {
+        d.hub.with(|h| h.panes[i].exited() && h.panes[i].exit_code().is_some())
+    });
+    d.settle();
+}
+
 /// A shell labelled as Claude (a test must never start the real one), linked to a session in
 /// /work/api that `edit` can change.
-fn linked_pane(edit: impl FnOnce(&mut Session)) -> Deck {
+fn linked_pane(edit: impl FnOnce(&mut Session)) -> Attached {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.hub.panes[0].kind = Kind::Claude;
-    let mut u = session_update(d.hub.panes[0].id, Status::Idle, Utc::now());
+    let mut u = session_update(d.ids()[0], Status::Idle, Utc::now());
     edit(&mut u.snapshot.sessions[0]);
-    d.hub.absorb(u);
-    d.apply_events();
+    d.hub.with(|h| {
+        h.panes[0].kind = Kind::Claude;
+        h.absorb(u);
+    });
+    d.settle();
     d
 }
 
@@ -316,7 +537,7 @@ fn context_badge_on_pane_title() {
     let mut d = linked_pane(|s| s.context_tokens = 190_000);
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("ctx 95%"), "{text}");
-    assert_eq!(d.hub.log.len(), 1, "and the log has the warning");
+    assert_eq!(d.remote.log.len(), 1, "and the log has the warning");
     let header = text.lines().next().unwrap_or_default();
     assert!(header.contains("! 1"), "the header counts it as unread: {header}");
 }
@@ -327,7 +548,7 @@ fn inspector_shows_tools_and_files() {
         s.tool_counts = [("Edit".to_string(), 3), ("Bash".to_string(), 1)].into();
         s.files_touched = [PathBuf::from("/work/api/src/a.rs")].into();
     });
-    d.mode = stalldeck::app::Mode::Inspect;
+    d.mode = Mode::Inspect;
     let text = screen(&mut d, 160, 45);
     let title = format!("1 claude · {}", project());
     for needle in [title.as_str(), "Edit", "███", "src/a.rs", "cache read", "peak"] {
@@ -342,13 +563,14 @@ fn inspector_shows_tools_and_files() {
 fn doing_now_shows_the_request() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.hub.panes[0].kind = Kind::Claude;
+    let id = d.ids()[0];
+    d.hub.with(|h| h.panes[0].kind = Kind::Claude);
     let what = Status::NeedsYou {
         what: "Bash: rm -rf build".into(),
         since: Utc::now(),
     };
-    d.hub.absorb(session_update(d.hub.panes[0].id, what, Utc::now()));
-    d.apply_events();
+    d.hub.with(|h| h.absorb(session_update(id, what, Utc::now())));
+    d.settle();
     let text = screen(&mut d, 120, 30);
     let card: String = text
         .lines()
@@ -361,11 +583,13 @@ fn doing_now_shows_the_request() {
 #[test]
 fn the_log_lists_alerts_newest_first() {
     let mut d = deck();
-    d.mode = stalldeck::app::Mode::Log { sel: 0 };
+    d.mode = Mode::Log { sel: 0 };
     assert!(screen(&mut d, 120, 30).contains("nothing yet"));
-    d.hub.alert(None, LogLevel::Info, "first".into(), "one".into());
-    d.hub.alert(None, LogLevel::Bad, "second".into(), "two".into());
-    d.apply_events();
+    d.hub.with(|h| {
+        h.alert(None, LogLevel::Info, "first".into(), "one".into());
+        h.alert(None, LogLevel::Bad, "second".into(), "two".into());
+    });
+    d.settle();
     let text = screen(&mut d, 80, 24);
     let row = |s: &str| {
         text.lines()
@@ -378,7 +602,7 @@ fn the_log_lists_alerts_newest_first() {
 #[test]
 fn the_new_pane_dialog_lists_the_completions() {
     let mut d = deck();
-    d.mode = stalldeck::app::Mode::NewDir {
+    d.mode = Mode::NewDir {
         kind: Kind::Shell,
         input: "/work/al".into(),
         cands: vec!["alpha".into(), "alps".into()],
@@ -395,7 +619,7 @@ fn the_new_pane_dialog_lists_the_completions() {
 fn the_new_pane_dialog_offers_recent_directories() {
     let mut d = deck();
     d.add_pane(Kind::Shell, Path::new("/")).unwrap();
-    d.mode = stalldeck::app::Mode::NewDir {
+    d.mode = Mode::NewDir {
         kind: Kind::Shell,
         input: "/x".into(),
         cands: vec![],
@@ -410,16 +634,11 @@ fn the_new_pane_dialog_offers_recent_directories() {
 }
 
 #[test]
-fn quitting_says_the_layout_is_kept() {
-    let mut d = deck();
-    d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    d.mode = stalldeck::app::Mode::ConfirmQuit;
-    assert!(!screen(&mut d, 80, 24).contains("layout is kept"));
+fn the_save_dialog_says_how_to_reopen() {
     let config = TempDir::new("layouts");
-    d.hub.layouts_dir = Some(config.path().join("layouts"));
-    let text = screen(&mut d, 80, 24);
-    assert!(text.contains("the layout is kept · reopen it with --last"), "{text}");
-    d.mode = stalldeck::app::Mode::SaveLayout { input: "work".into() };
+    let dir = config.path().join("layouts");
+    let mut d = Attached::to(Box::new(NullStats), |h| h.layouts_dir = Some(dir.clone()));
+    d.mode = Mode::SaveLayout { input: "work".into() };
     let text = screen(&mut d, 80, 24);
     assert!(
         text.contains("save layout") && text.contains("stalldeck -l work"),
@@ -428,51 +647,125 @@ fn quitting_says_the_layout_is_kept() {
 }
 
 #[test]
-fn scrollback_note_shows_lines_up() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; sleep 30";
+fn w_saves_the_layout_with_the_view() {
+    let config = TempDir::new("layouts");
+    let dir = config.path().join("layouts");
+    let mut d = Attached::to(Box::new(NullStats), |h| h.layouts_dir = Some(dir.clone()));
+    for _ in 0..3 {
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    }
+    screen(&mut d, 120, 30);
+    // Changed since the daemon was last told of it.
+    d.focus_index(1);
+    d.grid = true;
+    d.sidebar = false;
+    d.mode = Mode::SaveLayout { input: "work".into() };
+    d.types(KeyCode::Enter);
+    assert_eq!(d.current_flash(), Some("layout saved as work"));
+    let l = stalldeck::layout::load(&dir, "work").unwrap();
+    assert_eq!((l.panes.len(), l.focus, l.grid, l.sidebar), (3, 1, true, false));
+}
+
+#[test]
+fn a_pane_that_cannot_start_says_why() {
+    let mut d = deck();
+    let refused = d.add_pane(Kind::Shell, Path::new("no-such-folder")).unwrap_err();
+    assert!(refused.ends_with("is not a directory"), "{refused}");
+    assert!(screen(&mut d, 120, 30).contains("is not a directory"));
+    assert!(d.ids().is_empty());
+}
+
+#[test]
+fn r_restarts_an_exited_pane_in_its_place() {
+    let mut d = deck();
+    for _ in 0..2 {
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    }
+    d.focus_index(0);
+    let before = d.ids();
+    d.command(KeyCode::Char('r'));
+    assert_eq!(d.ids(), before, "one that runs is left alone");
+    d.hub.with(|h| h.panes[0].write(b"exit 3\r"));
+    exits(&mut d, 0);
+    d.command(KeyCode::Char('r'));
+    let after = d.ids();
+    assert!(after[0] != before[0] && after[1] == before[1], "{after:?}");
+    assert_eq!(d.focus, 0);
+    assert!(d.focused_pane().is_some_and(|p| !p.exited));
+}
+
+#[test]
+fn what_is_typed_and_pasted_reaches_the_program() {
+    let script = "stty raw -echo; printf 'ready '; head -c 4 | cat -v; sleep 30";
     let Some((_, args)) = common::script(script, None) else {
         return;
     };
     let mut d = deck();
-    d.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args).unwrap();
+    d.add_scripted(&args);
+    screen_once(&mut d, 120, 30, |_, text| text.contains("ready"));
+    let twice = Prefix(']').key();
+    d.on_key(twice);
+    d.on_key(twice);
+    d.on_paste("a\nb");
+    let text = screen_once(&mut d, 120, 30, |_, text| text.contains("ready ^]a^Mb"));
+    assert!(text.contains("ready ^]a^Mb"), "{text}");
+}
+
+#[test]
+fn scrollback_note_shows_lines_up() {
+    let script = "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i+1)); done; cat";
+    let Some((_, args)) = common::script(script, None) else {
+        return;
+    };
+    let mut d = deck();
+    d.add_scripted(&args);
     // The first frame sizes the pane; the history is read once the output has settled at it.
-    let end = std::time::Instant::now() + Duration::from_secs(15);
-    while !screen(&mut d, 120, 30).contains("line 199") {
-        assert!(std::time::Instant::now() < end, "the output never arrived");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let h = d.hub.panes[0].history();
+    let text = screen_once(&mut d, 120, 30, |_, text| text.contains("line 199"));
+    assert!(text.contains("line 199"), "the output never arrived: {text}");
+    let h = d.hub.with(|h| h.panes[0].screen().history());
     assert!(h > 100, "{h}");
-    d.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
-    d.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
-    d.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
-    let text = screen(&mut d, 120, 30);
-    assert!(text.contains(&format!("scrollback · {h} lines up")), "{text}");
+    let scrolled = |d: &mut Attached, code: Option<KeyCode>, lines: usize| -> String {
+        if let Some(code) = code {
+            d.types(code);
+        }
+        let note = format!("scrollback · {lines} lines up");
+        let there = |text: &str| match lines {
+            0 => !text.contains("scrollback"),
+            _ => text.contains(&note),
+        };
+        let text = screen_once(d, 120, 30, |_, text| there(text));
+        assert!(there(&text), "{lines} lines up after {code:?}: {text}");
+        text
+    };
+    d.command(KeyCode::Char('['));
+    let text = scrolled(&mut d, Some(KeyCode::Char('g')), h);
     assert!(text.contains("line 0 "), "the oldest row is on top: {text}");
+    // No further than the history.
+    d.types(KeyCode::Char('k'));
+    d.types(KeyCode::PageUp);
+    scrolled(&mut d, Some(KeyCode::Char('j')), h - 1);
+    scrolled(&mut d, Some(KeyCode::Char('G')), 0);
+    // A page is the pane's own rows but one.
+    scrolled(&mut d, Some(KeyCode::PageUp), 25);
+    scrolled(&mut d, Some(KeyCode::Esc), 0);
+    assert_eq!(d.mode, Mode::Normal);
+    d.scroll_pane(0, true);
+    scrolled(&mut d, None, 3);
+    scrolled(&mut d, Some(KeyCode::Char('x')), 0);
 }
 
 /// A deck on `NullStats`, as on a system without stalltop or without a process table.
-fn deck_without_process_data() -> Deck {
-    let wake = Arc::new(Wake::default());
-    let opts = Options {
-        home: Some(PathBuf::from("/nonexistent")),
-        desktop: false,
-        interval: Duration::from_secs(3600),
-        limits_dir: None,
-    };
-    let stats = start_with(Box::new(NullStats), opts, wake.clone());
-    Deck::new(Prefix(']'), stats, wake, std::env::temp_dir())
+fn deck_without_process_data() -> Attached {
+    Attached::to(Box::new(NullStats), |_| {})
 }
 
-/// Draws `deck` until `ready` holds for the screen, for up to 15 seconds: the user's
+/// Draws `d` until `ready` holds for the screen, for up to 15 seconds: the user's
 /// interactive `$SHELL` can take that long to start on a loaded machine.
-fn screen_once(deck: &mut Deck, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> bool) -> String {
-    let end = std::time::Instant::now() + Duration::from_secs(15);
+fn screen_once(d: &mut Attached, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> bool) -> String {
+    let end = Instant::now() + SOON;
     loop {
-        deck.poll_stats();
-        let text = screen(deck, w, h);
-        if ready(deck, &text) || std::time::Instant::now() >= end {
+        let text = screen(d, w, h);
+        if ready(d, &text) || Instant::now() >= end {
             return text;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -482,15 +775,15 @@ fn screen_once(deck: &mut Deck, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> b
 #[test]
 fn without_process_data_the_sidebar_says_so() {
     let mut d = deck_without_process_data();
-    assert!(!d.hub.has_process_data());
+    assert!(!d.remote.process_data);
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let sidebar = |text: &str| -> String {
         text.lines()
             .map(|l| l.chars().take(32).collect::<String>() + "\n")
             .collect()
     };
-    let text = screen_once(&mut d, 120, 30, |d, _| d.hub.update.is_some());
-    assert!(d.hub.update.is_some(), "NullStats still sends its empty polls");
+    let text = screen_once(&mut d, 120, 30, |d, _| d.remote.update.is_some());
+    assert!(d.remote.update.is_some(), "NullStats still sends its empty polls");
     let side = sidebar(&text);
     assert!(side.contains("no process data on this system"), "{text}");
     assert!(side.contains("1 shell") && side.contains("running"), "{side}");
@@ -500,19 +793,16 @@ fn without_process_data_the_sidebar_says_so() {
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     let pane = frames.panes[0].1;
     let size = format!("{} {}", pane.height - 2, pane.width - 2);
-    d.hub.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r");
-    // `exited` can be seen before the exit code is reaped: wait for the code, then draw.
-    let end = std::time::Instant::now() + Duration::from_secs(15);
-    while d.hub.panes[0].exit_code().is_none() && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let text = screen_once(&mut d, 120, 30, |d, _| d.hub.panes[0].exited());
+    d.hub
+        .with(|h| h.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r"));
+    exits(&mut d, 0);
+    let text = screen(&mut d, 120, 30);
     let side = sidebar(&text);
     assert!(text.contains(&size), "the pane has the size of its rect: {text}");
     assert!(side.contains("exited (code 3)"), "{side}");
     assert!(side.contains("degraded-title"), "the card shows the title: {side}");
     assert!(side.contains("no process data on this system"), "{side}");
-    d.mode = stalldeck::app::Mode::Inspect;
+    d.mode = Mode::Inspect;
     let text = screen(&mut d, 160, 45);
     assert!(text.contains("cwd") && text.contains("exited, code 3"), "{text}");
 }
@@ -533,16 +823,8 @@ impl StatsSource for Linked {
 
 /// A deck on `Linked` whose panes are plain shells labelled as `kinds`: a test never starts a
 /// real agent.
-fn labelled_deck(kinds: &[Kind]) -> Deck {
-    let wake = Arc::new(Wake::default());
-    let opts = Options {
-        home: Some(PathBuf::from("/nonexistent")),
-        desktop: false,
-        interval: Duration::from_secs(3600),
-        limits_dir: None,
-    };
-    let stats = start_with(Box::new(Linked), opts, wake.clone());
-    let mut d = Deck::new(Prefix(']'), stats, wake.clone(), std::env::temp_dir());
+fn labelled_deck(kinds: &[Kind]) -> Attached {
+    let mut d = Attached::to(Box::new(Linked), |_| {});
     for &kind in kinds {
         add_labelled(&mut d, kind);
     }
@@ -550,8 +832,8 @@ fn labelled_deck(kinds: &[Kind]) -> Deck {
 }
 
 /// One more pane running the test shell, labelled as `kind`.
-fn add_labelled(d: &mut Deck, kind: Kind) {
-    let id = 10_000 + d.hub.panes.len() as u64;
+fn add_labelled(d: &mut Attached, kind: Kind) {
+    let id = 10_000 + d.ids().len() as u64;
     let pane = Pane::spawn_command(
         id,
         kind,
@@ -564,21 +846,8 @@ fn add_labelled(d: &mut Deck, kind: Kind) {
         Arc::default(),
     )
     .expect("the test shell starts");
-    d.hub.panes.push(pane);
-}
-
-/// Kills every pane's shell and waits until each has been reaped.
-fn stop(mut d: Deck) {
-    for p in &mut d.hub.panes {
-        p.kill();
-    }
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    for p in &mut d.hub.panes {
-        while p.exit_code().is_none() {
-            assert!(std::time::Instant::now() < end, "a test shell was not reaped");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    d.hub.with(|h| h.panes.push(pane));
+    d.settle();
 }
 
 fn frames(d: &Deck, w: u16, h: u16) -> ui::Frames {
@@ -604,7 +873,6 @@ fn dock_sits_at_the_bottom_of_the_sidebar() {
     assert!(dock.y >= cards_end(&f), "{dock:?} under {:?}", f.cards);
     // The dock is blank for now; drawing the frame must still work.
     let _ = screen(&mut d, 120, 30);
-    stop(d);
 
     // With the note on the last row, the dock sits just above it.
     let mut d = deck_without_process_data();
@@ -612,7 +880,6 @@ fn dock_sits_at_the_bottom_of_the_sidebar() {
     let f = frames(&d, 120, 30);
     let (dock, note) = (f.dock.expect("dock"), f.note.expect("note"));
     assert_eq!(dock.y + dock.height, note.y);
-    stop(d);
 }
 
 #[test]
@@ -626,7 +893,6 @@ fn dock_degrades_with_the_free_rows() {
         assert_eq!(dock.height, height, "sidebar of {sidebar} rows");
         assert!(dock.y >= cards_end(&f), "sidebar of {sidebar} rows");
     }
-    stop(d);
 }
 
 #[test]
@@ -636,7 +902,6 @@ fn dock_is_hidden_without_free_rows() {
     assert_eq!(f.cards.len(), 3);
     assert!(f.cards.iter().all(|c| !c.2), "the cards fill 21 rows in full");
     assert_eq!(f.dock, None);
-    stop(d);
 }
 
 #[test]
@@ -647,7 +912,6 @@ fn dock_is_hidden_when_the_cards_overflow() {
     assert_eq!(f.cards.len(), 4);
     assert_eq!(f.dock, None);
     assert!(screen(&mut d, 120, 16).contains("+1 more"));
-    stop(d);
 }
 
 #[test]
@@ -659,14 +923,12 @@ fn dock_is_hidden_without_a_sidebar() {
     assert_eq!(f.dock, None, "below 84 columns");
     d.sidebar = false;
     assert_eq!(frames(&d, 120, 30).dock, None, "toggled off");
-    stop(d);
 }
 
 #[test]
 fn dock_is_hidden_with_only_shell_panes() {
     let d = labelled_deck(&[Kind::Shell, Kind::Shell]);
     assert_eq!(frames(&d, 120, 30).dock, None);
-    stop(d);
     let d = labelled_deck(&[]);
     assert_eq!(frames(&d, 120, 30).dock, None, "nor with no pane at all");
 }
@@ -687,7 +949,6 @@ fn a_click_in_the_dock_does_nothing() {
         Some(1),
         "cards still focus"
     );
-    stop(d);
 }
 
 #[test]
@@ -702,7 +963,6 @@ fn the_dock_follows_the_cards_compact_switch() {
     let f = frames(&d, 120, 24);
     assert!(f.cards.iter().all(|c| c.2));
     assert_eq!(f.dock.map(|r| r.height), Some(6));
-    stop(d);
 }
 
 #[test]
@@ -719,7 +979,6 @@ fn a_tiny_sidebar_has_no_dock() {
         let _ = screen(&mut d, 120, h);
     }
     assert!(seen.contains(&5) && seen.contains(&1), "{seen:?}");
-    stop(d);
 }
 
 /// A Tuesday, 08:00 UTC: the dock's tests draw at this instant, in `zone()`.
@@ -770,18 +1029,13 @@ fn example_readings() -> Vec<Reading> {
     ]
 }
 
-/// A deck of `kinds` whose last poll brought `limits`.
-fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Deck {
+/// A deck of `kinds` that was told of `limits` 40 minutes before `dock_now()`. The daemon goes by its own
+/// clock, so for these tests the figures are worked out here as it does it.
+fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Attached {
     let mut d = labelled_deck(kinds);
-    d.hub.update = Some(Update {
-        snapshot: Snapshot {
-            at: dock_now(),
-            sessions: vec![],
-        },
-        links: HashMap::new(),
-        alerts: vec![],
-        limits,
-    });
+    let mut present: Vec<Agent> = kinds.iter().filter_map(|k| k.agent()).collect();
+    present.sort();
+    d.remote.limits = stalldeck::limits::view(&limits, &present, dock_now() - mins(40));
     d
 }
 
@@ -797,6 +1051,21 @@ fn dock_text(d: &mut Deck, w: u16, h: u16) -> String {
             row.trim_end().to_string() + "\n"
         })
         .collect()
+}
+
+#[test]
+fn the_dock_shows_what_the_daemons_poll_found() {
+    let mut d = labelled_deck(&[Kind::Claude]);
+    let now = Utc::now();
+    let resets = Some(now + mins(100));
+    let used = Reading::new(Agent::Claude, Window::FiveHour, 62.0, resets, Source::StatusLine, now);
+    d.hub.with(|h| {
+        let update = h.update.as_mut().expect("the first poll");
+        update.limits = used.into_iter().collect();
+    });
+    d.settle();
+    let text = screen(&mut d, 120, 30);
+    assert!(text.contains("claude  5h") && text.contains("62%"), "{text}");
 }
 
 #[test]
@@ -817,7 +1086,6 @@ fn dock_full_form_shows_both_windows() {
             assert!(lines[line].contains(word), "{word:?} on row {line}: {text}");
         }
     }
-    stop(d);
 }
 
 #[test]
@@ -829,7 +1097,6 @@ fn dock_says_no_data_when_nothing_is_known() {
     assert!(lines[1].contains("claude") && lines[1].contains("no data"), "{text}");
     assert!(lines[2].trim().is_empty(), "claude's second row stays empty: {text}");
     assert!(lines[3].contains("gemini") && lines[3].contains("no data"), "{text}");
-    stop(d);
 }
 
 #[test]
@@ -848,7 +1115,6 @@ fn a_missing_window_shows_a_dash() {
     assert!(lines[1].contains("5h –"), "{text}");
     assert!(lines[2].contains("wk") && lines[2].contains("41%"), "{text}");
     assert!(!text.contains("no data"), "{text}");
-    stop(d);
 }
 
 #[test]
@@ -884,7 +1150,6 @@ fn a_quota_hit_replaces_the_first_row() {
         lines[2].contains("wk") && lines[2].contains("3%"),
         "the log's weekly row stays: {text}"
     );
-    stop(d);
 }
 
 #[test]
@@ -911,7 +1176,6 @@ fn a_stale_figure_shows_its_age() {
     let text = dock_text(&mut d, 120, 30);
     assert!(text.contains("14m ago"), "{text}");
     assert!(text.contains("62%") && text.contains("41%"), "{text}");
-    stop(d);
 
     let fresh = vec![reading(
         Agent::Claude,
@@ -923,7 +1187,6 @@ fn a_stale_figure_shows_its_age() {
     )];
     let mut d = deck_with_limits(&[Kind::Claude], fresh);
     assert!(!dock_text(&mut d, 120, 30).contains("ago"));
-    stop(d);
 }
 
 #[test]
@@ -932,7 +1195,6 @@ fn reported_figures_are_not_labelled_est() {
     let text = dock_text(&mut d, 120, 30);
     assert!(text.contains("62%"), "{text}");
     assert!(!text.contains("est"), "{text}");
-    stop(d);
 }
 
 #[test]
@@ -959,7 +1221,6 @@ fn expired_readings_are_not_drawn() {
     let text = dock_text(&mut d, 120, 30);
     assert!(!text.contains("62%") && !text.contains("41%"), "{text}");
     assert!(text.contains("no data"), "{text}");
-    stop(d);
 }
 
 #[test]
@@ -972,7 +1233,6 @@ fn dock_per_agent_form_shows_the_most_used_window() {
     assert!(lines[0].contains("claude  5h 62% 1h40m"), "{text}");
     assert!(lines[1].contains("codex   5h 12% 3h05m"), "{text}");
     assert!(lines[2].contains("gemini  limit reached · 2h07m"), "{text}");
-    stop(d);
 }
 
 #[test]
@@ -982,10 +1242,8 @@ fn dock_one_line_form_shows_the_highest_of_each() {
     let text = dock_text(&mut d, 120, 24);
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("cl 62% · cx 12% · ge !"), "{text}");
-    stop(d);
 
     let mut d = deck_with_limits(&THREE, vec![]);
     let text = dock_text(&mut d, 120, 24);
     assert!(text.contains("cl – · cx – · ge –"), "{text}");
-    stop(d);
 }

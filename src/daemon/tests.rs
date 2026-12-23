@@ -1435,6 +1435,26 @@ fn a_client_that_leaves_keeps_the_panes() {
 
 // Requests.
 
+/// The error of a program that cannot start names the `PATH` it was looked for on, which can hold anything.
+#[test]
+fn a_refusal_is_plain_text_of_a_limited_length() {
+    let daemon = start(quiet(), SOON, |hub| hub.program = Some("no-such-program".into()));
+    let mut client = TestClient::attach(&daemon);
+    let refused = client
+        .ask(Request::NewPane {
+            kind: WireKind::Shell,
+            cwd: temp(),
+            name: None,
+            args: vec![],
+            env: vec![("PATH".into(), format!("/nowhere\u{1b}[2J/{}", "x".repeat(5000)))],
+            size: SIZE,
+        })
+        .unwrap_err();
+    assert!(refused.starts_with("cannot start `no-such-program`"), "{refused:?}");
+    assert!(!refused.contains(char::is_control), "{refused:?}");
+    assert!(refused.chars().count() <= 2000, "{}", refused.len());
+}
+
 #[test]
 fn messages_are_validated() {
     let dir = TempDir::new("validated");

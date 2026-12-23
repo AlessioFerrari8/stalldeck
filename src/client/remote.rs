@@ -7,7 +7,7 @@
 use super::{End, Incoming};
 use crate::frame::{Frame, Row};
 use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View, plain};
-use crate::limits::LimitsView;
+use crate::limits::{AgentLimits, LimitsView, Shown};
 use crate::model::{PaneState, Session, Snapshot, Status};
 use crate::proto::{
     ClientMsg, DaemonMsg, DaemonOpts, FrameMsg, PRE_WELCOME_MAX, PaneId, PaneMeta, ReplyBody, Request, StatsView,
@@ -222,6 +222,26 @@ impl Remote {
             self.log.pop_front();
         }
         self.log.push_back(entry);
+    }
+
+    /// The log entry `sel` places from the newest, as the log dialog lists them.
+    pub fn log_entry(&self, sel: usize) -> Option<&LogEntry> {
+        self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
+    }
+
+    /// The figures of the limits dock at `now`: without those of a window that has ended since the daemon
+    /// sent them. It sends new ones only when it looks at them again.
+    pub fn limits_at(&self, now: DateTime<Utc>) -> LimitsView {
+        let holds = |shown: Option<Shown>| shown.filter(|s| s.resets_at.is_none_or(|at| at > now));
+        let agent = |a: &AgentLimits| AgentLimits {
+            agent: a.agent,
+            five_hour: holds(a.five_hour),
+            weekly: holds(a.weekly),
+            quota: holds(a.quota),
+        };
+        LimitsView {
+            agents: self.limits.agents.iter().map(agent).collect(),
+        }
     }
 
     /// The session that pane `pane` is linked to, as of the last poll.

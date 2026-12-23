@@ -1,7 +1,7 @@
 //! What differs between systems, so that nothing else in the crate has to know which one it
 //! runs on.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 #[cfg(unix)]
 mod unix;
@@ -26,21 +26,52 @@ const ENV_VALUE_MAX: usize = 64 << 10;
 /// [`env_allowed`], within the limits, and with a value that can be given to a program. The client
 /// asks this of its own, and the daemon asks it again of what it is sent.
 pub fn allowed_env(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
-    let fits = |value: &str| value.len() <= ENV_VALUE_MAX && !value.contains('\0');
     let allowed = vars
         .into_iter()
-        .filter(|(name, value)| env_allowed(name) && fits(value));
+        .filter(|(name, value)| env_allowed(name) && env_value_fits(value));
     allowed.take(ENV_VARS_MAX).collect()
 }
 
-/// The variables of this process that a client sends with every request that starts panes. One that
-/// is not UTF-8 is left out, since a message cannot carry it.
-pub fn client_env() -> Vec<(String, String)> {
+/// The variables of this process that a client sends with every request that starts panes, and the names of
+/// those that are on the list and cannot be sent: a message carries UTF-8 only, and no value over the
+/// limit. They will be missing in the panes, which the user is to be told.
+///
+/// Of `PATH` only the folders that cannot be sent are left out: without it no agent would be found.
+pub fn client_env() -> (Vec<(String, String)>, Vec<String>) {
     sendable(std::env::vars_os())
 }
 
-fn sendable(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
-    allowed_env(vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))))
+fn sendable(vars: impl Iterator<Item = (OsString, OsString)>) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut sent, mut left_out) = (Vec::new(), Vec::new());
+    for (name, value) in vars {
+        let Some(name) = name.into_string().ok().filter(|name| env_allowed(name)) else {
+            continue;
+        };
+        let value = match value.into_string() {
+            Err(path) if name.eq_ignore_ascii_case("PATH") => utf8_folders(&path),
+            value => value.ok(),
+        };
+        match value.filter(|value| env_value_fits(value)) {
+            Some(value) => sent.push((name, value)),
+            None => left_out.push(name),
+        }
+    }
+    (allowed_env(sent), left_out)
+}
+
+/// The value of a `PATH` without the folders whose name is not UTF-8. `None` when no other is in it.
+fn utf8_folders(path: &OsStr) -> Option<String> {
+    let folders: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| dir.to_str().is_some())
+        .collect();
+    if folders.is_empty() {
+        return None;
+    }
+    std::env::join_paths(folders).ok()?.into_string().ok()
+}
+
+fn env_value_fits(value: &str) -> bool {
+    value.len() <= ENV_VALUE_MAX && !value.contains('\0')
 }
 
 /// Whether a daemon can listen at `path` as far as its length goes: an error that names the
@@ -577,16 +608,38 @@ mod tests {
         let vars = [
             ("PATH".into(), "/client/bin".into()),
             ("VIRTUAL_ENV".into(), broken.clone()),
-            (broken, "x".into()),
-            ("HOME".into(), "/h".into()),
+            ("LANG".into(), "C.UTF-8".into()),
+            (broken.clone(), "x".into()),
+            ("HOME".into(), broken),
+            ("DISPLAY".into(), "x".repeat((64 << 10) + 1).into()),
         ];
-        let sent = sendable(vars.into_iter());
-        assert_eq!(sent, [("PATH".to_string(), "/client/bin".to_string())]);
+        let (sent, left_out) = sendable(vars.into_iter());
+        let var = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(sent, [var("PATH", "/client/bin"), var("LANG", "C.UTF-8")]);
+        assert_eq!(
+            left_out,
+            ["VIRTUAL_ENV", "DISPLAY"],
+            "what is not on the list is no loss"
+        );
         // The variables of the tests' own process, of which it has this one everywhere.
-        let own = client_env();
+        let (own, _) = client_env();
         assert!(own.iter().all(|(name, _)| env_allowed(name)), "{own:?}");
         let path = own.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
         assert_eq!(path.map(|(_, value)| value.into()), process_env("PATH"));
+    }
+
+    #[test]
+    fn a_path_is_sent_without_the_folders_that_cannot_be() {
+        let broken = testing::path_not_utf8();
+        let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
+        let (a, b) = (std::path::Path::new("/a"), std::path::Path::new("/b"));
+        let (sent, left_out) = sendable([("PATH".into(), path(&[a, &broken, b]))].into_iter());
+        let kept = path(&[a, b]).into_string().unwrap();
+        assert_eq!(sent, [("PATH".to_string(), kept)]);
+        assert!(left_out.is_empty());
+        let (sent, left_out) = sendable([("PATH".into(), path(&[&broken]))].into_iter());
+        assert!(sent.is_empty());
+        assert_eq!(left_out, ["PATH"]);
     }
 
     #[test]

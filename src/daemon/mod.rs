@@ -196,6 +196,19 @@ impl Daemon {
         self.wait();
     }
 
+    /// Does `step` with the Hub and has every client be told what came of it, also of what the daemon
+    /// itself would only notice later or never change. For the tests of the client, which have no other
+    /// way to a state that they want to see drawn.
+    #[doc(hidden)]
+    pub fn change<T>(&self, step: impl FnOnce(&mut Hub) -> T) -> T {
+        self.shared.with_hub(|hub, audience| {
+            let out = step(hub);
+            audience.refresh(hub);
+            audience.refresh_stats(hub);
+            out
+        })
+    }
+
     /// Waits until the daemon has ended, which [`Daemon::shutdown`] or a client's request begins.
     pub fn wait(&self) {
         self.shared.end.wait(0, None);

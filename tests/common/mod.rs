@@ -5,6 +5,7 @@
 //! What the integration tests need from the system. The library's own is
 //! `platform::testing`, which only its unit tests can see.
 
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use stalldeck::client::{Effect, End, Incoming, Link, Opened, Remote};
 use stalldeck::frame::Row;
 use stalldeck::proto::{
@@ -12,12 +13,13 @@ use stalldeck::proto::{
 };
 use stalldeck::runtime::SOCKET;
 use stalldeck::transport::Conn;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub fn shell() -> &'static str {
@@ -139,6 +141,18 @@ pub struct Scene {
     base: TempDir,
 }
 
+/// What the user of a test may have set and the binary would mind.
+const UNSET: [&str; 8] = [
+    "STALLDECK_CLAUDE_TAP",
+    "STALLDECK_LIMITS_DIR",
+    "STALLDECK_THEME",
+    "CLAUDE_CONFIG_DIR",
+    "COLORTERM",
+    "ENV",
+    "NO_COLOR",
+    "VIRTUAL_ENV",
+];
+
 /// What a run of the binary came to.
 #[derive(Debug)]
 pub struct Ran {
@@ -176,17 +190,53 @@ impl Scene {
     /// The binary, to be run with `args`.
     pub fn stalldeck(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_stalldeck"));
-        cmd.args(args)
-            .env("STALLDECK_SOCKET", self.socket())
-            .env("XDG_CONFIG_HOME", self.path("config"))
-            .env("XDG_STATE_HOME", self.path("state"))
-            .env("XDG_RUNTIME_DIR", self.path("run"))
-            .env("HOME", self.path("home"))
-            .env("SHELL", shell())
-            .env_remove("STALLDECK_LIMITS_DIR")
-            .env_remove("ENV")
-            .stdin(Stdio::null());
+        cmd.args(args).envs(self.env()).stdin(Stdio::null());
+        for name in UNSET {
+            cmd.env_remove(name);
+        }
         cmd
+    }
+
+    fn env(&self) -> [(&'static str, PathBuf); 6] {
+        [
+            ("STALLDECK_SOCKET", self.socket().to_path_buf()),
+            ("XDG_CONFIG_HOME", self.path("config")),
+            ("XDG_STATE_HOME", self.path("state")),
+            ("XDG_RUNTIME_DIR", self.path("run")),
+            ("HOME", self.path("home")),
+            ("SHELL", shell().into()),
+        ]
+    }
+
+    /// The deck, to be started with [`Scene::on_a_terminal`]. It reads an empty home, and it and the daemon
+    /// it starts notify nobody.
+    pub fn deck(&self, args: &[&str]) -> CommandBuilder {
+        self.deck_at_home(&self.path("home"), args)
+    }
+
+    /// As [`Scene::deck`], reading the agents' data in `home`.
+    pub fn deck_at_home(&self, home: &Path, args: &[&str]) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_stalldeck"));
+        cmd.args(["--no-notify", "--no-bell", "--home"]);
+        cmd.arg(home);
+        cmd.args(args);
+        cmd.cwd(self.base.path());
+        for (name, value) in self.env() {
+            cmd.env(name, value);
+        }
+        cmd.env("TERM", "xterm-256color");
+        for name in UNSET {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    /// Runs `cmd` on a terminal of its own, and returns when it has drawn its first frame.
+    pub fn on_a_terminal(&self, cmd: CommandBuilder) -> OnTerminal {
+        let deck = OnTerminal::start(cmd);
+        // The last row, which a frame ends with: the focused pane may have ended by then.
+        wait_for("the first frame", || deck.shows("NORMAL") || deck.shows("EXITED"));
+        deck
     }
 
     /// The daemon as a client would start it, which reads an empty home and notifies nobody.
@@ -272,6 +322,131 @@ impl Drop for Guard<'_> {
             self.scene.output(cmd, "");
         }
     }
+}
+
+/// The real client on a terminal, which is closed and the client killed when this goes. What it printed is
+/// read all the time, or it would stand still on a full terminal.
+pub struct OnTerminal {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    keys: Option<Box<dyn Write + Send>>,
+    printed: Arc<Mutex<Vec<u8>>>,
+    closing: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+const SIZE: PtySize = PtySize {
+    rows: 30,
+    cols: 100,
+    pixel_width: 0,
+    pixel_height: 0,
+};
+
+impl OnTerminal {
+    pub fn start(cmd: CommandBuilder) -> OnTerminal {
+        let pty = native_pty_system().openpty(SIZE).unwrap();
+        let child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let (printed, closing) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let mut output = pty.master.try_clone_reader().unwrap();
+        let (sink, over) = (printed.clone(), closing.clone());
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = output.read(&mut buf) {
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        OnTerminal {
+            child,
+            keys: Some(pty.master.take_writer().unwrap()),
+            master: Some(pty.master),
+            printed,
+            closing,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.process_id().unwrap()
+    }
+
+    pub fn printed(&self) -> Vec<u8> {
+        self.printed.lock().unwrap().clone()
+    }
+
+    /// Whether `text` was printed in one piece. Only what is new on the screen is printed, so it is best a
+    /// word that stands nowhere else.
+    pub fn shows(&self, text: &str) -> bool {
+        has(&self.printed.lock().unwrap(), text.as_bytes())
+    }
+
+    pub fn types(&mut self, text: &str) {
+        self.keys.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let size = PtySize { rows, cols, ..SIZE };
+        self.master.as_ref().unwrap().resize(size).unwrap();
+    }
+
+    /// Closes the terminal under the client, as a window that is closed.
+    pub fn close(&mut self) {
+        // It hangs up when nobody has it open any more, the reader included, which waits for output: a
+        // new size has the client draw.
+        self.closing.store(true, Ordering::Relaxed);
+        self.resize(20, 70);
+        self.reader.take().unwrap().join().unwrap();
+        self.keys = None;
+        self.master = None;
+    }
+
+    /// Waits until the client has ended by itself and all it printed is read. The exit code.
+    pub fn ends(&mut self) -> u32 {
+        let mut code = None;
+        wait_for("the client to end", || {
+            code = self.child.try_wait().unwrap();
+            code.is_some()
+        });
+        if let Some(reader) = self.reader.take() {
+            wait_for("the end of the output", || reader.is_finished());
+        }
+        code.unwrap().exit_code()
+    }
+}
+
+impl Drop for OnTerminal {
+    fn drop(&mut self) {
+        if self.child.try_wait().is_ok_and(|ended| ended.is_none()) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Whether there is a process `pid`, one that has ended and that nobody has asked about not included.
+#[cfg(unix)]
+pub fn is_alive(pid: u32) -> bool {
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&ps.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+/// Makes `path` a program for this user: a shell script with this `body`.
+#[cfg(unix)]
+pub fn write_program(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    let made = Command::new("chmod").arg("755").arg(path).status().unwrap();
+    assert!(made.success());
 }
 
 /// A daemon that is a child of the test and is ended with it.

@@ -27,7 +27,7 @@ takes you to it.**
 - **Inspector.** `Ctrl-]` `i` opens everything stalltop knows about the focused agent: tokens
   by kind, its tools as bars, the files it wrote, its latest events and an hour of activity.
 - **Tokens and cost** per agent and for the whole deck, closed panes included: `Ctrl-]` `$`
-  lists every session of the run, and the deck prints that list when it ends.
+  lists every session of the run, and with `--summary` the deck prints that list when you leave it.
 - **Restart and resume.** When an agent exits, `Ctrl-]` `r` starts it again in the same slot
   and directory; `Ctrl-]` `R` resumes the session it had (`claude --resume`, `codex resume`,
   `gemini --resume latest`).
@@ -102,7 +102,7 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 | `!` | alert log, newest first: `↑` `↓` to choose (the choice stays put when a new alert arrives), `Enter` focuses the pane it was about, `Esc` closes |
 | `i` | inspect the focused pane: session, tokens by kind, tools, files written, recent events, the last hour of activity (any key closes) |
 | `?` | help |
-| `q` | quit (asks first while anything is still running) |
+| `q` / `d` | detach: leaves the deck and lets every pane go on running; `stalldeck` brings it back, `stalldeck kill-server` ends it all |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
 
 The mouse works too: a click on a tab, a pane or a card focuses it, the wheel scrolls the
@@ -115,11 +115,11 @@ the tabs do not fit, they lose the project, then the status, then the last tabs 
 `+N`; the focused one always stays. The footer starts with the mode (`NORMAL`, `PREFIX`,
 `SCROLL`, `ZOOM`, and `EXITED` while the focused program has ended) and shows the keys of
 that mode, dropping the least useful ones on a narrow terminal. While a dialog is open it
-names the dialog (`LOG`, `QUIT`, `NEW PANE`, ...) and lists the dialog's own keys instead.
+names the dialog (`LOG`, `RENAME`, `NEW PANE`, ...) and lists the dialog's own keys instead.
 
 The deck keeps a ledger of every agent session it has linked to a pane, with its latest
-tokens and cost, and it survives closing the pane; the header totals it. When the deck ends
-(`q`, or a signal), it prints the ledger on the normal screen:
+tokens and cost, and it survives closing the pane; the header totals it. With `--summary` the
+ledger is printed on the normal screen when you leave the deck:
 
 ```
 stalldeck · cost by session (API-equivalent)
@@ -141,6 +141,7 @@ stalldeck · cost by session (API-equivalent)
 | `--color <depth>` | `truecolor`, `256` or `16`; detected from `$COLORTERM` and `$TERM` when left out |
 | `-l`, `--layout <name>` | open the panes of a saved layout; the `SPEC`s, if any, open after them |
 | `--last` | open the panes the deck had when it last ended |
+| `--summary` | print what each session cost on leaving the deck |
 | `--resume` | with `-l` or `--last` only: ask each agent to continue the session it had |
 
 `NO_COLOR` (set and not empty) forces `mono`: no colour but one grey for faint text; the
@@ -155,8 +156,8 @@ panes get the whole width (the tabs and the footer still show who needs you).
 A layout is the deck's panes (kind, absolute directory, name, the id of the agent's last session), the
 focused one, and the view (grid, sidebar). They live in `$XDG_CONFIG_HOME/stalldeck/layouts`
 (`~/.config/stalldeck/layouts` without it), one `<name>.json` each. `Ctrl-]` `w` saves one;
-every time the deck ends with panes open (`q`, or a signal) it writes `last.json`, which
-`--last` opens. The quit dialog says so.
+what is open is also kept in `last.json`, which `--last` opens. Both open only while no
+pane is.
 
 ```sh
 stalldeck --last                    # what was open last time, every agent starting afresh
@@ -217,8 +218,8 @@ When several sources know the same window the newest window wins, and a screen m
 raises a reported figure or fills a gap; see "Limits" in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**`STALLDECK_CLAUDE_TAP`** (set in the environment of the `stalldeck` that starts the pane;
-case does not matter):
+**`STALLDECK_CLAUDE_TAP`** (set in the environment of the first `stalldeck`, the one that
+starts the daemon; case does not matter):
 
 | Value | Effect |
 |---|---|

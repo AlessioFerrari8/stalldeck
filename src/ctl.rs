@@ -16,15 +16,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a daemon is given to answer.
-const ANSWER: Duration = Duration::from_secs(5);
+pub const ANSWER: Duration = Duration::from_secs(5);
 /// How long it is given to end: it waits for its clients, its threads and its programs, each with a
 /// limit, and all of them together take less.
-const END: Duration = Duration::from_secs(10);
+pub const END: Duration = Duration::from_secs(10);
 /// The longest answer to a question that is read, in bytes.
 const TYPED_MAX: u64 = 1024;
 
-/// No pane is shown on this terminal, so its colours do not matter.
-const TERM: TermCaps = TermCaps {
+/// A terminal that shows no pane, so that its colours do not matter.
+pub const TERM: TermCaps = TermCaps {
     depth: Depth::Mono,
     ink: (255, 255, 255),
     background: (0, 0, 0),
@@ -194,7 +194,7 @@ fn end(place: &Place, mut link: Link, mut remote: Remote, limit: Duration, out: 
 
 /// Who is where a daemon was that is gone.
 #[derive(Debug, PartialEq, Eq)]
-enum Now {
+pub(crate) enum Now {
     Nobody,
     AnotherDaemon,
 }
@@ -203,7 +203,7 @@ enum Now {
 /// its lock to the last. Another one may be there to take it first, and shows by a socket of its own: it
 /// makes that with the lock held. This is seen without connecting, which can still get to the one that
 /// ends, or would make this command the first client of the other, which ends when that leaves.
-fn wait_until_gone(place: &Place, socket: Option<SocketId>, limit: Duration) -> Result<Now> {
+pub(crate) fn wait_until_gone(place: &Place, socket: Option<SocketId>, limit: Duration) -> Result<Now> {
     let until = Instant::now() + limit;
     loop {
         if runtime::lock(&place.pid_file(), Duration::ZERO)?.is_some() {

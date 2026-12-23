@@ -5,12 +5,15 @@
 //! deck has to react to. So all that is drawn can be tested without a socket, and all that can go wrong
 //! with one without a screen.
 
+mod attach;
 mod link;
 mod remote;
 
 #[cfg(test)]
 mod tests;
 
+pub use attach::attach;
+pub(crate) use link::AHEAD;
 pub use link::{Link, Opened, no_answer};
 pub use remote::{Effect, Picture, Remote, RemotePane};
 

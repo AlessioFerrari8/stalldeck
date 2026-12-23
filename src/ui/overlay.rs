@@ -1,5 +1,5 @@
-//! Dialogs on top of the panes: new pane, rename, costs, the alert log, the inspector, quit,
-//! help, and the empty state.
+//! Dialogs on top of the panes: new pane, rename, costs, the alert log, the inspector, help, and the
+//! empty state.
 
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
@@ -194,18 +194,19 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Rename { input } => {
-            let Some(pane) = deck.hub.panes.get(deck.focus) else {
-                return;
+            let (accent, about, title) = match deck.renamed() {
+                Some((i, pane)) => {
+                    let project = crate::model::project_name(&pane.cwd);
+                    let about = format!("empty shows the project, {project}");
+                    (theme::accent(pane.kind), about, format!("rename {}", i + 1))
+                }
+                // Closed by another client while the name is typed, which must not go to a program instead.
+                None => (t.surface_hi, "that pane is closed".into(), "rename".into()),
             };
-            let accent = theme::accent(pane.kind);
-            let project = crate::model::project_name(&pane.cwd);
             let w = 44.min(area.width.saturating_sub(8)).max(26);
             let lines = vec![
                 input_line("name  ", input, w, accent),
-                Line::from(Span::styled(
-                    format!("empty shows the project, {project}"),
-                    theme::faint(),
-                )),
+                Line::from(Span::styled(about, theme::faint())),
                 Line::raw(""),
                 Line::from(vec![
                     key("Enter"),
@@ -214,14 +215,13 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
                     Span::styled(" cancels", theme::muted()),
                 ]),
             ];
-            let title = format!("rename {}", deck.focus + 1);
             let inner = dialog(f, area, w, lines.len() as u16, accent, &title);
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::SaveLayout { input } => {
             let w = 52.min(area.width.saturating_sub(8)).max(26);
             let home = platform::home_dir(&platform::process_env);
-            let place = match &deck.hub.layouts_dir {
+            let place = match &deck.remote.layouts_dir {
                 // The end of a long path says more than its start.
                 Some(d) => format!("in {}", clip_start(&super::tilde(d, home.as_deref()), w as usize - 3)),
                 None => format!("nowhere: {}", platform::config_dir_missing()),
@@ -251,30 +251,6 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             if let Some(info) = infos.get(deck.focus) {
                 inspect(f, area, info, now);
             }
-        }
-        Mode::ConfirmQuit => {
-            let running = deck.hub.panes.iter().filter(|p| !p.exited()).count();
-            let mut lines = vec![Line::from(Span::styled(
-                format!("{running} still running. Quit and stop them?"),
-                theme::bold(),
-            ))];
-            if deck.hub.layouts_dir.is_some() {
-                lines.push(Line::from(Span::styled(
-                    "the layout is kept · reopen it with --last",
-                    theme::faint(),
-                )));
-            }
-            lines.extend([
-                Line::raw(""),
-                Line::from(vec![
-                    key("y"),
-                    Span::styled(" quit   ", theme::muted()),
-                    key("n"),
-                    Span::styled(" stay", theme::muted()),
-                ]),
-            ]);
-            let inner = dialog(f, area, 42, lines.len() as u16, t.warn, "quit");
-            f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Help => help(f, area, deck),
         _ => {}
@@ -332,7 +308,7 @@ fn input_line(label: &'static str, input: &str, w: u16, caret: Color) -> Line<'s
 /// included, then the total.
 fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
-    let entries = deck.hub.ledger_rows();
+    let entries = deck.remote.ledger_rows();
     let mut lines = Vec::new();
     if entries.is_empty() {
         lines.push(Line::from(Span::styled("No agent session linked yet.", theme::muted())));
@@ -343,7 +319,7 @@ fn costs(f: &mut Frame, area: Rect, deck: &Deck) {
             .max()
             .unwrap_or(0)
             .max(5);
-        let (cost, tokens) = deck.hub.totals();
+        let (cost, tokens) = deck.remote.totals();
         let tok = |n: u64| format!("{} tok", fmt::tokens(n));
         let tok_w = entries
             .iter()
@@ -446,14 +422,14 @@ fn log(f: &mut Frame, area: Rect, deck: &Deck, sel: usize) {
     let w = 90.min(area.width.saturating_sub(4)).saturating_sub(4).max(20) as usize;
     let h = 20.min(area.height.saturating_sub(4)).saturating_sub(4).max(3) as usize;
     // The list grows with the log up to the room there is, under it a gap and the keys.
-    let rows = (h - 2).min(deck.hub.log.len().max(1));
+    let rows = (h - 2).min(deck.remote.log.len().max(1));
     let mut lines = Vec::new();
-    if deck.hub.log.is_empty() {
+    if deck.remote.log.is_empty() {
         lines.push(Line::from(Span::styled("nothing yet", theme::muted())));
     }
     let first = sel.saturating_sub(rows - 1);
-    for i in first..deck.hub.log.len().min(first + rows) {
-        let Some(e) = deck.hub.log_entry(i) else { break };
+    for i in first..deck.remote.log.len().min(first + rows) {
+        let Some(e) = deck.remote.log_entry(i) else { break };
         let head = format!("{} ", e.at.format("%H:%M:%S"));
         let room = w.saturating_sub(head.chars().count() + 2);
         let title = clip(&e.title, room);
@@ -488,7 +464,7 @@ fn log(f: &mut Frame, area: Rect, deck: &Deck, sel: usize) {
         key("Esc"),
         Span::styled(" close", theme::muted()),
     ]));
-    let title = format!("alerts · {}", deck.hub.log.len());
+    let title = format!("alerts · {}", deck.remote.log.len());
     let inner = dialog(f, area, w as u16, lines.len() as u16, t.warn, &title);
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -725,7 +701,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
                 ("i", "inspect the focused pane", true),
                 // Whoever reads this already knows the key.
                 ("?", "this help", false),
-                ("q", "quit", true),
+                ("q / d", "detach: every pane goes on running", true),
                 (&p, "(twice) send the prefix key itself", true),
             ],
         ),
@@ -872,17 +848,7 @@ mod tests {
     }
 
     fn deck() -> Deck {
-        let wake = std::sync::Arc::new(crate::wake::Wake::default());
-        let stats = crate::stats::start(
-            crate::stats::Options {
-                home: Some("/nonexistent".into()),
-                desktop: false,
-                interval: std::time::Duration::from_secs(3600),
-                limits_dir: None,
-            },
-            wake.clone(),
-        );
-        Deck::new(crate::app::Prefix(']'), stats, wake, "/tmp".into())
+        Deck::new(crate::app::Prefix(']'), "/tmp".into())
     }
 
     fn rows(deck: &Deck, w: u16, h: u16) -> Vec<String> {

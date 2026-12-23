@@ -1,9 +1,10 @@
 //! A pane: the agent's own screen inside a titled border.
 
 use super::{Info, rounded, theme};
+use crate::client::RemotePane;
 use crate::frame::{self as screen, Rgbish, Run, Underline};
 use crate::model::{Status, clip};
-use crate::pty::{Kind, Pane};
+use crate::pty::Kind;
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
@@ -14,7 +15,7 @@ use ratatui::text::{Line, Span};
 pub fn render(
     f: &mut Frame,
     rect: Rect,
-    pane: &mut Pane,
+    pane: &RemotePane,
     info: &Info,
     show_cursor: bool,
     tick: u64,
@@ -62,14 +63,15 @@ pub fn render(
         }
         None => {}
     }
-    // Built first: it clamps the scroll offset to the history there is now, which the note
-    // shows. The frame is built under the emulator lock, then drawn without it.
-    let frame = pane.frame();
-    let note = if pane.scroll > 0 {
-        let note = format!(" scrollback · {} lines up ", pane.scroll);
+    let inner = super::inner(rect);
+    // None until the first one has come: the pane is drawn empty for that moment.
+    let picture = pane.picture.as_ref();
+    let offset = picture.map_or(0, |p| p.offset);
+    let note = if offset > 0 {
+        let note = format!(" scrollback · {offset} lines up ");
         Some(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))))
-    } else if pane.exited() {
-        Some(exit_note(pane.exit_code(), info.kind == Kind::Shell))
+    } else if info.exited {
+        Some(exit_note(info.exit_code, info.kind == Kind::Shell))
     } else {
         None
     };
@@ -84,15 +86,10 @@ pub fn render(
     if let Some(note) = note {
         block = block.title_bottom(note.right_aligned());
     }
-    let inner = super::inner(rect);
     f.render_widget(block, rect);
 
-    let cursor = frame.and_then(|frame| draw_frame(f.buffer_mut(), inner, &frame));
-    if show_cursor && pane.scroll == 0 && !pane.exited() {
-        cursor
-    } else {
-        None
-    }
+    let cursor = picture.and_then(|p| draw_frame(f.buffer_mut(), inner, &p.frame));
+    cursor.filter(|_| show_cursor && offset == 0 && !info.exited)
 }
 
 /// ` ctx 92% ` as a label in the gauge's colour, once the context reaches the warning line.

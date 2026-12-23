@@ -6,7 +6,7 @@
 use super::Shared;
 use super::client::Client;
 use super::sender::BUSY_PAUSE;
-use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name};
+use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name, plain};
 use crate::kept::{self, Known, LeftoverEnd};
 use crate::layout::{self, SavedPane};
 use crate::platform;
@@ -22,6 +22,10 @@ use std::thread;
 /// person types, and far less than fits a message.
 const ARGS_MAX: usize = 1000;
 const ARGS_BYTES_MAX: usize = 128 << 10;
+
+/// The longest reason for a refusal, in characters. Some of it can be text of others: names of folders, the
+/// `PATH` a program was looked for on.
+const REFUSAL_MAX: usize = 2000;
 
 /// What a client is answered whose pane comes too late.
 const ENDING: &str = "the daemon is ending";
@@ -60,7 +64,9 @@ impl Shared {
             }
             ClientMsg::Req { id, req } => {
                 let ends = req == Request::KillServer;
-                let done = self.request(client, req).map_err(|e| format!("{e:#}"));
+                let done = self
+                    .request(client, req)
+                    .map_err(|e| plain(&format!("{e:#}"), REFUSAL_MAX));
                 client.reply(id, done);
                 if ends {
                     self.begin_end("the daemon was told to end");

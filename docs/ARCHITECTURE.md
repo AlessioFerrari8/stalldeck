@@ -49,7 +49,7 @@ and each pane's `exited` flag.
 | `ui/limits.rs` | the limits dock's lines, built by a pure function of the view, the clock, the zone, the width and a `Theme` | yes |
 | `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap` (the `__statusline` command and its state files), `launch` (the Claude launch arguments), `codex` (Codex's log), `banner` (messages on a screen), `collect` (the stats-thread collector) | `snapshot`, `banner`: yes |
 | `ui/pane.rs` | a `Frame` → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, quit, help, the empty state; dimmed backdrop and shadow | draws |
+| `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, help, the empty state; dimmed backdrop and shadow | draws |
 | `main.rs` | flags, signals, terminal setup, opening a layout, event loop, mouse, panic hook, `last.json` at exit | — |
 | `lib.rs` | module list, so that `tests/` can reach everything | — |
 
@@ -185,12 +185,8 @@ goes to the alert log as `layout {name}` and the next one is tried. The `SPEC`s 
 the layout's panes. `--resume` requires `--layout` or `--last` (a clap `ArgGroup`), and the
 two of those conflict.
 
-When `run` returns `Ok` (after `q`, and after a signal, which also ends `run`) and panes are
-open, `main` saves the snapshot as `last`. That happens after the terminal is restored; an
-error goes to stderr with `writeln!` (never `eprintln!`, which panics when that terminal has
-hung up) and does not change the exit code. The quit dialog says `the layout is kept`, not
-that it was saved: nothing is written until the answer is `y`. Nothing is written from the signal
-handler, and an empty deck never overwrites the last real one.
+The daemon saves the snapshot as `last` when the panes change and when it ends; a deck that is
+left, by `q`, `d` or a signal, saves nothing. An empty deck never overwrites the last real one.
 
 ## Linking panes to sessions
 
@@ -337,7 +333,7 @@ the mouse handler calls the same code to find what was clicked.
   scrollback or exit note on the right wins when both do not fit.
 - **Dialogs** fade everything under them but the footer (`dim_backdrop`): text turns faint,
   any background becomes `surface` and reverse video goes, so no coloured label stays a bright
-  block behind the dialog. While a dialog is open the footer names it (`LOG`, `QUIT`,
+  block behind the dialog. While a dialog is open the footer names it (`LOG`, `RENAME`,
   `NEW PANE`, ...) and lists its own keys without the prefix chip (`dialog_footer`), since the
   dialog takes every key. They then draw a rounded box with a
   padding of one cell and a one-cell shadow. The help lists its keys by section, with every
@@ -458,8 +454,7 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `ConfirmQuit` and
-`Help`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
+`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect` and `Help`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
 close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
 that arrives while it is open moves `sel` down one, so the highlight stays on the same entry
 (on the oldest, if that one fell off the full log); `↑` `↓`

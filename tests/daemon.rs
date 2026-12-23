@@ -264,6 +264,23 @@ fn a_starter_leaves_a_stale_socket_where_it_is() {
     assert_eq!(inode(scene.socket()), before, "with the lock");
 }
 
+/// A deck goes on without its daemon, and offers to start another one.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_has_ended_does_not_stay_in_the_list_of_processes() {
+    let scene = Scene::new("d-reaped");
+    let started = autostart(&place(&scene), &mut scene.daemon(&[]), patient()).unwrap();
+    let client = Client::over(started.conn);
+    let listed = || {
+        let pid = client.pid.to_string();
+        let ps = Command::new("ps").args(["-p", &pid]).output().unwrap();
+        ps.status.success()
+    };
+    assert!(listed());
+    client.kill_server();
+    common::wait_for("the end to be taken note of", || !listed());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_second_starter_never_removes_a_live_socket() {
