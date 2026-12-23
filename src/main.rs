@@ -86,8 +86,10 @@ struct Typed {
 /// The flags among those typed that say other than what `daemon` was started with (spec §4.1). A relative
 /// `--home` counts from `cwd`, as it does for a daemon that is started with it.
 fn ignored(flags: &Flags, typed: Typed, cwd: &Path, daemon: &DaemonOpts) -> Vec<&'static str> {
-    let home = flags.home.as_ref().map(|home| cwd.join(home));
-    let other_home = home.as_deref() != daemon.home.as_deref().map(Path::new);
+    // Two spellings of one folder are not two folders.
+    let real = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+    let home = flags.home.as_ref().map(|home| real(cwd.join(home)));
+    let other_home = home != daemon.home.as_ref().map(|home| real(home.into()));
     let differs = [
         ("--history", typed.history && flags.history != daemon.history as usize),
         ("--interval", typed.interval && flags.interval != daemon.interval_ms),
@@ -923,6 +925,14 @@ mod tests {
             ..daemon
         };
         assert_eq!(of("--no-notify --home h", &loud), ["--home", "--no-notify"]);
+        // Another spelling of the folder is the same folder.
+        let here = env!("CARGO_MANIFEST_DIR");
+        let reads = DaemonOpts {
+            home: Some(format!("{here}/tests")),
+            ..loud
+        };
+        let typed = format!("--home {here}/src/../tests");
+        assert_eq!(of(&typed, &reads), none);
     }
 
     #[test]

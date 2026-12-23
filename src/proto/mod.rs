@@ -247,7 +247,8 @@ pub fn frame_pane(body: &[u8]) -> Option<PaneId> {
 /// The daemon's start-up options, for a client to compare with its own flags (spec §4.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonOpts {
-    /// `--home`, when it was given.
+    /// Where it reads the agents' data, as `--home` would name it: the flag's folder, else its own home. `None`
+    /// when no `--home` could say it.
     pub home: Option<String>,
     pub interval_ms: u64,
     /// Lines of history a pane keeps.

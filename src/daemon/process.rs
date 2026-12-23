@@ -179,6 +179,18 @@ fn stats_options(flags: &Flags, tap: &TapSetup) -> Options {
     }
 }
 
+/// The folder a daemon reads the agents' data in, as `--home` would name it: the one it was given, else its own.
+/// `None` when no `--home` could say it: without the flag `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honoured, which
+/// may lead elsewhere.
+fn home_read(flags: &Flags, env: platform::Env) -> Option<PathBuf> {
+    flags.home.clone().or_else(|| {
+        let moved = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+            .into_iter()
+            .any(|var| env(var).is_some());
+        platform::home_dir(env).filter(|_| !moved)
+    })
+}
+
 fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
     let wake = Arc::new(Wake::default());
     let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
@@ -198,7 +210,7 @@ fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
         socket: place.socket().to_path_buf(),
         hub,
         opts: DaemonOpts {
-            home: flags.home.as_ref().map(|home| home.to_string_lossy().into_owned()),
+            home: home_read(flags, &platform::process_env).map(|home| home.to_string_lossy().into_owned()),
             interval_ms: flags.interval,
             history: u32::try_from(flags.history).unwrap_or(u32::MAX),
             notify: !flags.no_notify,
@@ -221,6 +233,24 @@ mod tests {
             flags: Flags,
         }
         Line::parse_from([&["stalldeck"], args].concat()).flags
+    }
+
+    #[test]
+    fn a_daemon_tells_the_home_it_reads_also_without_the_flag() {
+        let env = |moved: &'static str| {
+            move |name: &str| match name {
+                "HOME" => Some(OsString::from("/home/me")),
+                _ => (name == moved).then(|| OsString::from("/elsewhere")),
+            }
+        };
+        let other = flags(&["--home", "/other"]);
+        assert_eq!(home_read(&flags(&[]), &env("")), Some("/home/me".into()));
+        assert_eq!(home_read(&other, &env("")), Some("/other".into()));
+        // Without the flag these take the agents' data elsewhere, which no `--home` can say.
+        for moved in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+            assert_eq!(home_read(&flags(&[]), &env(moved)), None, "{moved}");
+            assert_eq!(home_read(&other, &env(moved)), Some("/other".into()), "{moved}");
+        }
     }
 
     /// A daemon tells its clients what its flags say. This is whether it does as they say.
