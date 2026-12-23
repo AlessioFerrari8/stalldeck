@@ -316,6 +316,16 @@ mod tests {
 
     /// The bottom border of a pane `width` wide, scrolled `offset` rows back, whose size is another client's.
     fn border(width: u16, offset: u32, exited: bool, context: u64) -> String {
+        bottom(&drawn((40, 200), width, offset, exited, context))
+    }
+
+    fn bottom(buf: &Buffer) -> String {
+        let y = buf.area.bottom() - 1;
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// A pane of `width` by 6 with a picture of `rows` by `cols`, at a size that another client gave.
+    fn drawn((rows, cols): (u16, u16), width: u16, offset: u32, exited: bool, context: u64) -> Buffer {
         let mut remote = Remote::new();
         remote.apply(DaemonMsg::Panes(vec![PaneMeta {
             id: 1,
@@ -333,12 +343,12 @@ mod tests {
             spawned_at: chrono::Utc::now(),
             workspace: None,
         }]));
-        let screen = full_of_x(40, 200);
+        let screen = full_of_x(rows, cols);
         remote.apply(DaemonMsg::Frame(FrameMsg {
             pane: 1,
             seq: 1,
-            rows: 40,
-            cols: 200,
+            rows,
+            cols,
             others_size: true,
             full: true,
             lines: (0..).zip(screen.lines).collect(),
@@ -377,9 +387,19 @@ mod tests {
                 render(f, rect, pane, &info, false, 0);
             })
             .unwrap();
-        (0..width)
-            .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
-            .collect()
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn only_a_size_other_than_this_clients_own_is_noted() {
+        // The inside of a pane of 60 by 6 is 4 rows by 58 columns.
+        let noted = |size| bottom(&drawn(size, 60, 0, false, 0)).contains("size set by another client");
+        assert!(!noted((4, 58)), "its own size, whoever gave it");
+        assert!(noted((5, 58)), "another number of rows");
+        assert!(noted((4, 59)), "another number of columns");
+        // No program has a screen under 2 by 2, so that is what a smaller inside gets.
+        assert!(has_size(&full_of_x(2, 10), Rect::new(0, 0, 10, 1)));
+        assert!(has_size(&full_of_x(10, 2), Rect::new(0, 0, 1, 10)));
     }
 
     #[test]
@@ -388,6 +408,9 @@ mod tests {
         // Alone it needs its own width and the two corners.
         assert!(border(30, 0, false, 0).contains(note));
         assert!(!border(29, 0, false, 0).contains("size"), "not cut off in the middle");
+        let cell = &drawn((40, 200), 30, 0, false, 0)[(2, 5)];
+        assert_eq!(cell.symbol(), "s");
+        assert_eq!((Some(cell.fg), cell.modifier), (theme::faint().fg, Modifier::empty()));
 
         let wide = border(100, 7, false, 0);
         let (at, scrolled) = (wide.find(note), wide.find(" scrollback · 7 lines up "));

@@ -463,6 +463,30 @@ fn a_pane_sized_by_another_client_says_so() {
     });
 }
 
+/// Whether the daemon says of the first pane on the screen that its size is another client's.
+fn others_size(deck: &Deck) -> bool {
+    deck.shown.first().is_some_and(|&(id, ..)| {
+        let picture = deck.remote.pane(id).and_then(|p| p.picture.as_ref());
+        picture.is_some_and(|p| p.others_size)
+    })
+}
+
+#[test]
+fn a_pane_of_this_size_needs_no_note_whoever_gave_it() {
+    let mut a = deck();
+    a.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    screen(&mut a, 120, 30);
+    let mut b = Beside::to(&a);
+    draws_until(&mut b.deck, &mut b.link, (120, 30), "its size", |d, _| fits(d));
+    // The pane has not changed with its owner: what the other one types brings a picture that says it.
+    b.deck.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    b.deck.exchange(&mut b.link);
+    let text = draws_until(&mut a.deck, &mut a.link, (120, 30), "another's picture", |d, _| {
+        others_size(d) && fits(d)
+    });
+    assert!(!text.contains(OTHERS_SIZE), "{text}");
+}
+
 #[test]
 fn resizing_my_own_window_never_shows_the_note() {
     let mut a = deck();

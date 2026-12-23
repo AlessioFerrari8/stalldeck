@@ -2503,6 +2503,7 @@ fn last_input_sets_the_size() {
     // What the other one shows changes nothing, nor do its scrolling and the release of a key.
     shows(second, pane, (12, 50));
     second.scroll(pane, 1);
+    second.scroll(pane, i32::MIN);
     second.key(
         pane,
         KeyEvent::new_with_kind(
@@ -2567,12 +2568,17 @@ fn a_new_panes_size_is_its_openers_to_set() {
     shows(opener, pane, (20, 60));
     assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
 
-    // So is that of a restarted one, by who restarted it.
+    // A restarted one starts at the size of who restarted it, and follows that one.
     opener.type_line(pane, "exit");
     other.panes_until("the exit", |panes| panes[0].exited);
     let new = pane_of(other.ask(restart(pane)));
+    assert_eq!(
+        daemon.sizes(new),
+        [(10, 40); 2],
+        "what it prints as it starts is laid out for this"
+    );
     shows(opener, new, (11, 41));
-    assert_eq!(daemon.sizes(new), [(20, 60); 2]);
+    assert_eq!(daemon.sizes(new), [(10, 40); 2]);
     shows(other, new, (12, 42));
     assert_eq!(daemon.sizes(new), [(12, 42); 2]);
 }
@@ -2635,6 +2641,79 @@ fn a_size_handed_on_unchanged_is_still_told_to_its_new_owner() {
 }
 
 #[test]
+fn typing_in_an_exited_pane_takes_its_size() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = clients[0].run("seq 30; echo why it died; exit 3") else {
+        return;
+    };
+    clients[0].panes_until("the exit", |panes| panes[0].exited);
+    let [small, big] = &mut clients;
+    shows(small, pane, (10, 40));
+    shows(big, pane, (30, 90));
+
+    // Neither what it shows nor a step of its scrolling takes the size.
+    shows(small, pane, (12, 50));
+    small.scroll(pane, 3);
+    small.scroll(pane, -3);
+    small.sync();
+    assert_eq!(daemon.sizes(pane), [(30, 90); 2]);
+
+    // What a deck sends for a key or a paste here: there is no program to type to.
+    small.scroll(pane, i32::MIN);
+    small.sync();
+    assert_eq!(daemon.sizes(pane), [(12, 50); 2]);
+    small.picture_until(pane, "the last lines", |p| {
+        p.size() == (12, 50) && !p.others_size && p.has("why it died")
+    });
+    big.picture_until(pane, "another's size", |p| p.others_size && p.size() == (12, 50));
+    shows(small, pane, (14, 52));
+    assert_eq!(daemon.sizes(pane), [(14, 52); 2], "and it is followed from then on");
+}
+
+#[test]
+fn each_pane_has_an_owner_of_its_own() {
+    let daemon = daemon();
+    let [mut first, mut second] = [(); 2].map(|()| TestClient::attach(&daemon));
+    let panes = [(); 2].map(|()| first.shell_of(&daemon));
+    let [one, two] = panes;
+    for (client, size) in [(&mut first, (20, 60)), (&mut second, (30, 90))] {
+        client.show(&panes, size);
+        client.sync();
+    }
+    first.key(one, KeyCode::Char('x').into());
+    first.sync();
+    assert_eq!(daemon.sizes(one), [(20, 60); 2]);
+    assert_eq!(daemon.sizes(two), [(30, 90); 2], "it was not typed in");
+
+    first.key(two, KeyCode::Char('x').into());
+    first.sync();
+    assert_eq!(daemon.sizes(two), [(20, 60); 2]);
+    drop(first);
+    wait_until("both to be handed on", || {
+        panes.map(|pane| daemon.sizes(pane)) == [[(30, 90); 2]; 2]
+    });
+}
+
+#[test]
+fn the_panes_of_a_loaded_layout_are_the_loaders_to_size() {
+    let dir = TempDir::new("load-size");
+    save(&dir, "work", &[&temp()], 0);
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    for client in &mut clients {
+        client.show(&[], SIZE);
+    }
+    let [loader, other] = &mut clients;
+    loader.ask(load("work")).unwrap();
+    let pane = daemon.panes()[0].id;
+    shows(other, pane, (10, 40));
+    assert_eq!(daemon.sizes(pane), [SIZE; 2]);
+    shows(loader, pane, (20, 60));
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
+}
+
+#[test]
 fn two_clients_resizing_at_once_agree_at_the_end() {
     let daemon = daemon();
     let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
@@ -2687,6 +2766,40 @@ fn a_new_size_is_in_the_list_at_once() {
     drop(held);
     clients.iter_mut().for_each(TestClient::sync);
     assert_eq!(daemon.sizes(pane), [SIZE; 2]);
+}
+
+#[test]
+fn a_size_taken_or_handed_on_is_in_the_list_at_once() {
+    let daemon = daemon();
+    let [mut first, mut second, mut third] = [(); 3].map(|()| TestClient::attach(&daemon));
+    let pane = first.shell_of(&daemon);
+    shows(&mut first, pane, (20, 60));
+    shows(&mut second, pane, (30, 90));
+    third.show(&[], SIZE);
+    let listed = |client: &mut TestClient, size| {
+        client.panes_until("the size", |panes| {
+            panes.first().is_some_and(|p| (p.rows, p.cols) == size)
+        });
+    };
+    listed(&mut third, (30, 90));
+    let emu = daemon.emulator(pane);
+    // As long as the emulator is busy nothing happens on the pane that anybody is woken for. Whatever
+    // was still to be told is told before that.
+    second.sync();
+    daemon.settle();
+    let held = emu.lock().unwrap();
+    first.key(pane, KeyCode::Char('x').into());
+    listed(&mut third, (20, 60));
+    drop(held);
+
+    // The one that typed has waited for the pane, and only now reads that it is to leave.
+    first.sync();
+    daemon.settle();
+    let held = emu.lock().unwrap();
+    drop(first);
+    listed(&mut third, (30, 90));
+    drop(held);
+    wait_until("the size", || daemon.sizes(pane) == [(30, 90); 2]);
 }
 
 // Busy panes, floods, and clients that do not read.

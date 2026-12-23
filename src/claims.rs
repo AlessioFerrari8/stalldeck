@@ -33,11 +33,18 @@ impl Claims {
         (self.owner == Some(client)).then_some(size)
     }
 
-    /// `client` does not show the pane for now. What it claimed stays its own.
+    /// `client` does not show the pane for now. What it claimed stays its own; one that never claimed it
+    /// leaves no trace here, and comes to it anew.
     pub fn hide(&mut self, client: u64) {
         if let Some(seat) = self.seats.iter_mut().find(|s| s.client == client) {
             seat.shows = None;
         }
+        self.seats.retain(|s| s.claimed || s.shows.is_some());
+    }
+
+    /// The size `client` shows the pane at, if it does.
+    pub fn shown(&self, client: u64) -> Option<Size> {
+        self.seats.iter().find(|s| s.client == client)?.shows
     }
 
     /// `client` has typed in the pane, or asked for it. Returns the size it shows it at, which the
@@ -99,6 +106,35 @@ mod tests {
         assert_eq!(claims.show(2, WIDE, false), None);
         assert!(!claims.is_others(1) && claims.is_others(2));
         assert_eq!(claims.show(1, WIDE, false), Some(WIDE));
+    }
+
+    #[test]
+    fn an_owner_that_stops_showing_the_pane_keeps_its_size() {
+        let mut claims = Claims::default();
+        claims.show(1, SMALL, true);
+        claims.hide(1);
+        assert_eq!(claims.show(2, WIDE, false), None);
+        assert_eq!(claims.show(1, WIDE, false), Some(WIDE));
+    }
+
+    #[test]
+    fn a_claim_by_one_that_does_not_show_the_pane_takes_it_all_the_same() {
+        let mut claims = Claims::default();
+        claims.show(1, SMALL, true);
+        assert_eq!(claims.claim(2), None);
+        assert!(claims.is_others(1) && !claims.is_others(2));
+        assert_eq!(claims.show(1, WIDE, false), None);
+    }
+
+    #[test]
+    fn one_that_never_claimed_a_pane_comes_to_it_anew_each_time_it_shows_it() {
+        let mut claims = Claims::default();
+        claims.show(1, SMALL, true);
+        claims.show(2, (2, 2), false);
+        claims.show(3, (3, 3), false);
+        claims.hide(2);
+        claims.show(2, (2, 2), false);
+        assert_eq!(claims.leave(1), Some((2, (2, 2))), "it came to show it last");
     }
 
     #[test]

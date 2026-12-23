@@ -4,6 +4,7 @@
 //! What a client sends is checked here, before anything is done with it (spec §4.2).
 
 use super::Shared;
+use super::audience::Audience;
 use super::client::Client;
 use super::sender::BUSY_PAUSE;
 use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name, plain};
@@ -11,7 +12,7 @@ use crate::kept::{self, Known, LeftoverEnd};
 use crate::layout::{self, SavedPane};
 use crate::platform;
 use crate::proto::{ClientMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
-use crate::pty::{ClientEnv, Kind, Resize};
+use crate::pty::{ClientEnv, Kind, Pane, Resize};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use std::collections::HashMap;
@@ -33,6 +34,16 @@ const ENDING: &str = "the daemon is ending";
 /// The size a client asks for, within what a pane can have.
 fn clamp((rows, cols): (u16, u16)) -> (u16, u16) {
     (rows.clamp(2, 1000), cols.clamp(2, 1000))
+}
+
+/// Makes the size of `pane` that of `client`, and asks for the one the client shows it at. Returns
+/// what is to be carried out for that.
+fn claim(hub: &mut Hub, audience: &mut Audience, client: u64, pane: PaneId) -> Option<Resize> {
+    let claimed = hub.panes.iter_mut().find(|p| p.id == pane)?;
+    let (rows, cols) = claimed.claims.claim(client)?;
+    let resize = claimed.ask_size(rows, cols)?;
+    audience.refresh(hub);
+    Some(resize)
 }
 
 /// Gives the panes their new sizes, with no lock of the Hub held. `first_done` runs when those that
@@ -72,12 +83,7 @@ impl Shared {
     pub fn carry_out(&self, client: &Client, msg: ClientMsg) {
         match msg {
             ClientMsg::View { panes, ui } => self.show(client, panes, ui),
-            ClientMsg::Scroll { pane, by } => {
-                if self.with_hub(|hub, _| hub.pane(pane).is_some()) {
-                    client.view().scroll(pane, by);
-                    client.look_again();
-                }
-            }
+            ClientMsg::Scroll { pane, by } => self.scroll(client, pane, by),
             ClientMsg::Key { pane, key } => {
                 let key = KeyEvent::from(key);
                 // The key was typed when it went down.
@@ -133,6 +139,25 @@ impl Shared {
         carry_out_resizes(resizes, || client.look_again());
     }
 
+    /// Moves the client's own view of `pane`. A program that has exited takes no input, and what a
+    /// client sends for a key or a paste there is the jump to its last screen: that gives the pane its
+    /// size, or a smaller window could not get at those lines before the owner of the size leaves.
+    /// Scroll mode ends with the same jump, and takes the size too.
+    fn scroll(&self, client: &Client, pane: PaneId, by: i32) {
+        let (there, resize) = self.with_hub(|hub, audience| {
+            let Some(exited) = hub.pane(pane).map(Pane::exited) else {
+                return (false, None);
+            };
+            let typed = exited && by == i32::MIN;
+            let resize = typed.then(|| claim(hub, audience, client.id, pane));
+            (true, resize.flatten())
+        });
+        if there {
+            client.view().scroll(pane, by);
+            carry_out_resizes(resize.into_iter().collect(), || client.look_again());
+        }
+    }
+
     /// Does `typed` with the Hub, and when there was a program to type to takes the client's own view
     /// of `pane` to the live screen and gives the pane the size the client shows it at.
     fn input(&self, client: &Client, pane: PaneId, typed: impl FnOnce(&mut Hub) -> bool) {
@@ -140,15 +165,7 @@ impl Shared {
             if !typed(hub) {
                 return (false, None);
             }
-            let typed_in = hub.panes.iter_mut().find(|p| p.id == pane);
-            let resize = typed_in.and_then(|p| {
-                let (rows, cols) = p.claims.claim(client.id)?;
-                p.ask_size(rows, cols)
-            });
-            if resize.is_some() {
-                audience.refresh(hub);
-            }
-            (true, resize)
+            (true, claim(hub, audience, client.id, pane))
         });
         if there {
             client.view().to_live(pane);
@@ -173,7 +190,10 @@ impl Shared {
             }
             Request::Restart { pane, resume, env } => {
                 let launch = self.with_hub(|hub, _| {
-                    let size = hub.pane(pane).context(GONE)?.size();
+                    let old = hub.pane(pane).context(GONE)?;
+                    // The pane is to be this client's: what the program prints as it starts is laid out
+                    // for the size that one shows it at.
+                    let size = old.claims.shown(client.id).unwrap_or_else(|| old.size());
                     hub.prepare_restart(pane, resume, size)
                 })?;
                 self.start(client, launch, ClientEnv::new(env)).map(ReplyBody::Pane)
@@ -256,7 +276,7 @@ impl Shared {
                 if let Ok(id) = &id
                     && let Some(pane) = hub.panes.iter_mut().find(|p| p.id == *id)
                 {
-                    // It was started at the size the client gave, so there is nothing to resize.
+                    // It was started at the size the client has for it, so there is nothing to resize.
                     pane.claims.claim(client.id);
                 }
                 (id, left_over)

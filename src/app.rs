@@ -1193,7 +1193,8 @@ impl Deck {
     }
 
     /// Sends an input for the focused pane, which takes the view back to the live screen. With nothing
-    /// running there the daemon drops an input, and only the view is moved.
+    /// running there the daemon drops an input, and only the view is moved: the daemon takes that for
+    /// typing and gives the pane the size it has here.
     fn send_input(&mut self, input: impl FnOnce(PaneId) -> ClientMsg) {
         let msg = self.focused_pane().map(|p| match p.exited {
             false => input(p.id),
