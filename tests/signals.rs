@@ -30,6 +30,23 @@ fn send_signal(signal: &str, pid: u32) {
     assert!(sent.success());
 }
 
+/// Holds the daemon still until it goes, so that the daemon is behind with all that is sent meanwhile.
+struct Stopped(u32);
+
+impl Stopped {
+    fn new(daemon: u32) -> Stopped {
+        send_signal("STOP", daemon);
+        Stopped(daemon)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // Not `send_signal`: this runs also while a failed test unwinds, and is not to panic then.
+        let _ = Command::new("kill").args(["-CONT", &self.0.to_string()]).status();
+    }
+}
+
 /// Runs the deck, sends it `signal` once it has drawn a frame and returns what it printed.
 fn printed_until_killed_by(signal: &str, env: &[(&str, &str)]) -> Vec<u8> {
     let scene = Scene::new("sig");
@@ -542,4 +559,26 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
         after.contains("stalldeck: ") && after.contains("told to end"),
         "{after:?}"
     );
+}
+
+/// Leaving does not wait for the daemon, which may not have read what was typed just before.
+#[test]
+fn what_is_typed_right_before_leaving_reaches_a_daemon_that_is_behind() {
+    let scene = Scene::new("sig-behind");
+    let mut deck = deck_with_a_shell(&scene, "here");
+    let daemon = scene.attach().pid;
+    let typed = scene.path("typed");
+    let stopped = Stopped::new(daemon);
+    // Long, so that the daemon is still at it when it has something to say to the deck.
+    let comment = "-".repeat(200);
+    deck.types(&format!(
+        "echo last > '{}' #{comment}\r{PREFIX}z{PREFIX}d",
+        typed.display()
+    ));
+    assert_eq!(deck.ends(), 0);
+    drop(stopped);
+    wait_for("the command", || {
+        std::fs::read_to_string(&typed).is_ok_and(|s| s == "last\n")
+    });
+    wait_for("the last view", || view_of(&mut scene.attach()).grid);
 }

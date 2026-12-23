@@ -66,10 +66,15 @@ impl Client {
         self.send(Arc::new(msg));
     }
 
-    /// Whether it was dropped or has left. What had arrived of it before that can still be read, and
-    /// is not to be carried out.
+    /// Whether it was dropped or has been seen off. What had arrived of it before that can still be
+    /// read, and is not to be carried out.
     pub fn is_gone(&self) -> bool {
         self.outbox.is_closed()
+    }
+
+    /// Whether a write found that it has left. What it sent before it left still counts.
+    pub fn has_left(&self) -> bool {
+        self.outbox.is_abandoned()
     }
 
     /// Ends the connection for both its threads, whichever calls this.

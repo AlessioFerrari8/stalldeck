@@ -145,8 +145,9 @@ impl Shared {
             .map_err(|_| Why::NoThread)?;
 
         while let Some(body) = message(read_frame(&client.conn, FRAME_MAX))? {
-            // A client that was dropped may have sent more before that.
-            if client.is_gone() {
+            // A client that was dropped may have sent more before that. Nor is a daemon that is ending
+            // to carry out the rest of what one had sent that has left.
+            if client.is_gone() || (client.has_left() && self.is_ending()) {
                 break;
             }
             match decode(&body).map_err(|_| Why::BadMessage)? {

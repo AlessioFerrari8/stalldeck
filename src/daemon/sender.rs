@@ -12,6 +12,7 @@ use super::view::Glance;
 use crate::proto::{DaemonMsg, FrameError, FrameMsg, PaneId, write_frame};
 use crate::screen::Screen;
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,14 @@ use std::time::{Duration, Instant};
 /// than the pane's reader waits for who has asked for a turn.
 pub const BUSY_PAUSE: Duration = Duration::from_millis(3);
 
-/// The connection is over: nothing more can be written.
+/// Why a sender ends.
 #[derive(Debug)]
-pub struct Over;
+pub enum Over {
+    /// The other side is no longer there to read.
+    Left,
+    /// There is nothing more to send, or the connection is not to be used any more.
+    Done,
+}
 
 /// A pane the client shows, as the Hub had it a moment ago.
 struct Shown {
@@ -52,8 +58,14 @@ impl Shared {
     /// The sender thread of `client`.
     pub fn send_to(&self, client: &Client) {
         let mut sender = Sender::new(self, client);
-        if catch_unwind(AssertUnwindSafe(|| sender.run())).is_err() {
+        let over = catch_unwind(AssertUnwindSafe(|| sender.run())).unwrap_or_else(|_| {
             client.report_dropped(Why::Panicked);
+            Over::Done
+        });
+        // One that left may have sent things just before, which closing would leave unread: its reader
+        // goes on to the end of them, and closes then.
+        if matches!(over, Over::Left) && client.outbox.abandon() {
+            return;
         }
         // The reader is most likely waiting for the client. What was written can still be read there.
         client.close();
@@ -70,7 +82,7 @@ impl<'a> Sender<'a> {
     }
 
     /// Until there will be nothing more to send, or the connection is over.
-    fn run(&mut self) {
+    fn run(&mut self) -> Over {
         let mut put_off = PutOff::default();
         loop {
             let done = match self.client.outbox.next(std::mem::take(&mut put_off)) {
@@ -80,10 +92,10 @@ impl<'a> Sender<'a> {
                     }
                 }),
                 Next::Look => self.draw().map(|again| put_off = again),
-                Next::End => Err(Over),
+                Next::End => Err(Over::Done),
             };
-            if done.is_err() {
-                return;
+            if let Err(over) = done {
+                return over;
             }
         }
     }
@@ -94,7 +106,10 @@ impl<'a> Sender<'a> {
         match write_frame(&self.client.conn, msg) {
             Ok(()) => Ok(true),
             Err(FrameError::TooLarge | FrameError::Encode(_)) => Ok(false),
-            Err(_) => Err(Over),
+            Err(FrameError::Io(e)) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                Err(Over::Left)
+            }
+            Err(_) => Err(Over::Done),
         }
     }
 

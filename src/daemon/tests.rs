@@ -1375,6 +1375,52 @@ fn what_a_dropped_client_had_sent_is_not_carried_out() {
     assert_eq!(daemon.panes()[0].name, None);
 }
 
+/// A client renames its pane and leaves while the daemon is behind: its sender has found that it has left,
+/// and `then` has happened, by the time its reader gets to what was sent.
+fn leaves_while_the_daemon_is_behind(daemon: &Running, then: impl FnOnce(&mut Audience)) {
+    daemon.polled();
+    let mut client = TestClient::attach(daemon);
+    let pane = client.shell_of(daemon);
+    // Its sender waits for news, and not for the Hub.
+    daemon.settle();
+    daemon.settled_turns(0);
+    let member = served(daemon, 0);
+    let holders = Arc::strong_count(&member);
+    daemon.with_hub(move |_, audience| {
+        // Its reader is stuck with the first of these, and the others wait.
+        client.request(nothing());
+        client.request(rename(pane, "last words"));
+        client.send(&ClientMsg::Detach);
+        drop(client);
+        // The sender meanwhile has something to tell, and finds that it is not read.
+        member.send(Arc::new(DaemonMsg::Bell));
+        wait_until("the sender to end", || Arc::strong_count(&member) < holders);
+        then(audience);
+    });
+    wait_until("it to leave", || daemon.with_hub(|_, audience| audience.clients()) == 0);
+}
+
+/// Leaving does not wait for the daemon, which can be behind with what was typed just before. That it then
+/// finds nobody to write to is no reason to leave the rest unread.
+#[test]
+fn what_a_client_sent_before_it_left_is_carried_out() {
+    let daemon = daemon();
+    leaves_while_the_daemon_is_behind(&daemon, |_| {});
+    assert_eq!(daemon.panes()[0].name.as_deref(), Some("last words"));
+}
+
+#[test]
+fn a_daemon_that_is_ending_carries_out_no_more_of_one_that_left() {
+    let daemon = daemon();
+    leaves_while_the_daemon_is_behind(&daemon, |audience| {
+        // As `begin_end` does it.
+        audience.send(&Arc::new(DaemonMsg::Bye { reason: "test".into() }));
+        daemon.end.raise();
+    });
+    daemon.wake_for_the_end();
+    assert_eq!(daemon.panes()[0].name, None);
+}
+
 #[test]
 fn a_panic_of_the_keeper_costs_only_that_round() {
     let daemon = daemon();

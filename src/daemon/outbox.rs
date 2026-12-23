@@ -88,7 +88,7 @@ pub enum Pushed {
     Queued,
     /// It was one too many: the outbox is closed, and what waited is gone.
     Full,
-    /// The outbox takes nothing any more: it was closed, or has its `Bye`.
+    /// The outbox takes nothing any more: it was closed or abandoned, or has its `Bye`.
     Closed,
 }
 
@@ -99,6 +99,9 @@ enum State {
     Open,
     /// `Bye` is in: it is the last message, and what waits before it still goes out.
     Last,
+    /// The other side has stopped reading, so nothing goes out any more. It is not closed: what that
+    /// side had sent before is still to be carried out.
+    Abandoned,
     Closed,
 }
 
@@ -230,9 +233,26 @@ impl Outbox {
         self.changed.notify_one();
     }
 
-    /// Whether it was closed, which a `Bye` alone does not do.
+    /// Lets go of what waits and takes nothing more, but does not close: for an other side that has
+    /// stopped reading. Returns false when it is past that, since it was closed or has its `Bye`.
+    pub fn abandon(&self) -> bool {
+        let mut inner = lock(&self.inner);
+        let open = inner.state == State::Open;
+        if open {
+            inner.state = State::Abandoned;
+            inner.queue = Queue::default();
+        }
+        open
+    }
+
+    /// Whether it was closed, which neither a `Bye` alone nor [`Outbox::abandon`] does.
     pub fn is_closed(&self) -> bool {
         lock(&self.inner).state == State::Closed
+    }
+
+    /// Whether it was abandoned and has not been closed since.
+    pub fn is_abandoned(&self) -> bool {
+        lock(&self.inner).state == State::Abandoned
     }
 }
 
@@ -499,5 +519,36 @@ mod tests {
         let next = waiting(&outbox, far.clone());
         outbox.close();
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
+    }
+
+    fn bye() -> Arc<DaemonMsg> {
+        Arc::new(DaemonMsg::Bye { reason: "done".into() })
+    }
+
+    #[test]
+    fn a_client_that_reads_no_more_is_not_dropped_for_what_it_is_told() {
+        let outbox = Outbox::default();
+        assert_eq!(outbox.push(alert("waiting")), Pushed::Queued);
+        assert!(outbox.abandon());
+        assert!(!outbox.is_closed(), "what it had sent still counts");
+        assert!(outbox.is_abandoned());
+        assert_eq!(outbox.next(PutOff::default()), Next::End, "what waited is let go of");
+        for _ in 0..=MESSAGES_MAX {
+            assert_eq!(outbox.push(alert("x")), Pushed::Closed);
+        }
+        assert!(!outbox.is_closed(), "it is not one too many that nobody reads");
+        outbox.close();
+        assert!(outbox.is_closed() && !outbox.is_abandoned());
+    }
+
+    #[test]
+    fn one_that_is_dropped_or_told_of_the_end_is_not_taken_for_one_that_left() {
+        let told = Outbox::default();
+        assert_eq!(told.push(bye()), Pushed::Queued);
+        assert!(!told.abandon());
+        let dropped = Outbox::default();
+        dropped.close();
+        assert!(!dropped.abandon());
+        assert!(dropped.is_closed());
     }
 }
