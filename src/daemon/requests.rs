@@ -270,7 +270,21 @@ impl Shared {
             let under_way = audience.begin_load().context("another client is loading a layout")?;
             anyhow::Ok((under_way, hub.hold_last()))
         })?;
-        let layout = layout::load(&dir, name)?;
+        #[cfg(test)]
+        if let Some(on_load) = self.with_hub(|hub, _| hub.on_load.clone()) {
+            on_load();
+        }
+        let layout = match layout::load(&dir, name) {
+            Ok(layout) => layout,
+            Err(e) => {
+                // What another client opened meanwhile was not written, for the hold.
+                self.with_hub(|hub, _| {
+                    drop(hold);
+                    hub.save_again();
+                });
+                return Err(e);
+            }
+        };
         // The saved focus, or the nearest pane before it that did open.
         let mut focus = None;
         for (at, saved) in layout.panes.iter().enumerate() {

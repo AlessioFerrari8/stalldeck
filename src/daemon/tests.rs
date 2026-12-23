@@ -1760,6 +1760,32 @@ fn a_load_that_is_cut_short_leaves_last_as_it_was() {
     }
 }
 
+/// What another client opens while a load looks for its file is kept as `last` when the load then fails.
+#[test]
+fn a_load_that_fails_keeps_what_was_opened_meanwhile() {
+    let dir = TempDir::new("load-failed");
+    let (reached, looking) = channel();
+    let (go_on, held) = channel::<()>();
+    let held = Mutex::new(held);
+    let daemon = start(quiet(), SOON, |hub| {
+        hub.layouts_dir = Some(dir.path().into());
+        hub.on_load = Some(Arc::new(move || {
+            reached.send(()).unwrap();
+            let _ = lock(&held).recv();
+        }));
+    });
+    TestClient::attach(&daemon).request(load("none"));
+    let mut other = TestClient::attach(&daemon);
+    looking.recv_timeout(SOON).expect("the load");
+    other.ask(new_pane(WireKind::Shell, vec![])).unwrap();
+    daemon.daemon.shared.files.wait(SOON);
+    assert!(layout::load(dir.path(), "last").is_err(), "held while the load looks");
+    drop(go_on);
+    wait_until("the pane to be kept", || {
+        layout::load(dir.path(), "last").is_ok_and(|last| last.panes.len() == 1)
+    });
+}
+
 /// Once a load has gone through, the deck is what was asked for and is kept as `last`.
 #[test]
 fn a_loaded_layout_is_kept_as_last() {

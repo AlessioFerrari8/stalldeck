@@ -394,6 +394,9 @@ pub struct Hub {
     pub(crate) program: Option<String>,
     #[cfg(test)]
     pub(crate) on_spawn: Option<OnSpawn>,
+    /// Runs in a load between the hold on `last` and the reading of the file.
+    #[cfg(test)]
+    pub(crate) on_load: Option<OnSpawn>,
     stats: Stats,
     wake: Arc<Wake>,
     next_id: u64,
@@ -440,6 +443,8 @@ impl Hub {
             program: None,
             #[cfg(test)]
             on_spawn: None,
+            #[cfg(test)]
+            on_load: None,
             stats,
             wake,
             next_id: 1,
