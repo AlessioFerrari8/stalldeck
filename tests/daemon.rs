@@ -1395,8 +1395,12 @@ fn ctrl_bracket_k_lists_what_a_dead_daemon_left_and_ends_it_after_a_yes() {
     let scene = Scene::new("d-k");
     let mut dead = scene.start(&[]);
     let mut client = scene.attach();
-    run(&mut client, &stubborn(&scene, "ready")).unwrap();
+    // What it has started does not mind the hang-up either.
+    let (loops, started) = (stubborn(&scene, "ready"), scene.path("started"));
+    let line = format!("trap '' HUP; ({loops}) & echo $! > '{}'; wait", started.display());
+    run(&mut client, &line).unwrap();
     let left = Left::new(pid_in(&scene, "ready"));
+    let child = pid_in(&scene, "started");
     let list = scene.path("state").join("stalldeck/panes.json");
     let listed = || std::fs::read_to_string(&list).is_ok_and(|text| text.contains(&left.pid.to_string()));
     wait_for("it to be written down", listed);
@@ -1409,9 +1413,9 @@ fn ctrl_bracket_k_lists_what_a_dead_daemon_left_and_ends_it_after_a_yes() {
     deck.types("\x1dK");
     let line = format!("{}  /bin/sh -c trap", left.pid);
     wait_for("it to be listed", || deck.on_screen(&line));
-    assert!(runs(left.pid), "it was only listed");
+    assert!(runs(left.pid) && runs(child), "it was only listed");
     deck.types("y");
-    wait_for("it to end", || !runs(left.pid));
+    wait_for("it and what it started to end", || !runs(left.pid) && !runs(child));
     let outcome = format!("{}  ended", left.pid);
     wait_for("what became of it", || deck.on_screen(&outcome));
     // Closed by any key, after which there is nothing left to list.

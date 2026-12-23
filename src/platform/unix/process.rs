@@ -286,13 +286,26 @@ pub fn process_command(pid: u32, max: u64) -> Option<String> {
     (!path.is_empty()).then(|| String::from_utf8_lossy(&path).into_owned())
 }
 
-/// Ends the process `pid` with no chance to clean up, if it is the one that started at `then`. `start_of` is
-/// asked right before. Returns whether it is.
+/// Ends the process `pid` with no chance to clean up, if it is the one that started at `then`, and, when it
+/// leads a process group as it did in its pane, what else is in that one. `start_of` is asked right before.
+/// Returns whether it is.
 pub fn kill_left_over(pid: u32, then: u64, start_of: impl Fn(u32) -> Option<u64>) -> io::Result<bool> {
     let Some(process) = aim::left_over(pid, std::process::id(), then, start_of(pid)) else {
         return Ok(false);
     };
-    process.kill().map(|()| true)
+    // Asked while it lives. A group of its number is its own, and keeps that number while anybody is in it.
+    let group = pid_t::try_from(pid).ok().and_then(|id| {
+        // SAFETY: it only reads, whatever number it is given.
+        let group = unsafe { libc::getpgid(id) };
+        aim::pane_group(pid, group, own_group(), false)
+    });
+    // The program first: it is what the answer is about.
+    process.kill()?;
+    if let Some(group) = group {
+        // It fails when nobody else was in it.
+        let _ = group.send(End::Kill);
+    }
+    Ok(true)
 }
 
 /// Waits until the child `pid` has ended. Its exit code is still to be asked for: until then nobody else gets
@@ -497,5 +510,34 @@ mod tests {
         assert!(kill_left_over(pid, start, process_start).unwrap());
         wait_for_child(pid);
         assert!(!kill_left_over(pid, start, process_start).unwrap(), "it is gone");
+    }
+
+    #[test]
+    fn a_left_over_program_is_ended_with_what_it_started() {
+        let dir = TempDir::new("left-group");
+        let file = dir.path().join("pid");
+        // Neither minds the hang-up that the end of their daemon sent them.
+        let leader = Leader::run(&format!(
+            "trap '' HUP; sleep 300 & echo $! > '{}'; wait",
+            file.display()
+        ));
+        let child = pid_in(&file);
+        let pid = leader.0.id();
+        let start = process_start(pid).expect("a start");
+        assert!(kill_left_over(pid, start, process_start).unwrap());
+        wait_until("both to end", || leader.has_ended() && process_start(child).is_none());
+    }
+
+    #[test]
+    fn of_a_left_over_program_that_leads_no_group_only_it_is_ended() {
+        let dir = TempDir::new("left-member");
+        let file = dir.path().join("pid");
+        // It is in the group of a shell of the test's own, which is all that a broken rule could reach.
+        let leader = Leader::run(&format!("sleep 300 & echo $! > '{}'; exec sleep 300", file.display()));
+        let member = pid_in(&file);
+        let start = process_start(member).expect("a start");
+        assert!(kill_left_over(member, start, process_start).unwrap());
+        wait_until("it to end", || process_start(member).is_none());
+        assert!(!leader.has_ended());
     }
 }

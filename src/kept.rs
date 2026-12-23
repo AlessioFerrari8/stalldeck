@@ -103,8 +103,8 @@ pub fn still_running(left: &[Known], start_of: &dyn Fn(u32) -> Option<u64>) -> V
     left.iter().filter(|known| known.is_there(start_of)).map(now).collect()
 }
 
-/// Ends the program `pid` if it is one of `left`. `start_of` is asked right before, so that nobody is ended
-/// who has got the pid of one that is gone.
+/// Ends the program `pid`, with what is in its group, if it is one of `left`. `start_of` is asked right before,
+/// so that nobody is ended who has got the pid of one that is gone.
 pub fn end_leftover(left: &[Known], pid: u32, start_of: &dyn Fn(u32) -> Option<u64>) -> LeftoverEnd {
     let Some(known) = left.iter().find(|known| known.pid == pid) else {
         return LeftoverEnd::Refused;

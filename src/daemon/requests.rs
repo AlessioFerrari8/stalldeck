@@ -180,9 +180,10 @@ impl Shared {
         }
     }
 
-    /// Ends those of `pids` that a daemon which died has left running, and nobody else: the list is the
-    /// daemon's own, and whether each is still the same process is looked at right before. One that is over
-    /// is still known by it, so that whoever else asks is not told that it was not ended.
+    /// Ends those of `pids` that a daemon which died has left running, each with what is in its group, and
+    /// nobody else: the list is the daemon's own, and whether each is still the same process is looked at
+    /// right before. One that is over is still known by it, so that whoever else asks is not told that it was
+    /// not ended.
     fn end_leftovers(&self, pids: &[u32]) -> Vec<(u32, WireLeftoverEnd)> {
         let left = self.with_hub(|hub, _| [hub.leftovers(), hub.settled_leftovers()].concat());
         let end = |&pid: &u32| (pid, kept::end_leftover(&left, pid, &platform::process_start));
