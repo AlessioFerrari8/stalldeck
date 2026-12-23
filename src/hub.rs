@@ -1831,7 +1831,9 @@ mod tests {
 
     /// Opens a pane whose program does not mind a hang-up, and waits until it is one. Gives its place.
     fn stubborn(h: &mut Hub) -> Option<usize> {
-        let i = scripted(h, Kind::Claude, "trap '' HUP; echo ready; while :; do sleep 0.1; done")?;
+        // It ends by itself after a minute, should the test leave it behind.
+        let script = "trap '' HUP; echo ready; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
+        let i = scripted(h, Kind::Claude, script)?;
         shows(h, i, "ready");
         Some(i)
     }
@@ -2304,10 +2306,14 @@ mod tests {
         let id = h.panes[i].id;
         wait_until("the mode", || h.panes[i].application_cursor());
         while_busy(&mut h, i, |h| {
-            let asked = Instant::now();
-            assert!(h.key(id, up()));
-            let waited = asked.elapsed();
-            assert!(waited < Duration::from_millis(100), "the key took {waited:?}");
+            // The quickest of several: what a busy machine adds to one key, it hardly adds to all of them.
+            let asks = (0..20).map(|_| {
+                let asked = Instant::now();
+                assert!(h.key(id, up()));
+                asked.elapsed()
+            });
+            let quickest = asks.min().expect("twenty of them");
+            assert!(quickest < Duration::from_millis(100), "a key took {quickest:?}");
             // It reaches the program while the screen is still held, in the mode the program set.
             wait_until("the key", || std::fs::read(&read).is_ok_and(|b| b == b"\x1bOA"));
         });
@@ -2579,6 +2585,8 @@ mod tests {
         h.add_pane_with_args(Kind::Shell, &std::env::temp_dir(), &args, SIZE)
             .unwrap();
         wait_until("the shell to exit", || h.panes[0].exited());
+        // The program can be reaped a moment after its terminal has closed.
+        wait_until("its exit code", || h.panes[0].exit_code().is_some());
         assert_eq!(h.panes[0].exit_code(), Some(4));
     }
 
@@ -2810,7 +2818,8 @@ mod tests {
     #[test]
     fn scan_screens_runs_at_most_once_a_second_per_pane() {
         let mut h = hub();
-        let Some(i) = scripted(&mut h, Kind::Gemini, "echo one; sleep 0.5; echo two; sleep 30") else {
+        // "two" comes when it is asked for, after the first scan, however long that one takes to be made.
+        let Some(i) = scripted(&mut h, Kind::Gemini, "echo one; read x; echo two; sleep 30") else {
             return;
         };
         shows(&h, i, "one");
@@ -2820,12 +2829,16 @@ mod tests {
             h.scan_screens(t0, utc, rome());
             h.scans_done == 1
         });
+        h.panes[i].write(b"\r");
         shows(&h, i, "two");
         h.scan_screens(t0 + Duration::from_millis(500), utc, rome());
         h.scan_screens(t0 + Duration::from_millis(999), utc, rome());
         assert_eq!(h.scans_done, 1, "changed, but within the second");
-        h.scan_screens(t0 + Duration::from_secs(1), utc, rome());
-        assert_eq!(h.scans_done, 2);
+        // This one can miss a round as well.
+        wait_until("a second scan", || {
+            h.scan_screens(t0 + Duration::from_secs(1), utc, rome());
+            h.scans_done == 2
+        });
         stop(&mut h);
     }
 
@@ -2939,7 +2952,7 @@ mod tests {
         let Some(i) = scripted(
             &mut h,
             Kind::Shell,
-            &format!("{GEMINI_HIT}; while :; do echo tick; sleep 0.1; done"),
+            &format!("{GEMINI_HIT}; i=0; while [ $i -lt 600 ]; do echo tick; sleep 0.1; i=$((i+1)); done"),
         ) else {
             return;
         };

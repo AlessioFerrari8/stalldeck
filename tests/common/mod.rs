@@ -12,7 +12,7 @@ use stalldeck::frame::Row;
 use stalldeck::proto::{
     ClientMsg, DaemonMsg, Depth, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind,
 };
-use stalldeck::runtime::SOCKET;
+use stalldeck::runtime::{Place, SOCKET, lock};
 use stalldeck::transport::Conn;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -331,6 +331,11 @@ impl Drop for Guard<'_> {
             let mut cmd = self.scene.stalldeck(&["kill-server", "--yes", "--socket"]);
             cmd.arg(&self.socket);
             self.scene.output(cmd, "");
+        }
+        // A daemon that leaves by itself removes its socket first and writes its last files after that, which
+        // would bring back folders that are about to be removed. It holds its lock until it is gone.
+        if let Ok(place) = Place::find(&|_| None, Some(&self.socket)) {
+            let _ = lock(&place.pid_file(), SOON);
         }
     }
 }

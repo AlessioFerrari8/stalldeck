@@ -224,6 +224,7 @@ fn next_local(time: NaiveTime, now: DateTime<Utc>, local: FixedOffset) -> Option
 mod tests {
     use super::*;
     use crate::limits::snapshot::{Source, Window};
+    use crate::platform::testing::thread_cpu_time;
 
     fn utc(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -439,10 +440,12 @@ mod tests {
         for (agent, phrase) in [(Agent::Claude, CLAUDE_NEAR), (Agent::Codex, CODEX_HIT)] {
             let row = format!("{}{}", " ".repeat(20_000), phrase.repeat(100_000 / phrase.len()));
             let text = format!("{row}\n{CODEX}");
-            let start = std::time::Instant::now();
+            // Of the processor, not of the clock, which a busy machine stretches. An unoptimised build
+            // needs some 20 ms of it, and one that judges the row again for each opening, seconds.
+            let before = thread_cpu_time();
             let readings = scan(agent, &text, utc("2026-12-10T10:00:00Z"), local());
-            let took = start.elapsed();
-            assert!(took < std::time::Duration::from_millis(500), "{agent:?}: {took:?}");
+            let used = thread_cpu_time() - before;
+            assert!(used < std::time::Duration::from_millis(500), "{agent:?}: {used:?}");
             if agent == Agent::Codex {
                 assert_eq!(one(readings).resets_at, Some(utc("2026-12-10T14:45:00Z")));
             }

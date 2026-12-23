@@ -169,7 +169,8 @@ impl Ranker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::platform::testing::thread_cpu_time;
+    use std::time::Duration;
 
     /// Stands for the actions of the deck, which this module does not name.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +407,8 @@ mod tests {
         assert!(found(&items, &format!("{}z", &query[1..])).is_empty());
     }
 
-    /// The bound is a hundred times what an unoptimised build needs, and still under the wait of a user.
+    /// The bound is on the time of the processor, which a busy machine does not stretch: an unoptimised build
+    /// needs some 70 ms of it, and seconds when more of a long text or query is read than the two limits say.
     #[test]
     fn long_texts_and_queries_neither_panic_nor_take_long() {
         const LONG: usize = 64 * 1024;
@@ -425,10 +427,11 @@ mod tests {
         .map(|part| part.repeat(LONG / part.len()));
         let items = texts(&long.each_ref().map(String::as_str));
         let mut ranker = Ranker::default();
-        let start = Instant::now();
+        let before = thread_cpu_time();
         for query in long.iter().map(String::as_str).chain(["a", "ab", "日"]) {
             ranker.best(&items, query, 12);
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        let used = thread_cpu_time() - before;
+        assert!(used < Duration::from_millis(500), "{used:?}");
     }
 }

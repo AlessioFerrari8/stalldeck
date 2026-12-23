@@ -240,6 +240,8 @@ fn two_starters_over_a_stale_socket_make_one_daemon() {
         assert_eq!(started, 1, "round {round}");
         let clients = connected.map(|c| common::Client::over(c.conn));
         assert_eq!(clients[0].pid, clients[1].pid, "round {round}");
+        // The daemon writes it after it has begun to serve: it can come after the welcome.
+        wait_for("the log to tell of it", || !log(&scene).is_empty());
         let log = log(&scene);
         assert_eq!(log.len(), 1, "round {round}: {log:?}");
         assert!(log[0].ends_with("the daemon listens"), "round {round}: {log:?}");
@@ -802,11 +804,13 @@ fn attach_after_exit_shows_the_code() {
     let scene = Scene::new("d-exit");
     let _daemon = scene.start(&[]);
     let mut client = scene.attach();
-    let go = scene.path("go");
-    let Some(pane) = run(
-        &mut client,
-        &format!("while ! [ -e '{}' ]; do sleep 0.05; done; exit 3", go.display()),
-    ) else {
+    let (dir, go) = (scene.path(""), scene.path("go"));
+    let waits = format!(
+        "while [ -d '{}' ] && ! [ -e '{}' ]; do sleep 0.05; done; exit 3",
+        dir.display(),
+        go.display()
+    );
+    let Some(pane) = run(&mut client, &waits) else {
         return;
     };
     assert!(!pane.exited);
@@ -913,9 +917,10 @@ fn closing_a_hup_ignoring_pane_does_not_block_other_clients() {
 /// and one that ends and leaves another one running that does not. Gives the pids of those four.
 #[cfg(unix)]
 fn three_programs(scene: &Scene, client: &mut Client) -> [u32; 4] {
-    let (cleaned, ready) = (scene.path("cleaned"), scene.path("cleans"));
-    let (cleaned, ready) = (cleaned.display(), ready.display());
-    let cleans = format!("trap \"echo > '{cleaned}'; exit\" HUP; echo $$ > '{ready}'; while :; do sleep 0.05; done");
+    let (dir, cleaned, ready) = (scene.path(""), scene.path("cleaned"), scene.path("cleans"));
+    let (dir, cleaned, ready) = (dir.display(), cleaned.display(), ready.display());
+    let loops = format!("while [ -d '{dir}' ]; do sleep 0.05; done");
+    let cleans = format!("trap \"echo > '{cleaned}'; exit\" HUP; echo $$ > '{ready}'; {loops}");
     run(client, &cleans).unwrap();
     run(client, &stubborn(scene, "minds-not")).unwrap();
     // `$$` of what runs in the background is the pid of the shell that has started it.

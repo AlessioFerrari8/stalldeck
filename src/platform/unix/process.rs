@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_left_over_process_is_killed_only_if_it_is_the_one() {
-        let leader = Leader::run("trap '' HUP TERM; while :; do sleep 1; done");
+        let leader = Leader::run("trap '' HUP TERM; i=0; while [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done");
         let pid = leader.0.id();
         let start = process_start(pid).expect("a start");
         assert!(!kill_left_over(pid, start, |_| Some(start + 1)).unwrap());

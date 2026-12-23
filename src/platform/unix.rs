@@ -645,6 +645,19 @@ pub(super) mod testing {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// The processor time the calling thread has used so far. It grows only while the thread runs, so
+    /// what a piece of work costs of it does not grow with what else the machine has to do.
+    pub fn thread_cpu_time() -> Duration {
+        // SAFETY: a zeroed `timespec` is a valid one, and the call writes only into it.
+        let (done, time) = unsafe {
+            let mut time: libc::timespec = std::mem::zeroed();
+            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time), time)
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
 
     pub fn shell() -> &'static str {
         "/bin/sh"

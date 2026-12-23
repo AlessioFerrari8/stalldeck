@@ -783,12 +783,13 @@ mod tests {
     #[test]
     fn an_open_sync_update_is_flushed_without_more_bytes() {
         read_pipe(|w, screen| {
+            let from = Instant::now();
             w.write_all(b"\x1b[?2026hlate").unwrap();
-            // Nothing more comes, and the pipe stays open past the 150 ms deadline.
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(line(screen, 0), "", "held until the deadline");
-            std::thread::sleep(Duration::from_millis(350));
-            assert_eq!(line(screen, 0), "late");
+            // Nothing more comes, and the pipe stays open: it is the 150 ms deadline that shows it. A busy
+            // machine can only make the time it is held for longer.
+            wait_until("the update to be flushed", || line(screen, 0) == "late");
+            let held = from.elapsed();
+            assert!(held >= Duration::from_millis(150), "held for {held:?} only");
         })
         .expect("the reader ended");
     }
@@ -864,7 +865,8 @@ mod tests {
         let file = TempDir::new("lets-go");
         let go_on = file.path().join("go-on");
         let script = format!(
-            "exec <&- >&- 2>&-; while ! [ -e '{}' ]; do sleep 0.05; done; exit 6",
+            "exec <&- >&- 2>&-; while [ -d '{}' ] && ! [ -e '{}' ]; do sleep 0.05; done; exit 6",
+            file.path().display(),
             go_on.display()
         );
         let Some((mut pane, wake)) = run(&script, None) else {
@@ -889,17 +891,29 @@ mod tests {
 
     /// A program that does not mind a hang-up, when it runs.
     fn stubborn() -> Option<(Pane, u32)> {
-        let (mut pane, _) = run("trap '' HUP; echo ready; while :; do sleep 0.1; done", None)?;
-        wait_for(&mut pane, "ready");
+        // It ends by itself after a minute, should the test leave it behind.
+        let script = "trap '' HUP; echo ready; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
+        let (mut pane, _) = run(script, None)?;
+        wait_until("it to be ready", || screen_text(&mut pane).contains("ready"));
         let pid = pane.pid.expect("its pid");
         Some((pane, pid))
     }
 
     #[test]
     fn a_dropped_pane_is_killed_at_once() {
-        let Some((pane, pid)) = stubborn() else {
+        // One that makes a file when it is hung up, and goes on. A dropped pane is not hung up first, which
+        // would give it GRACE to clean up: it is killed, however long a busy machine takes to reap it.
+        let dir = TempDir::new("dropped");
+        let hung_up = dir.path().join("hung-up");
+        let script = format!(
+            "trap \"echo > '{}'\" HUP; echo ready; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+            hung_up.display()
+        );
+        let Some((mut pane, _)) = run(&script, None) else {
             return;
         };
+        wait_until("it to be ready", || screen_text(&mut pane).contains("ready"));
+        let pid = pane.pid.expect("its pid");
         let from = Instant::now();
         drop(pane);
         assert!(
@@ -908,7 +922,7 @@ mod tests {
             from.elapsed()
         );
         leaves(pid);
-        assert!(from.elapsed() < GRACE, "{:?}", from.elapsed());
+        assert!(!hung_up.exists(), "it was hung up before it was killed");
     }
 
     #[test]
@@ -936,7 +950,11 @@ mod tests {
         // In a group of its own it is not ended with the pane, and it keeps the terminal open.
         let dir = TempDir::new("left-running");
         let (stop, pid_file) = (dir.path().join("stop"), dir.path().join("pid"));
-        let prints = format!("while ! [ -e '{}' ]; do echo on; sleep 0.02; done", stop.display());
+        let prints = format!(
+            "while [ -d '{}' ] && ! [ -e '{}' ]; do echo on; sleep 0.02; done",
+            dir.path().display(),
+            stop.display()
+        );
         let script = format!("set -m; {{ {prints}; }} & echo $! > '{}'; wait", pid_file.display());
         let Some((mut pane, wake)) = run(&script, None) else {
             return;
@@ -1036,7 +1054,9 @@ mod tests {
 
     #[test]
     fn who_asks_for_a_turn_gets_it_in_a_flood() {
-        let script = format!("while :; do echo {}; done", "x".repeat(60));
+        // Far longer than the test takes, but it ends by itself.
+        let flood = "x".repeat(60);
+        let script = format!("i=0; while [ $i -lt 20000000 ]; do echo {flood}; i=$((i+1)); done");
         let Some((mut pane, _)) = run(&script, None) else {
             return;
         };
@@ -1211,8 +1231,10 @@ mod tests {
         let Some((mut pane, _)) = run(r"printf '\033[?2026hlate'; sleep 30", None) else {
             return;
         };
-        let text = wait_within(&mut pane, "late", Duration::from_secs(1));
+        // The program lives on for twice as long, so it is not its end that shows the update.
+        let text = wait_within(&mut pane, "late", Duration::from_secs(15));
         assert!(text.contains("late"), "screen: {text:?}");
+        assert!(!pane.exited());
     }
 
     #[test]

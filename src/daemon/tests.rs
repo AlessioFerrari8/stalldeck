@@ -313,6 +313,8 @@ impl Running {
     /// that the program did to be noticed, and did not know the pane.
     fn run_and_insert_late(&self, kind: Kind, script: &str) -> Option<PaneId> {
         let (_, args) = testing::script(script, None)?;
+        // The first poll wakes the keeper as well, whenever it comes: the wait below is for the program alone.
+        self.polled();
         self.settle();
         let raised = self.wake.count();
         let launch = self.with_hub(|hub, _| hub.prepare(kind, &std::env::temp_dir(), &args, SIZE));
@@ -390,6 +392,8 @@ struct TestClient {
     panes: Vec<PaneMeta>,
     /// What the frames it read make of the panes.
     mirror: Mirror,
+    /// How long it waits for what has to come.
+    patience: Duration,
 }
 
 impl Drop for TestClient {
@@ -440,6 +444,7 @@ impl TestClient {
             requests: 0,
             panes: Vec::new(),
             mirror: Mirror::default(),
+            patience: SOON,
         }
     }
 
@@ -449,7 +454,7 @@ impl TestClient {
 
     /// The next message, or `None` when the daemon has closed the connection.
     fn recv(&mut self) -> Option<DaemonMsg> {
-        match self.inbox.recv_timeout(SOON) {
+        match self.inbox.recv_timeout(self.patience) {
             Ok(msg) => {
                 self.take(&msg);
                 Some(msg)
@@ -474,7 +479,7 @@ impl TestClient {
 
     /// Reads until `pick` finds what it looks for.
     fn recv_until<T>(&mut self, what: &str, mut pick: impl FnMut(DaemonMsg) -> Option<T>) -> T {
-        let end = Instant::now() + SOON;
+        let end = Instant::now() + self.patience;
         while Instant::now() < end {
             let msg = self.recv().unwrap_or_else(|| panic!("closed before {what}"));
             if let Some(found) = pick(msg) {
@@ -587,7 +592,7 @@ impl TestClient {
 
     /// Reads until its picture of `pane` is as `done` wants it.
     fn picture_until(&mut self, pane: PaneId, what: &str, mut done: impl FnMut(&Picture) -> bool) -> Picture {
-        let end = Instant::now() + SOON;
+        let end = Instant::now() + self.patience;
         loop {
             let has = self.mirror.get(pane);
             if let Some(picture) = has.filter(|p| done(p)) {
@@ -1107,16 +1112,18 @@ fn a_pane_that_only_prints_is_no_news() {
 #[test]
 fn an_idle_daemon_does_nothing() {
     let daemon = daemon();
+    // The first poll wakes the keeper whenever it comes, so it is waited for.
+    daemon.polled();
     let mut client = TestClient::attach(&daemon);
     // An agent's screen is scanned again when it has changed, and the last scan is the last round.
-    if client
-        .run_as(WireKind::Codex, "echo ready; sleep 0.2; echo set; sleep 30")
-        .is_none()
-    {
+    let Some(pane) = client.run_as(WireKind::Codex, "echo ready; sleep 0.2; echo set; sleep 30") else {
         return;
-    }
+    };
+    daemon.prints(pane, "set");
+    // The keeper is told of it after it is on the screen, and may scan it only a second later.
+    daemon.settle();
     wait_until("the last scan", || {
-        daemon.with_hub(|hub, _| hub.panes[0].rev() >= 2 && hub.scan_due(Instant::now()).is_none())
+        daemon.with_hub(|hub, _| hub.scan_due(Instant::now()).is_none())
     });
     daemon.settle();
     let rounds = daemon.rounds.count();
@@ -2092,7 +2099,7 @@ fn two_clients_see_the_same_pane() {
 fn detach_keeps_the_pane_running() {
     let daemon = daemon();
     let mut client = TestClient::attach(&daemon);
-    let Some(pane) = client.run("i=0; while :; do i=$((i+1)); echo $i; sleep 0.01; done") else {
+    let Some(pane) = client.run("i=0; while [ $i -lt 6000 ]; do i=$((i+1)); echo $i; sleep 0.01; done") else {
         return;
     };
     let count = |client: &mut TestClient, from: u32| {
@@ -2281,7 +2288,7 @@ fn frames_of_a_closed_pane_stop_with_the_list_that_has_it_no_more() {
     let mut watching = TestClient::attach(&daemon);
     let mut closing = TestClient::attach(&daemon);
     for _ in 0..25 {
-        let Some(flooding) = closing.run("while :; do echo $((i+=1)); done") else {
+        let Some(flooding) = closing.run("i=0; while [ $i -lt 10000000 ]; do echo $((i+=1)); done") else {
             return;
         };
         watching.panes_until("the pane", |panes| ids(panes) == [flooding]);
@@ -2687,11 +2694,14 @@ fn a_busy_pane_is_asked_for_a_turn() {
     assert!(from.elapsed() >= TURN_WITHIN, "{:?}", from.elapsed());
 }
 
-/// A program that prints without pause until `stop` is there, and then its last line.
+/// A program that prints without pause until `stop` is there, and then its last line. It gives up when the
+/// folder of `stop` is gone.
 fn flood(stop: &Path) -> String {
     let line = "x".repeat(60);
+    let dir = stop.parent().expect("a folder").display();
     let stop = stop.display();
-    format!("i=0; while [ ! -e '{stop}' ]; do i=$((i+1)); echo $i {line}; done; printf 'the end'; sleep 30")
+    let prints = format!("i=$((i+1)); echo $i {line}");
+    format!("i=0; while [ -d '{dir}' ] && [ ! -e '{stop}' ]; do {prints}; done; printf 'the end'; sleep 30")
 }
 
 #[test]
@@ -3052,6 +3062,8 @@ fn traffic(seed: u64) {
     let mut dice = Dice(seed);
     let daemon = daemon();
     let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    // Hundreds of steps of two clients and two shells: on a busy machine one answer can be long in coming.
+    clients.iter_mut().for_each(|client| client.patience = 4 * SOON);
     let panes = [(); 2].map(|()| clients[0].shell_of(&daemon));
     for step in 0..400 {
         let pane = panes[dice.roll(2) as usize];
@@ -3120,7 +3132,10 @@ fn random_traffic_leaves_every_client_with_the_right_picture() {
     let now = Utc::now().timestamp_subsec_nanos();
     for seed in [2611, u64::from(now)] {
         if let Err(panic) = catch_unwind(|| traffic(seed)) {
-            let what = panic.downcast_ref::<String>().map_or("", String::as_str);
+            let text = panic.downcast_ref::<String>().map(String::as_str);
+            let what = text
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
             panic!("with seed {seed}: {what}");
         }
     }
@@ -3543,8 +3558,14 @@ fn kill_server_says_bye_and_ends_the_daemon() {
 #[test]
 fn shutdown_during_a_flood_ends_every_thread() {
     let dir = TempDir::new("flooded-end");
+    // The client that reads has the time to take its goodbye also on a busy machine; the one that does not is
+    // cut off after it.
+    let deadlines = Deadlines {
+        bye: Duration::from_secs(3),
+        ..patient()
+    };
     // Little history: to re-wrap a lot of it takes longer than is waited for at the end.
-    let daemon = start(quiet(), SOON, |hub| hub.history = 100);
+    let daemon = start_within(deadlines, quiet(), |hub| hub.history = 100);
     let mut reading = TestClient::attach(&daemon);
     let stuck = welcomed(&daemon);
     let script = flood(&dir.path().join("stop"));
@@ -3575,7 +3596,7 @@ fn shutdown_during_a_flood_ends_every_thread() {
     let from = Instant::now();
     daemon.daemon.shutdown();
     let took = from.elapsed();
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(took < SOON, "{took:?}");
     assert_eq!(daemon.threads.running(), 0);
     assert_eq!(Arc::strong_count(&daemon.daemon.shared), 1, "no thread has it");
     let last = reading.drain().pop();

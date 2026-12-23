@@ -307,9 +307,11 @@ mod tests {
         read().unwrap()
     }
 
-    /// A program that does not mind a hang-up. The pid is its own.
+    /// A program that does not mind a hang-up. The pid is its own. It ends by itself after a minute, should
+    /// a test leave it behind.
     fn stubborn() -> Option<(Run, u32)> {
-        Run::ready(|file| format!("trap '' HUP; echo $$ > '{file}'; while :; do sleep 0.1; done"))
+        let loops = "i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
+        Run::ready(|file| format!("trap '' HUP; echo $$ > '{file}'; {loops}"))
     }
 
     /// A program that ends with the hang-up, and has started another one that does not mind it. The pid is
@@ -365,7 +367,8 @@ mod tests {
         let done = dir.path().join("done");
         let line = |file: &str| {
             let done = done.display();
-            format!("trap \"sleep 0.3; echo > '{done}'; exit 5\" HUP; echo $$ > '{file}'; while :; do sleep 0.05; done")
+            let loops = "i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            format!("trap \"sleep 0.3; echo > '{done}'; exit 5\" HUP; echo $$ > '{file}'; {loops}")
         };
         let Some((run, _)) = Run::ready(line) else {
             return;

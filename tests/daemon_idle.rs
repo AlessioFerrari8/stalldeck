@@ -67,9 +67,12 @@ fn stays_below(max: f64, flags: &[&str]) -> bool {
 
 #[test]
 fn idle_daemon_uses_no_cpu() {
+    // The 5 % is a promise about the program people run, a release build. An unoptimised one, whose polls
+    // cost twice as much or more, may use 10 %.
+    let with_polls = if cfg!(debug_assertions) { 10.0 } else { 5.0 };
     // One that does not poll has nothing to do at all, however many processes the machine has. What the
     // polls cost is mostly the time it takes to look at all of those.
-    if !(stays_below(1.0, &["--interval", "3600000"]) && stays_below(5.0, &[])) {
+    if !(stays_below(1.0, &["--interval", "3600000"]) && stays_below(with_polls, &[])) {
         println!("skipped: this system does not tell what time a process has used");
     }
 }

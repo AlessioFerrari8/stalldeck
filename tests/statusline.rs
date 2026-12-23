@@ -3,6 +3,9 @@
 //! writes a state file and says nothing, whatever it is given. The Windows twin is
 //! `tests/windows.rs::the_tap_writes_where_told`.
 
+mod common;
+
+use common::TempDir;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -13,14 +16,14 @@ const DOCS: &str = r#"{"session_id":"abc123-def","model":{"display_name":"Opus"}
 "rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},
 "seven_day":{"used_percentage":41.2,"resets_at":1738857600}}}"#;
 
-/// A fresh empty directory in the temp directory, made with `mkdir -m` so that no test names
-/// a platform item.
-fn scratch(name: &str, mode: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stalldeck-statusline-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+/// A fresh empty directory, made with `mkdir -m` so that no test names a platform item. It goes
+/// with what is in it when the first value is dropped.
+fn scratch(name: &str, mode: &str) -> (TempDir, PathBuf) {
+    let temp = TempDir::new(&format!("statusline-{name}"));
+    let dir = temp.path().join("d");
     let made = Command::new("mkdir").args(["-m", mode]).arg(&dir).status().unwrap();
     assert!(made.success());
-    dir
+    (temp, dir)
 }
 
 /// Runs the tap with `input` on stdin; `setup` adjusts the child's command (env only there).
@@ -96,7 +99,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn payload_becomes_a_state_file() {
-    let dir = scratch("payload", "700");
+    let (_dir_temp, dir) = scratch("payload", "700");
     let (out, _) = with_dir(DOCS.as_bytes(), &dir);
     silent(&out);
     let file = dir.join("claude/abc123-def.json");
@@ -109,7 +112,7 @@ fn payload_becomes_a_state_file() {
 
 #[test]
 fn no_rate_limits_still_writes_the_file() {
-    let dir = scratch("nolimits", "700");
+    let (_dir_temp, dir) = scratch("nolimits", "700");
     let (out, _) = with_dir(br#"{"session_id":"abc123-def","rate_limits":null}"#, &dir);
     silent(&out);
     let text = std::fs::read_to_string(dir.join("claude/abc123-def.json")).unwrap();
@@ -121,7 +124,7 @@ fn no_rate_limits_still_writes_the_file() {
 
 #[test]
 fn garbage_exits_zero_and_writes_nothing() {
-    let dir = scratch("garbage", "700");
+    let (_dir_temp, dir) = scratch("garbage", "700");
     for input in [&b"not json"[..], b"", b"[1,2]", b"{\"x\":1}"] {
         let (out, _) = with_dir(input, &dir);
         silent(&out);
@@ -131,7 +134,7 @@ fn garbage_exits_zero_and_writes_nothing() {
 
 #[test]
 fn a_bad_session_id_writes_nothing() {
-    let dir = scratch("badid", "700");
+    let (_dir_temp, dir) = scratch("badid", "700");
     let (out, _) = with_dir(br#"{"session_id":"../../etc/x","rate_limits":null}"#, &dir);
     silent(&out);
     assert!(files(&dir).is_empty());
@@ -139,7 +142,7 @@ fn a_bad_session_id_writes_nothing() {
 
 #[test]
 fn oversized_stdin_is_tolerated() {
-    let dir = scratch("big", "700");
+    let (_dir_temp, dir) = scratch("big", "700");
     let mut input = br#"{"session_id":"abc123-def","pad":""#.to_vec();
     input.resize(3 << 20, b'a');
     input.extend_from_slice(b"\"}");
@@ -154,7 +157,7 @@ fn oversized_stdin_is_tolerated() {
 
 #[test]
 fn a_wide_limits_dir_is_not_used() {
-    let dir = scratch("wide", "755");
+    let (_dir_temp, dir) = scratch("wide", "755");
     let (out, _) = with_dir(DOCS.as_bytes(), &dir);
     silent(&out);
     assert!(files(&dir).is_empty());
@@ -164,7 +167,7 @@ fn a_wide_limits_dir_is_not_used() {
 #[test]
 fn without_an_argument_the_environment_decides() {
     // STALLDECK_LIMITS_DIR first.
-    let dir = scratch("env", "700");
+    let (_dir_temp, dir) = scratch("env", "700");
     let (out, _) = tap(DOCS.as_bytes(), |c| {
         c.arg("__statusline").env("STALLDECK_LIMITS_DIR", &dir);
     });
@@ -172,7 +175,7 @@ fn without_an_argument_the_environment_decides() {
     assert!(dir.join("claude/abc123-def.json").exists());
 
     // Else `<runtime dir>/limits`, the runtime dir from XDG_RUNTIME_DIR.
-    let xdg = scratch("xdg", "700");
+    let (_xdg_temp, xdg) = scratch("xdg", "700");
     let (out, _) = tap(DOCS.as_bytes(), |c| {
         c.arg("__statusline")
             .env_remove("STALLDECK_LIMITS_DIR")
@@ -185,7 +188,7 @@ fn without_an_argument_the_environment_decides() {
 
 #[test]
 fn an_empty_environment_variable_falls_back_to_the_runtime_dir() {
-    let xdg = scratch("empty", "700");
+    let (_xdg_temp, xdg) = scratch("empty", "700");
     let (out, _) = tap(DOCS.as_bytes(), |c| {
         c.arg("__statusline")
             .env("STALLDECK_LIMITS_DIR", "")
@@ -197,8 +200,8 @@ fn an_empty_environment_variable_falls_back_to_the_runtime_dir() {
 
 #[test]
 fn the_argument_beats_the_environment() {
-    let arg = scratch("arg", "700");
-    let env = scratch("argenv", "700");
+    let (_arg_temp, arg) = scratch("arg", "700");
+    let (_env_temp, env) = scratch("argenv", "700");
     let (out, _) = tap(DOCS.as_bytes(), |c| {
         c.arg("__statusline").arg(&arg).env("STALLDECK_LIMITS_DIR", &env);
     });
@@ -211,7 +214,7 @@ fn the_argument_beats_the_environment() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_panic_is_silent_and_exits_zero() {
-    let dir = scratch("panic", "700");
+    let (_dir_temp, dir) = scratch("panic", "700");
     let (out, _) = tap(DOCS.as_bytes(), |c| {
         c.arg("__statusline").arg(&dir).env("STALLDECK_TEST_PANIC", "1");
     });
