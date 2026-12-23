@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
-use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{ArgGroup, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
     MouseButton, MouseEvent, MouseEventKind,
@@ -123,22 +123,71 @@ enum Command {
 /// The arguments of the deck that `attach` does not take: they open panes.
 const OPENS_PANES: [&str; 4] = ["specs", "layout", "last", "resume"];
 
+/// The deck's arguments that `attach` takes: all that open no panes.
+fn attach_takes(command: &clap::Command) -> impl Iterator<Item = &clap::Arg> {
+    command
+        .get_arguments()
+        .filter(|a| !OPENS_PANES.contains(&a.get_id().as_str()))
+}
+
+/// The shape of the command line. What `attach` takes can be typed after its name as well as before it.
+fn command() -> clap::Command {
+    let command = Args::command();
+    // `--socket` is global, and stands there already.
+    let own: Vec<clap::Arg> = attach_takes(&command).filter(|a| !a.is_global_set()).cloned().collect();
+    command.mut_subcommand("attach", |attach| attach.args(own))
+}
+
+/// The line of an `attach` with all that was typed before the name, which is how it is read. Of a flag typed
+/// on both sides the one after the name counts.
+fn all_before_attach(before: &ArgMatches, after: &ArgMatches) -> Vec<OsString> {
+    let mut line = vec![OsString::from("stalldeck")];
+    let command = Args::command();
+    for arg in attach_takes(&command) {
+        let id = arg.get_id().as_str();
+        let typed = [after, before].into_iter().find(|matches| was_typed(matches, id));
+        let (Some(matches), Some(long)) = (typed, arg.get_long()) else {
+            continue;
+        };
+        if !arg.get_action().takes_values() {
+            line.push(format!("--{long}").into());
+            continue;
+        }
+        for value in matches.get_raw(id).into_iter().flatten() {
+            let mut word = OsString::from(format!("--{long}="));
+            word.push(value);
+            line.push(word);
+        }
+    }
+    line.push("attach".into());
+    line
+}
+
+/// Whether `id` was typed, and is not there as a default or from a variable.
+fn was_typed(matches: &ArgMatches, id: &str) -> bool {
+    matches.value_source(id) == Some(ValueSource::CommandLine)
+}
+
 /// The command line. A flag of the deck beside a subcommand is a mistake that is not passed over: only
 /// `--socket` means something to all of them, and `attach`, which is a deck, takes those that open nothing.
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Error> {
-    let mut command = Args::command();
-    let matches = command.try_get_matches_from_mut(args)?;
-    let typed = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    let mut command = command();
+    let mut matches = command.try_get_matches_from_mut(args)?;
     if let Some(subcommand) = matches.subcommand_name() {
         let taken = |id: &str| id == "socket" || subcommand == "attach" && !OPENS_PANES.contains(&id);
         let stray = command
             .get_arguments()
-            .find(|a| !taken(a.get_id().as_str()) && typed(a.get_id().as_str()));
+            .find(|a| !taken(a.get_id().as_str()) && was_typed(&matches, a.get_id().as_str()));
         if let Some(stray) = stray {
             let text = format!("`{stray}` cannot be used with `{subcommand}`");
             return Err(command.error(ErrorKind::ArgumentConflict, text));
         }
     }
+    if let Some(after) = matches.subcommand_matches("attach") {
+        let line = all_before_attach(&matches, after);
+        matches = command.try_get_matches_from_mut(line)?;
+    }
+    let typed = |id: &str| was_typed(&matches, id);
     let typed = Typed {
         history: typed("history"),
         interval: typed("interval"),
@@ -817,6 +866,28 @@ mod tests {
         assert_eq!(command(&client.split(' ').collect::<Vec<_>>()), Some(Command::Attach));
         for stray in [vec!["--last", "attach"], vec!["-l", "work", "attach"]] {
             assert_eq!(parse(&stray).err(), Some(ErrorKind::ArgumentConflict), "{stray:?}");
+        }
+        // They can be typed after it as well.
+        let words = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+        let line = "attach --no-bell --summary --prefix ctrl-b --theme mono --color 16 --history 900 --no-notify";
+        let after = parse(&words(line)).unwrap();
+        assert_eq!(after.command, Some(Command::Attach));
+        assert!(after.no_bell && after.summary && after.start.no_notify);
+        assert_eq!((after.prefix.as_str(), after.start.history), ("ctrl-b", 900));
+        assert!(matches!(
+            (after.theme, after.color),
+            (Palette::Mono, Some(DepthArg::Ansi16))
+        ));
+        assert!(after.typed.history && after.typed.no_notify && !after.typed.interval);
+        // What is typed there stands over what was typed before it, and nothing else changes.
+        let both = parse(&words("--no-bell --prefix ctrl-b --interval 300 attach --interval 400")).unwrap();
+        assert!(both.no_bell && both.typed.interval);
+        assert_eq!((both.prefix.as_str(), both.start.interval), ("ctrl-b", 400));
+        for stray in ["attach --last", "attach -l work", "attach --resume", "attach shell"] {
+            assert_eq!(parse(&words(stray)).err(), Some(ErrorKind::UnknownArgument), "{stray}");
+        }
+        for stray in ["ls --theme mono", "kill-server --summary"] {
+            assert_eq!(parse(&words(stray)).err(), Some(ErrorKind::UnknownArgument), "{stray}");
         }
         assert_eq!(parse(&["ls", "shell"]).err(), Some(ErrorKind::UnknownArgument));
         let after_a_pane = parse(&["shell", "ls"]).unwrap();
