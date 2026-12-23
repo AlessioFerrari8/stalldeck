@@ -1644,8 +1644,9 @@ fn two_clients_load_a_layout_once() {
 /// loaded, stays as it is, also when the daemon ends before all of it is there.
 #[test]
 fn a_load_that_is_cut_short_leaves_last_as_it_was() {
-    // Held at the second start of three, and at the last one: what follows the end differs.
-    for held_up in [2, 3] {
+    // Held at the second start of three, and at the last one: what follows the end differs. And the end may
+    // save and close the panes while that start is still held, which is the usual order on a SIGTERM.
+    for (held_up, ends_first) in [(2, false), (3, false), (2, true)] {
         let dir = TempDir::new("load-cut");
         save(&dir, "last", &[&temp(), "/", &temp()], 0);
         let whole = layout::load(dir.path(), "last").unwrap();
@@ -1673,7 +1674,13 @@ fn a_load_that_is_cut_short_leaves_last_as_it_was() {
         );
 
         daemon.daemon.shared.begin_end("a test is over");
-        drop(go_on);
+        thread::scope(|scope| {
+            if ends_first {
+                scope.spawn(|| daemon.daemon.shutdown());
+                wait_until("the end to close the panes", || daemon.panes().is_empty());
+            }
+            drop(go_on);
+        });
         wait_until("the load to be over", || {
             daemon.with_hub(|_, audience| audience.begin_load().is_some())
         });
