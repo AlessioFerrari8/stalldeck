@@ -905,19 +905,10 @@ mod tests {
 
     #[test]
     fn a_dropped_pane_is_killed_at_once() {
-        // One that makes a file when it is hung up, and goes on. A dropped pane is not hung up first, which
-        // would give it GRACE to clean up: it is killed, however long a busy machine takes to reap it.
-        let dir = TempDir::new("dropped");
-        let hung_up = dir.path().join("hung-up");
-        let script = format!(
-            "trap \"echo > '{}'\" HUP; echo ready; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
-            hung_up.display()
-        );
-        let Some((mut pane, _)) = run(&script, None) else {
+        let Some((pane, pid)) = stubborn() else {
             return;
         };
-        wait_until("it to be ready", || screen_text(&mut pane).contains("ready"));
-        let pid = pane.pid.expect("its pid");
+        let program = pane.program.clone();
         let from = Instant::now();
         drop(pane);
         assert!(
@@ -925,8 +916,10 @@ mod tests {
             "it took {:?}",
             from.elapsed()
         );
+        // Told by the time the drop returns, and not to hang up, which would give it GRACE. A busy machine can
+        // take long to reap it.
+        assert_eq!(program.told(), Some(End::Kill));
         leaves(pid);
-        assert!(!hung_up.exists(), "it was hung up before it was killed");
     }
 
     #[test]

@@ -157,6 +157,12 @@ impl Program {
         (empty || life.told == Some(End::Kill)) && life.reap()
     }
 
+    /// For tests: what it was told last.
+    #[cfg(test)]
+    pub fn told(&self) -> Option<End> {
+        lock(&self.life).told
+    }
+
     /// For tests that count the signals: none is sent from now on.
     #[cfg(test)]
     pub fn only_count(&self) -> platform::Sent {
@@ -430,11 +436,12 @@ mod tests {
             return;
         };
         let endings = Arc::new(Endings::default());
-        let from = Instant::now();
         endings.end(&run.0, End::HangUp);
         endings.end(&run.0, End::Kill);
+        // Not left to the thread, which kills when GRACE is over. What was sent says it, however long a busy
+        // machine takes over the rest.
+        assert_eq!(run.0.told(), Some(End::Kill));
         assert_eq!(endings.wait(Duration::from_secs(15)), 0);
-        assert!(from.elapsed() < GRACE, "it took {:?}", from.elapsed());
         assert!(run.0.is_gone());
     }
 
