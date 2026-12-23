@@ -1,9 +1,9 @@
 //! What waits to be written to one client, and what its sender waits for.
 
 use super::lock;
-use crate::proto::{DaemonMsg, encoded_len};
+use crate::proto::{DaemonMsg, PaneId, encoded_len};
 use crate::pty::Watcher;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::mem::discriminant;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,14 +112,32 @@ pub enum Next {
     End,
 }
 
+/// Panes that a look found it too early for, and when the first of them can be looked at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOff {
+    pub panes: HashSet<PaneId>,
+    pub until: Option<Instant>,
+}
+
+impl PutOff {
+    /// Adds `pane`, which can be looked at from `at` on.
+    pub fn add(&mut self, pane: PaneId, at: Instant) {
+        self.panes.insert(pane);
+        self.until = Some(self.until.map_or(at, |until| until.min(at)));
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     state: State,
     queue: Queue,
-    /// Something has happened since the sender last looked at the panes.
-    moved: bool,
-    /// The sender waits for a time to come, and not for something to happen on the panes.
-    held: bool,
+    /// The panes that have changed since the sender last looked at them.
+    moved: HashSet<PaneId>,
+    /// Whether anything else calls for a look: what the client wants to see of the panes, or a message,
+    /// which can be about them.
+    look: bool,
+    /// What the sender waits for a time to look at. Until then it is not woken for these.
+    put_off: PutOff,
 }
 
 /// The queue between whoever has something to tell a client and the thread that writes to it, the
@@ -157,29 +175,31 @@ impl Outbox {
     /// Waits for the next thing to do: a message to write before anything else, then a look at the
     /// panes.
     ///
-    /// After a look that came too early for some pane, `until` is when to look again. Until then
-    /// only a message or the end is waited for: a pane that prints without pause would wake the
-    /// sender for each piece of its output, to find out again that it is too early.
-    pub fn next(&self, until: Option<Instant>) -> Next {
+    /// `put_off` is what the last look came too early for. Until its time has come a change of these
+    /// panes is not waited for: one that prints without pause would wake the sender for each piece of its
+    /// output, to find out again that it is too early. Another pane does not wait for them.
+    pub fn next(&self, put_off: PutOff) -> Next {
         let mut inner = lock(&self.inner);
+        inner.put_off = put_off;
         loop {
             #[cfg(test)]
             self.turns.fetch_add(1, Ordering::Relaxed);
             if let Some(msg) = inner.queue.pop() {
                 // It can be about the panes: that one is closed, for example.
-                inner.moved = true;
+                inner.look = true;
                 return Next::Write(msg);
             }
             if inner.state != State::Open {
                 return Next::End;
             }
+            let until = inner.put_off.until;
             let left = until.map(|at| at.saturating_duration_since(Instant::now()));
-            if left.map_or(inner.moved, |left| left.is_zero()) {
+            if inner.look || left.is_some_and(|left| left.is_zero()) || !inner.moved.is_subset(&inner.put_off.panes) {
                 // Taken down before the look, so that what happens during it brings the next one.
-                inner.moved = false;
+                inner.look = false;
+                inner.moved.clear();
                 return Next::Look;
             }
-            inner.held = left.is_some();
             inner = match left {
                 None => self.changed.wait(inner).unwrap_or_else(PoisonError::into_inner),
                 Some(left) => {
@@ -194,6 +214,14 @@ impl Outbox {
     pub fn is_urgent(&self) -> bool {
         let inner = lock(&self.inner);
         inner.state != State::Open || !inner.queue.waiting.is_empty()
+    }
+
+    /// Has the sender look at the panes, whatever has happened on them.
+    pub fn look_again(&self) {
+        let news = !std::mem::replace(&mut lock(&self.inner).look, true);
+        if news {
+            self.changed.notify_one();
+        }
     }
 
     /// Ends it at once, with what still waits in it.
@@ -215,13 +243,11 @@ impl Inner {
     }
 }
 
-/// Also called when it is not a pane that changed but what the client wants to see of it.
 impl Watcher for Outbox {
-    fn changed(&self) {
+    fn changed(&self, pane: PaneId) {
         let mut inner = lock(&self.inner);
-        // It has been woken already if there was something before this.
-        let news = !std::mem::replace(&mut inner.moved, true);
-        let wake = news && !inner.held;
+        // It has been woken already if this pane had changed before.
+        let wake = inner.moved.insert(pane) && !inner.put_off.panes.contains(&pane);
         drop(inner);
         if wake {
             self.changed.notify_one();
@@ -330,7 +356,7 @@ mod tests {
         assert_eq!(outbox.push(alert("x")), Pushed::Full);
         assert_eq!(outbox.push(alert("x")), Pushed::Closed, "it is told once");
         assert!(outbox.is_closed());
-        assert_eq!(outbox.next(None), Next::End);
+        assert_eq!(outbox.next(PutOff::default()), Next::End);
     }
 
     #[test]
@@ -340,13 +366,17 @@ mod tests {
         assert_eq!(outbox.push(alert("before")), Pushed::Queued);
         assert_eq!(outbox.push(bye.clone()), Pushed::Queued);
         assert_eq!(outbox.push(alert("after")), Pushed::Closed);
-        outbox.changed();
+        outbox.changed(1);
         assert!(!outbox.is_closed(), "what waits still goes out");
-        assert_eq!(outbox.next(None), Next::Write(alert("before")));
+        assert_eq!(outbox.next(PutOff::default()), Next::Write(alert("before")));
         assert!(outbox.is_urgent());
-        assert_eq!(outbox.next(None), Next::Write(bye));
+        assert_eq!(outbox.next(PutOff::default()), Next::Write(bye));
         assert!(outbox.is_urgent(), "to end is as well");
-        assert_eq!(outbox.next(None), Next::End, "and it does not wait for more");
+        assert_eq!(
+            outbox.next(PutOff::default()),
+            Next::End,
+            "and it does not wait for more"
+        );
     }
 
     #[test]
@@ -355,14 +385,16 @@ mod tests {
         // Not waited for without a limit: a look that does not come is to fail and not to hang.
         let next = || {
             let sender = outbox.clone();
-            in_thread(move || sender.next(None)).recv_timeout(SOON).unwrap()
+            in_thread(move || sender.next(PutOff::default()))
+                .recv_timeout(SOON)
+                .unwrap()
         };
         assert!(!outbox.is_urgent());
-        outbox.changed();
+        outbox.changed(1);
         for msg in [alert("one"), alert("two")] {
             assert_eq!(outbox.push(msg), Pushed::Queued);
         }
-        outbox.changed();
+        outbox.changed(1);
         assert!(outbox.is_urgent());
         assert_eq!(next(), Next::Write(alert("one")));
         assert_eq!(next(), Next::Write(alert("two")));
@@ -371,15 +403,15 @@ mod tests {
         assert_eq!(outbox.push(alert("three")), Pushed::Queued);
         assert_eq!(next(), Next::Write(alert("three")));
         assert_eq!(next(), Next::Look);
-        let past = Some(Instant::now());
+        let past = put_off(1, Instant::now());
         assert_eq!(outbox.next(past), Next::Look, "its time has come, whatever happened");
     }
 
     /// Has a sender of `outbox` wait for what is next, and returns once it does wait.
-    fn waiting(outbox: &Arc<Outbox>, until: Option<Instant>) -> Receiver<(Next, Instant)> {
+    fn waiting(outbox: &Arc<Outbox>, put_off: PutOff) -> Receiver<(Next, Instant)> {
         let turns = outbox.turns.load(Ordering::Relaxed);
         let sender = outbox.clone();
-        let next = in_thread(move || (sender.next(until), Instant::now()));
+        let next = in_thread(move || (sender.next(put_off), Instant::now()));
         wait_until("the sender to wait", || {
             // It holds the lock from its first turn until it waits.
             outbox.turns.load(Ordering::Relaxed) > turns && outbox.inner.try_lock().is_ok()
@@ -389,17 +421,48 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(10);
 
+    fn put_off(pane: PaneId, until: Instant) -> PutOff {
+        let mut put_off = PutOff::default();
+        put_off.add(pane, until);
+        put_off
+    }
+
+    /// The echo of what is typed in a pane does not wait for the next picture of one that floods beside it.
+    #[test]
+    fn a_pane_that_is_put_off_does_not_hold_up_another() {
+        let outbox = Arc::new(Outbox::default());
+        let far = put_off(1, Instant::now() + Duration::from_secs(3600));
+        let next = waiting(&outbox, far.clone());
+        outbox.changed(1);
+        outbox.changed(2);
+        assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Look);
+        // Nor does it when it changed during the look that put the other one off.
+        outbox.changed(2);
+        outbox.changed(1);
+        assert_eq!(outbox.next(far.clone()), Next::Look);
+        // What the client wants to see can have changed for any of them.
+        let next = waiting(&outbox, far.clone());
+        outbox.look_again();
+        assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Look);
+        // The first one still waits for its time.
+        let next = waiting(&outbox, far);
+        outbox.changed(1);
+        assert!(next.recv_timeout(Duration::from_millis(20)).is_err());
+        outbox.close();
+        assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
+    }
+
     #[test]
     fn a_sender_waits_for_whatever_comes_first() {
         let outbox = Arc::new(Outbox::default());
-        let next = waiting(&outbox, None);
-        outbox.changed();
+        let next = waiting(&outbox, PutOff::default());
+        outbox.changed(1);
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Look);
-        let next = waiting(&outbox, None);
+        let next = waiting(&outbox, PutOff::default());
         outbox.push(alert("x"));
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Write(alert("x")));
-        assert_eq!(outbox.next(None), Next::Look);
-        let next = waiting(&outbox, None);
+        assert_eq!(outbox.next(PutOff::default()), Next::Look);
+        let next = waiting(&outbox, PutOff::default());
         outbox.close();
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
     }
@@ -408,19 +471,19 @@ mod tests {
     fn a_sender_that_is_held_back_is_not_woken_by_the_panes() {
         let outbox = Arc::new(Outbox::default());
         let at = Instant::now() + Duration::from_millis(200);
-        let next = waiting(&outbox, Some(at));
+        let next = waiting(&outbox, put_off(1, at));
         let turns = outbox.turns.load(Ordering::Relaxed);
         for _ in 0..100 {
-            outbox.changed();
+            outbox.changed(1);
             thread::sleep(Duration::from_micros(100));
         }
         assert_eq!(outbox.turns.load(Ordering::Relaxed), turns);
         let (look, came) = next.recv_timeout(SOON).unwrap();
         assert!(look == Next::Look && came >= at);
         // What happened meanwhile is seen by that look.
-        let next = waiting(&outbox, None);
+        let next = waiting(&outbox, PutOff::default());
         assert!(next.recv_timeout(Duration::from_millis(20)).is_err());
-        outbox.changed();
+        outbox.changed(1);
         assert_eq!(
             next.recv_timeout(SOON).unwrap().0,
             Next::Look,
@@ -428,11 +491,12 @@ mod tests {
         );
 
         // A message or the end does wake it.
-        let far = Some(Instant::now() + Duration::from_secs(3600));
-        let next = waiting(&outbox, far);
+        let far = put_off(1, Instant::now() + Duration::from_secs(3600));
+        let next = waiting(&outbox, far.clone());
         outbox.push(alert("x"));
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Write(alert("x")));
-        let next = waiting(&outbox, far);
+        assert_eq!(outbox.next(far.clone()), Next::Look, "it can be about the panes");
+        let next = waiting(&outbox, far.clone());
         outbox.close();
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
     }

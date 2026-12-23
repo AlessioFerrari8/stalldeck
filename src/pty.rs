@@ -123,13 +123,15 @@ impl ClientEnv {
 /// Who is told of what changes on the panes it watches. Every change of a screen wakes whoever waits
 /// for the [`Wake`] that all panes share; this is for who is only after some of them.
 pub trait Watcher: Send + Sync {
-    /// The screen of a pane has changed. Called by the thread that changed it, often thousands of
-    /// times a second: it is not to wait for anything.
-    fn changed(&self);
+    /// The screen of the pane `id` has changed. Called by the thread that changed it, often thousands
+    /// of times a second: it is not to wait for anything.
+    fn changed(&self, id: u64);
 }
 
 /// How others learn that a pane's screen has changed.
 struct Changes {
+    /// The number of the pane.
+    id: u64,
     /// Bumped after each change, by the reader thread and by a resize; read without any lock.
     rev: AtomicU64,
     /// The one all panes share.
@@ -141,8 +143,9 @@ struct Changes {
 }
 
 impl Changes {
-    fn new(wake: Arc<Wake>) -> Changes {
+    fn new(id: u64, wake: Arc<Wake>) -> Changes {
         Changes {
+            id,
             rev: AtomicU64::new(0),
             wake,
             watchers: Mutex::default(),
@@ -160,7 +163,7 @@ impl Changes {
         self.wake.raise();
         lock(&self.watchers).retain(|(_, watcher)| {
             let there = watcher.upgrade();
-            there.iter().for_each(|w| w.changed());
+            there.iter().for_each(|w| w.changed(self.id));
             there.is_some()
         });
     }
@@ -317,7 +320,7 @@ impl Pane {
         let (input, queued) = mpsc::channel::<Vec<u8>>();
         let screen = Screen::new(Emulator::new(rows, cols, history));
         let exited = Arc::new(AtomicBool::new(false));
-        let changes = Arc::new(Changes::new(wake));
+        let changes = Arc::new(Changes::new(id, wake));
         let sizing = Sizing {
             wanted: Mutex::new((rows, cols)),
             pty: Mutex::new((pair.master, (rows, cols))),
@@ -724,7 +727,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let s = screen.clone();
         std::thread::spawn(move || {
-            read_output(Box::new(reader), &s, &input, &Changes::new(Arc::default()));
+            read_output(Box::new(reader), &s, &input, &Changes::new(1, Arc::default()));
             let _ = done.send(());
         });
         feed(&mut writer, &screen);
@@ -751,7 +754,7 @@ mod tests {
         let screen = Screen::new(Emulator::new(5, 20, 10));
         let (input, _queued) = mpsc::channel();
         let (wake, exited) = (Arc::new(Wake::default()), AtomicBool::new(false));
-        let changes = Changes::new(wake.clone());
+        let changes = Changes::new(1, wake.clone());
         std::thread::scope(|s| {
             s.spawn(|| reader_thread(Box::new(Boom), &screen, &input, &pane.program, &exited, &changes));
         });
@@ -1101,7 +1104,7 @@ mod tests {
         #[derive(Default)]
         struct Count(AtomicU64);
         impl Watcher for Count {
-            fn changed(&self) {
+            fn changed(&self, _: u64) {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }

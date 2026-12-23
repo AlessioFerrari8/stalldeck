@@ -6,7 +6,7 @@
 
 use super::Shared;
 use super::client::Client;
-use super::outbox::Next;
+use super::outbox::{Next, PutOff};
 use super::report::Why;
 use super::view::Glance;
 use crate::proto::{DaemonMsg, FrameError, FrameMsg, PaneId, write_frame};
@@ -71,15 +71,15 @@ impl<'a> Sender<'a> {
 
     /// Until there will be nothing more to send, or the connection is over.
     fn run(&mut self) {
-        let mut until = None;
+        let mut put_off = PutOff::default();
         loop {
-            let done = match self.client.outbox.next(until) {
+            let done = match self.client.outbox.next(std::mem::take(&mut put_off)) {
                 Next::Write(msg) => self.write(&msg).map(|sent| {
                     if !sent {
                         self.client.report_skipped(&msg);
                     }
                 }),
-                Next::Look => self.draw().map(|again| until = again),
+                Next::Look => self.draw().map(|again| put_off = again),
                 Next::End => Err(Over),
             };
             if done.is_err() {
@@ -98,24 +98,25 @@ impl<'a> Sender<'a> {
         }
     }
 
-    /// Sends what is new on the panes the client shows. Returns when the first of those that could not
-    /// be looked at now can be, or `None` when there is no need to before something happens.
-    pub fn draw(&mut self) -> Result<Option<Instant>, Over> {
-        let mut again = Vec::new();
+    /// Sends what is new on the panes the client shows. Returns those that could not be looked at now.
+    pub fn draw(&mut self) -> Result<PutOff, Over> {
+        let mut again = PutOff::default();
         for shown in self.shown() {
             // The messages go first, and they are not to wait for the rest of the panes. It also
             // means that no picture of a pane goes out after the list that has it no more: that list
             // was queued after the pane was found in the Hub.
             if self.client.outbox.is_urgent() {
-                return Ok(Some(Instant::now()));
+                // All of them are to be looked at again right after those.
+                again.until = Some(Instant::now());
+                return Ok(again);
             }
             match self.look(&shown) {
                 Look::Same => {}
-                Look::Later(at) => again.push(at),
+                Look::Later(at) => again.add(shown.pane, at),
                 Look::New(frame) => self.send(frame)?,
             }
         }
-        Ok(again.into_iter().min())
+        Ok(again)
     }
 
     /// The panes the client shows. What was kept of panes that are closed goes, whether they were

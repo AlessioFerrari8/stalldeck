@@ -2564,7 +2564,7 @@ fn the_first_pane_that_can_be_looked_at_says_when() {
         let from = Instant::now();
         sender.draw().unwrap();
         change(rows + 1);
-        let again = sender.draw().unwrap().expect("a time to look again");
+        let again = sender.draw().unwrap().until.expect("a time to look again");
         let latest = Instant::now() + BUSY_PAUSE;
         if latest < from + view::LOOK_GAP {
             assert!(again <= latest, "{:?} late", again - latest);
@@ -2592,7 +2592,10 @@ fn a_busy_pane_is_asked_for_a_turn() {
     // Takes down what may have been asked for before.
     screen.give_a_turn();
     let again = Sender::new(&daemon, &client).draw().unwrap();
-    assert!(again.is_some(), "it is to be tried again");
+    assert!(
+        again.panes.contains(&pane) && again.until.is_some(),
+        "it is to be tried again"
+    );
     // The reader puts its next change off for it: without that it would find the pane busy each time
     // while the program floods its screen.
     let from = Instant::now();

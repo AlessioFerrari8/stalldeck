@@ -86,7 +86,7 @@ impl Client {
 
     /// Has the sender look at the panes: what the client wants to see of them has changed.
     pub fn look_again(&self) {
-        self.outbox.changed();
+        self.outbox.look_again();
     }
 
     /// For the panes it shows, to tell its sender when they have changed.
