@@ -1027,7 +1027,21 @@ impl Deck {
     /// A click on a pane or on its card. Without a daemon there is no picture of another one to show.
     pub fn click(&mut self, index: usize) {
         if self.lost.is_none() {
-            self.focus_index(index);
+            self.point_at(index);
+        }
+    }
+
+    /// Focuses the pane the mouse points at. Another pane chosen so before anything is typed also gets the
+    /// typing: a pane that is still on its way does not take the focus back when it comes.
+    fn point_at(&mut self, index: usize) {
+        let was = self.focus;
+        self.focus_index(index);
+        if self.focus != was && self.held.is_empty() {
+            for (asked, _) in self.asked.values_mut() {
+                if *asked == (Asked::NewPane { focus: true }) {
+                    *asked = Asked::Panes;
+                }
+            }
         }
     }
 
@@ -1036,7 +1050,7 @@ impl Deck {
         if self.lost.is_some() {
             return;
         }
-        self.focus_index(index);
+        self.point_at(index);
         if let Some(pane) = self.remote.panes.get(index).map(|p| p.state.id) {
             let by = if up { 3 } else { -3 };
             self.outgoing.push(ClientMsg::Scroll { pane, by });
@@ -1965,6 +1979,26 @@ mod tests {
             d.hears(DaemonMsg::Reply { id, result });
             assert_eq!(d.focus, 0);
             assert_eq!(inputs(&mut d), [(9, "x".into()), (9, "Enter".into())]);
+        }
+    }
+
+    /// Another pane chosen with the mouse before anything is typed keeps the focus when the restarted one
+    /// comes, and gets what is typed.
+    #[test]
+    fn a_pane_chosen_while_another_restarts_keeps_the_focus() {
+        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true)];
+        for mouse in mice {
+            let mut d = deck_with_an_exited_pane();
+            d.command(KeyCode::Char('r'));
+            let (id, _) = d.request();
+            mouse(&mut d);
+            d.take_outgoing();
+            types(&mut d, "x");
+            d.list(&[9, 2]);
+            let result = Ok(ReplyBody::Pane(9));
+            d.hears(DaemonMsg::Reply { id, result });
+            assert_eq!(d.focus, 1);
+            assert_eq!(inputs(&mut d), [(2, "x".into()), (2, "Enter".into())]);
         }
     }
 
