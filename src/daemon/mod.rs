@@ -92,6 +92,8 @@ use threads::Threads;
 const KILLED_WITHIN: Duration = Duration::from_millis(500);
 /// How long the last state of the panes may take to be written: a disk that does not answer holds up no exit.
 const KEPT_WITHIN: Duration = Duration::from_millis(500);
+/// How long the thread that wrote it has to end, which takes no time unless the machine is very busy.
+const WRITER_ENDS_WITHIN: Duration = Duration::from_secs(1);
 
 /// All a daemon is made of.
 pub struct Config {
@@ -378,6 +380,8 @@ impl Shared {
         // The programs that are still there, if any, are what the next daemon has to tell of.
         self.with_hub(|hub, _| hub.save_again());
         self.files.wait(KEPT_WITHIN);
+        // The thread of that last write has nothing left to do but end.
+        self.threads.join(WRITER_ENDS_WITHIN);
         self.report(Report::Ended);
     }
 }
