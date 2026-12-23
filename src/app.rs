@@ -111,7 +111,7 @@ impl Prefix {
 /// What a request that is on its way will change here when its answer comes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
-    /// A new pane, and whether it is to be focused.
+    /// A new pane, which a restarted one is too, and whether it is to be focused.
     NewPane {
         focus: bool,
     },
@@ -598,7 +598,8 @@ impl Deck {
             resume,
             env: self.env.clone(),
         };
-        self.ask(Asked::Panes, req);
+        // What is typed meanwhile is for the pane that takes this one's place, wherever the focus is then.
+        self.ask(Asked::NewPane { focus: true }, req);
     }
 
     pub fn focused_pane(&self) -> Option<&PaneState> {
@@ -1821,6 +1822,43 @@ mod tests {
             assert_eq!(d.focus, 0);
             assert!(d.current_flash().is_none(), "{:?}", d.current_flash());
         }
+    }
+
+    /// The mouse is not held, and moves the focus while the daemon is asked: what is typed is meant for the
+    /// restarted pane all the same.
+    #[test]
+    fn what_is_typed_for_a_restarted_pane_goes_to_it_wherever_the_mouse_went() {
+        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true)];
+        for mouse in mice {
+            let mut d = deck_with_an_exited_pane();
+            d.command(KeyCode::Char('r'));
+            let (id, _) = d.request();
+            types(&mut d, "x");
+            mouse(&mut d);
+            // The wheel also tells the daemon to scroll.
+            d.take_outgoing();
+            d.list(&[9, 2]);
+            let result = Ok(ReplyBody::Pane(9));
+            d.hears(DaemonMsg::Reply { id, result });
+            assert_eq!(d.focus, 0);
+            assert_eq!(inputs(&mut d), [(9, "x".into()), (9, "Enter".into())]);
+        }
+    }
+
+    #[test]
+    fn what_was_typed_for_a_restarted_pane_that_is_closed_again_is_dropped() {
+        let mut d = deck_with_an_exited_pane();
+        d.command(KeyCode::Char('R'));
+        let (id, _) = d.request();
+        types(&mut d, "rm");
+        // Another client closes the restarted pane before the answer is here.
+        d.list(&[9, 2]);
+        d.list(&[2]);
+        let result = Ok(ReplyBody::Pane(9));
+        d.hears(DaemonMsg::Reply { id, result });
+        assert_eq!(inputs(&mut d), []);
+        let told = d.current_flash().unwrap();
+        assert!(told.contains("is closed") && told.contains("dropped"), "{told}");
     }
 
     #[test]
