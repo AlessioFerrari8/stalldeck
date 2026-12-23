@@ -883,6 +883,11 @@ mod tests {
         let both = parse(&words("--no-bell --prefix ctrl-b --interval 300 attach --interval 400")).unwrap();
         assert!(both.no_bell && both.typed.interval);
         assert_eq!((both.prefix.as_str(), both.start.interval), ("ctrl-b", 400));
+        // Where the daemon is, typed on either side, is not lost: it would be the user's own that is attached to.
+        for line in ["--socket /s attach --summary", "attach --socket /s"] {
+            let args = parse(&words(line)).unwrap();
+            assert_eq!(args.start.socket.as_deref(), Some(Path::new("/s")), "{line}");
+        }
         for stray in ["attach --last", "attach -l work", "attach --resume", "attach shell"] {
             assert_eq!(parse(&words(stray)).err(), Some(ErrorKind::UnknownArgument), "{stray}");
         }
