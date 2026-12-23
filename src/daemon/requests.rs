@@ -261,15 +261,14 @@ impl Shared {
         size: (u16, u16),
     ) -> Result<ReplyBody> {
         let dir = self.layouts_dir(name)?;
-        // Before the file is looked for: with panes open it does not matter whether there is one.
-        self.with_hub(|hub, _| no_panes(hub))?;
-        let layout = layout::load(&dir, name)?;
-        // One step: of two clients that find no panes only one goes on.
+        // One step: of two clients that find no panes only one goes on. And before the file is looked for:
+        // with panes open it does not matter whether there is one. When there is none, both are let go.
         let (_under_way, hold) = self.with_hub(|hub, audience| {
             no_panes(hub)?;
             let under_way = audience.begin_load().context("another client is loading a layout")?;
             anyhow::Ok((under_way, hub.hold_last()))
         })?;
+        let layout = layout::load(&dir, name)?;
         // The saved focus, or the nearest pane before it that did open.
         let mut focus = None;
         for (at, saved) in layout.panes.iter().enumerate() {
