@@ -1640,6 +1640,83 @@ fn two_clients_load_a_layout_once() {
     }
 }
 
+/// While a layout is loaded the deck is only a part of it: `last`, which may be the layout that is being
+/// loaded, stays as it is, also when the daemon ends before all of it is there.
+#[test]
+fn a_load_that_is_cut_short_leaves_last_as_it_was() {
+    // Held at the second start of three, and at the last one: what follows the end differs.
+    for held_up in [2, 3] {
+        let dir = TempDir::new("load-cut");
+        save(&dir, "last", &[&temp(), "/", &temp()], 0);
+        let whole = layout::load(dir.path(), "last").unwrap();
+        let (reached, starting) = channel();
+        let (go_on, held) = channel::<()>();
+        let (held, starts) = (Mutex::new(held), std::sync::atomic::AtomicUsize::new(0));
+        let hold = move || {
+            if starts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == held_up {
+                reached.send(()).unwrap();
+                let _ = lock(&held).recv();
+            }
+        };
+        let daemon = start(quiet(), SOON, |hub| {
+            hub.layouts_dir = Some(dir.path().into());
+            hub.on_spawn = Some(Arc::new(hold));
+        });
+        let mut client = TestClient::attach(&daemon);
+        client.request(load("last"));
+        starting.recv_timeout(SOON).expect("the start of a pane of the layout");
+        daemon.daemon.shared.files.wait(SOON);
+        assert_eq!(
+            layout::load(dir.path(), "last").unwrap(),
+            whole,
+            "while held at start {held_up}"
+        );
+
+        daemon.daemon.shared.begin_end("a test is over");
+        drop(go_on);
+        wait_until("the load to be over", || {
+            daemon.with_hub(|_, audience| audience.begin_load().is_some())
+        });
+        daemon.daemon.shutdown();
+        assert_eq!(
+            layout::load(dir.path(), "last").unwrap(),
+            whole,
+            "after the end, held at start {held_up}"
+        );
+    }
+}
+
+/// Once a load has gone through, the deck is what was asked for and is kept as `last`.
+#[test]
+fn a_loaded_layout_is_kept_as_last() {
+    let dir = TempDir::new("load-kept");
+    save(&dir, "last", &[&temp()], 0);
+    save(&dir, "work", &[&temp(), "/"], 1);
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    TestClient::attach(&daemon).ask(load("work")).unwrap();
+    daemon.daemon.shared.files.wait(SOON);
+    assert_eq!(layout::load(dir.path(), "last").unwrap().panes.len(), 2);
+}
+
+/// After an orderly end `panes.json` lists what still runs, and the next daemon has nothing to tell of.
+#[test]
+fn the_end_takes_the_ended_programs_off_the_list() {
+    let dir = TempDir::new("end-list");
+    let daemon = start(quiet(), SOON, |hub| hub.state_dir = Some(dir.path().into()));
+    TestClient::attach(&daemon)
+        .ask(new_pane(WireKind::Shell, vec![]))
+        .unwrap();
+    let listed = || {
+        let json = std::fs::read_to_string(dir.path().join("panes.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&json).unwrap();
+        file["programs"].as_array().unwrap().len()
+    };
+    daemon.daemon.shared.files.wait(SOON);
+    assert_eq!(listed(), 1);
+    daemon.daemon.shutdown();
+    assert_eq!(listed(), 0);
+}
+
 /// Whether the Hub's lock is to be had, asked from a thread that must not hold it. Another one that
 /// has it for a moment is waited for.
 fn hub_is_free(shared: &Weak<Shared>) -> bool {

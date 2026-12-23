@@ -409,6 +409,8 @@ pub struct Hub {
     unsaved: bool,
     /// How many times it had something to give.
     saves: u64,
+    /// While this is alive `last` is not written: see [`Hub::hold_last`].
+    last_held: Weak<()>,
 }
 
 impl Hub {
@@ -444,6 +446,7 @@ impl Hub {
             leftovers: Vec::new(),
             unsaved: false,
             saves: 0,
+            last_held: Weak::new(),
         }
     }
 
@@ -808,11 +811,20 @@ impl Hub {
         self.saves += 1;
         let ending = self.under_way().filter_map(|start| start.ends.clone());
         let programs = self.panes.iter().filter_map(known).chain(ending);
+        let whole = self.last_held.strong_count() == 0 && !self.panes.is_empty();
         Some(Kept {
             number: self.saves,
-            last: (!self.panes.is_empty()).then(|| self.snapshot(view)),
+            last: whole.then(|| self.snapshot(view)),
             programs: programs.chain(self.leftovers.iter().cloned()).collect(),
         })
+    }
+
+    /// Has `last` be left as it is for as long as the answer is alive: while a layout is loaded the deck is
+    /// only a part of what was asked for, and `last` may be the one copy of the whole.
+    pub fn hold_last(&mut self) -> Arc<()> {
+        let hold = Arc::new(());
+        self.last_held = Arc::downgrade(&hold);
+        hold
     }
 
     /// Has the next `take_unsaved` give what there is, as after a change: for the end, when the view may have

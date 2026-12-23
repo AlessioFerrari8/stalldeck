@@ -245,19 +245,22 @@ impl Shared {
     ) -> Result<ReplyBody> {
         let layout = layout::load(&self.layouts_dir(name)?, name)?;
         // One step: of two clients that find no panes only one goes on.
-        let _under_way = self.with_hub(|hub, audience| {
+        let (_under_way, hold) = self.with_hub(|hub, audience| {
             let n = hub.panes.len();
             let panes = if n == 1 { "pane" } else { "panes" };
             ensure!(
                 n == 0,
                 "a daemon is running with {n} {panes}: attach with stalldeck, or kill-server first"
             );
-            audience.begin_load().context("another client is loading a layout")
+            let under_way = audience.begin_load().context("another client is loading a layout")?;
+            anyhow::Ok((under_way, hub.hold_last()))
         })?;
         // The saved focus, or the nearest pane before it that did open.
         let mut focus = None;
         for (at, saved) in layout.panes.iter().enumerate() {
             if self.is_ending() {
+                // Half a deck: `last` stays as it was, also for what is saved at the end.
+                std::mem::forget(hold);
                 bail!(ENDING);
             }
             match self.start_saved(name, saved, resume, env, size) {
@@ -275,7 +278,16 @@ impl Shared {
             grid: layout.grid,
             sidebar: layout.sidebar,
         };
-        let ui = self.with_hub(|hub, audience| audience.viewed(hub, client.id, ui));
+        let ui = self.with_hub(|hub, audience| {
+            // The end may have begun while the last pane was started, and then that one did not go in.
+            if self.is_ending() {
+                std::mem::forget(hold);
+            } else {
+                drop(hold);
+                hub.save_again();
+            }
+            audience.viewed(hub, client.id, ui)
+        });
         Ok(ReplyBody::Loaded { ui })
     }
 
