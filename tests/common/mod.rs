@@ -7,6 +7,7 @@
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use stalldeck::client::{Effect, End, Incoming, Link, Opened, Remote};
+use stalldeck::emu::Emulator;
 use stalldeck::frame::Row;
 use stalldeck::proto::{
     ClientMsg, DaemonMsg, Depth, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind,
@@ -391,6 +392,19 @@ impl OnTerminal {
     /// word that stands nowhere else.
     pub fn shows(&self, text: &str) -> bool {
         has(&self.printed.lock().unwrap(), text.as_bytes())
+    }
+
+    /// The rows of the screen as they are now, as a person reads them, however they were printed. For a
+    /// terminal that nobody has resized.
+    pub fn screen(&self) -> Vec<String> {
+        let mut terminal = Emulator::new(SIZE.rows, SIZE.cols, 0);
+        terminal.feed(&self.printed());
+        (0..usize::from(SIZE.rows)).map(|row| terminal.line_text(row)).collect()
+    }
+
+    /// Whether `text` stands in one of the rows of the screen.
+    pub fn on_screen(&self, text: &str) -> bool {
+        self.screen().iter().any(|row| row.contains(text))
     }
 
     pub fn types(&mut self, text: &str) {

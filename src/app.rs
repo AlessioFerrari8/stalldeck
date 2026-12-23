@@ -1,14 +1,15 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
 use crate::client::{self, AHEAD, Effect, Incoming, Link, Remote};
-use crate::hub::{self, LogEntry, View, plain};
+use crate::hub::{self, LogEntry, LogLevel, View, plain};
+use crate::kept::COMMAND_MAX;
 use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
-use crate::proto::{ClientMsg, DaemonMsg, PaneId, ReplyBody, Request, UiState};
+use crate::proto::{ClientMsg, DaemonMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireLeftoverEnd};
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,35 @@ pub enum Mode {
     },
     /// Everything known about the focused pane's session.
     Inspect,
+    /// The programs a daemon that is gone has left running. The first `listed` of them are on the screen:
+    /// those are what `y` ends.
+    Leftovers {
+        left: Vec<Leftover>,
+        listed: usize,
+        ending: Ending,
+    },
     Help,
+}
+
+/// How far the dialog of the programs left running is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ending {
+    /// The user has not said `y`.
+    Offered,
+    /// The daemon has been asked to end those on the screen.
+    Sent,
+    /// What it said became of each of them.
+    Answered(Vec<(u32, WireLeftoverEnd)>),
+}
+
+/// What is said of a program the daemon was asked to end.
+pub(crate) fn outcome(end: WireLeftoverEnd) -> &'static str {
+    match end {
+        WireLeftoverEnd::Ended => "ended",
+        WireLeftoverEnd::Gone => "had ended already",
+        WireLeftoverEnd::Recycled => "refused: the pid is another program's now",
+        WireLeftoverEnd::Refused => "not ended: the daemon refused",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,12 +151,19 @@ enum Asked {
     Rename,
     /// The layout is saved under this name.
     Save(String),
+    /// Which programs a daemon that is gone has left running, for the dialog.
+    Leftovers,
+    EndLeftovers,
 }
 
 impl Asked {
-    /// Whether what is typed next may be meant for the panes as they are after it.
-    fn changes_panes(&self) -> bool {
-        matches!(self, Asked::NewPane { .. } | Asked::Load | Asked::Panes)
+    /// Whether what is typed next waits for the answer: it may be meant for the panes as they are after it,
+    /// or for the dialog that the answer opens.
+    fn holds_input(&self) -> bool {
+        matches!(
+            self,
+            Asked::NewPane { .. } | Asked::Load | Asked::Panes | Asked::Leftovers
+        )
     }
 }
 
@@ -366,7 +402,7 @@ impl Deck {
     /// There is no limit: the daemon does one thing after the other, so what went to the old pane meanwhile
     /// would not get there before the answer either.
     pub fn holds_input(&self) -> bool {
-        self.asked.values().any(|(asked, _)| asked.changes_panes())
+        self.asked.values().any(|(asked, _)| asked.holds_input())
     }
 
     /// Whether something typed still waits for the panes to change, and would be lost by leaving now.
@@ -383,7 +419,7 @@ impl Deck {
             return Action::Detach;
         }
         self.held.push(typed);
-        let late = |(asked, at): &(Asked, Instant)| asked.changes_panes() && at.elapsed() >= HOLD_QUIETLY;
+        let late = |(asked, at): &(Asked, Instant)| asked.holds_input() && at.elapsed() >= HOLD_QUIETLY;
         if self.asked.values().any(late) {
             let prefix = self.prefix.label();
             self.flash(format!(
@@ -441,15 +477,7 @@ impl Deck {
         match effect {
             None => {}
             Some(Effect::Attached(view)) => self.start_from(view),
-            Some(Effect::Alert(entry)) => {
-                self.flash_alert(&entry);
-                match &mut self.mode {
-                    // It counts from the newest: it moves down with the entry it was on, and when that was
-                    // the oldest and fell off, it stays on the oldest.
-                    Mode::Log { sel } => *sel = (*sel + 1).min(self.remote.log.len().saturating_sub(1)),
-                    _ => self.unread += 1,
-                }
-            }
+            Some(Effect::Alert(entry)) => self.alerted(&entry),
             Some(Effect::Bell) => self.pending_bell |= self.bell,
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
@@ -462,6 +490,31 @@ impl Deck {
             Some(Effect::Resync(pane)) => self.outgoing.push(ClientMsg::Resync { pane }),
             Some(Effect::End(end)) => self.lose(&end.to_string()),
         }
+    }
+
+    /// Flashes an alert that is in the log by now, and counts it as unread.
+    fn alerted(&mut self, entry: &LogEntry) {
+        self.flash_alert(entry);
+        match &mut self.mode {
+            // It counts from the newest: it moves down with the entry it was on, and when that was
+            // the oldest and fell off, it stays on the oldest.
+            Mode::Log { sel } => *sel = (*sel + 1).min(self.remote.log.len().saturating_sub(1)),
+            _ => self.unread += 1,
+        }
+    }
+
+    /// Something this client has to say, to be found in the log later: an alert of its own, until the next
+    /// attach takes the daemon's log.
+    pub fn note(&mut self, title: &str, body: &str) {
+        let entry = LogEntry {
+            at: Local::now(),
+            pane: None,
+            level: LogLevel::Warn,
+            title: title.into(),
+            body: body.into(),
+        };
+        self.remote.keep(entry.clone());
+        self.alerted(&entry);
     }
 
     /// The connection is over: nothing more is asked or sent, and the picture stays.
@@ -492,15 +545,63 @@ impl Deck {
             }
             (Asked::Load, Ok(ReplyBody::Loaded { ui })) => self.start_from(ui.into()),
             (Asked::Save(name), Ok(_)) => self.flash(format!("layout saved as {name}")),
+            (Asked::Leftovers, Ok(ReplyBody::Leftovers(left))) => self.offer_to_end(left),
+            (Asked::EndLeftovers, Ok(ReplyBody::LeftoversEnded(ended))) => self.tell_ended(ended),
             (_, Ok(_)) => {}
             (asked, Err(why)) => {
-                match asked.changes_panes() {
+                match asked.holds_input() {
                     true => self.drop_held(&why),
                     false => self.flash(why.clone()),
                 }
                 self.refusal = Some(why);
             }
         }
+    }
+
+    /// Opens the dialog of the programs `left` running, or says that there are none.
+    fn offer_to_end(&mut self, left: Vec<Leftover>) {
+        if left.is_empty() {
+            self.flash("no program is left running");
+            return;
+        }
+        // Typed before the list could be read: none of it is an answer to it, and no pane is to get it.
+        if !self.held.is_empty() {
+            self.held.clear();
+            self.flash("what you typed is dropped: it was before the list");
+        }
+        let cleaned = |l: Leftover| Leftover {
+            command: plain(&l.command, COMMAND_MAX),
+            ..l
+        };
+        let left = left.into_iter().map(cleaned).collect();
+        self.mode = Mode::Leftovers {
+            left,
+            listed: 0,
+            ending: Ending::Offered,
+        };
+    }
+
+    /// Shows in the dialog what became of each program, or flashes it when that dialog is closed by now.
+    fn tell_ended(&mut self, ended: Vec<(u32, WireLeftoverEnd)>) {
+        if let Mode::Leftovers {
+            left,
+            listed,
+            ending: ending @ Ending::Sent,
+        } = &mut self.mode
+            && left
+                .iter()
+                .take(*listed)
+                .map(|l| l.pid)
+                .eq(ended.iter().map(|&(pid, _)| pid))
+        {
+            *ending = Ending::Answered(ended);
+            return;
+        }
+        let said: Vec<String> = ended
+            .iter()
+            .map(|&(pid, end)| format!("{pid} {}", outcome(end)))
+            .collect();
+        self.flash(said.join(" · "));
     }
 
     /// Keeps the focus where it was after the list of panes has changed: on the pane `focused`, or, when
@@ -813,10 +914,39 @@ impl Deck {
                 self.on_log_key(key, sel);
                 Action::None
             }
+            Mode::Leftovers { .. } => {
+                self.on_leftovers_key(key);
+                Action::None
+            }
             Mode::Help | Mode::Costs | Mode::Inspect => {
                 self.mode = Mode::Normal;
                 Action::None
             }
+        }
+    }
+
+    /// The dialog of the programs left running: `y` ends those on the screen, once, and any other key
+    /// closes it.
+    fn on_leftovers_key(&mut self, key: KeyEvent) {
+        let yes = matches!(key.code, KeyCode::Char('y' | 'Y'))
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match &mut self.mode {
+            Mode::Leftovers {
+                left,
+                listed,
+                ending: ending @ Ending::Offered,
+            } if yes => {
+                let pids: Vec<u32> = left.iter().take(*listed).map(|l| l.pid).collect();
+                // Nothing is ended that has not been on the screen.
+                if !pids.is_empty() {
+                    *ending = Ending::Sent;
+                    self.ask(Asked::EndLeftovers, Request::EndLeftovers { pids });
+                }
+            }
+            Mode::Leftovers {
+                ending: Ending::Sent, ..
+            } if yes => {}
+            _ => self.mode = Mode::Normal,
         }
     }
 
@@ -993,6 +1123,7 @@ impl Deck {
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('K') => self.ask(Asked::Leftovers, Request::Leftovers),
             _ if is_detach(&key) => return Action::Detach,
             _ => {}
         }
@@ -2501,5 +2632,149 @@ mod tests {
         assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
         assert_eq!(expand_home("/a"), PathBuf::from("/a"));
         assert_eq!(expand_home("~bob"), PathBuf::from("~bob"));
+    }
+
+    fn leftover(pid: u32, command: &str) -> Leftover {
+        Leftover {
+            pid,
+            command: command.into(),
+        }
+    }
+
+    /// A deck that has pressed `Ctrl-] K`, to which the daemon lists `left`.
+    fn deck_told_of(left: &[Leftover]) -> Deck {
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('K'));
+        assert_eq!(d.answer(Ok(ReplyBody::Leftovers(left.to_vec()))), Request::Leftovers);
+        d
+    }
+
+    #[test]
+    fn leftover_programs_are_listed_and_killed_after_a_yes() {
+        let left = [leftover(4242, "sleep 300"), leftover(4243, "/bin/sh -c trap")];
+        let mut d = deck_told_of(&left);
+        let screen = d.draw(80, 24);
+        for part in ["4242  sleep 300", "4243  /bin/sh -c trap", "y ends them"] {
+            assert!(screen.contains(part), "{part} is not in:\n{screen}");
+        }
+        d.on_key(key('y'));
+        let (id, req) = d.request();
+        assert_eq!(req, Request::EndLeftovers { pids: vec![4242, 4243] });
+        // Once is enough.
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty());
+        let ended = vec![(4242, WireLeftoverEnd::Ended), (4243, WireLeftoverEnd::Recycled)];
+        let result = Ok(ReplyBody::LeftoversEnded(ended));
+        d.hears(DaemonMsg::Reply { id, result });
+        let screen = d.draw(80, 24);
+        for part in ["4242  ended", "4243  refused: the pid is another program's now"] {
+            assert!(screen.contains(part), "{part} is not in:\n{screen}");
+        }
+        d.on_key(key('y'));
+        assert_eq!(d.mode, Mode::Normal);
+        assert_eq!(inputs(&mut d), [], "the key that closes it goes nowhere");
+    }
+
+    #[test]
+    fn no_leftovers_is_a_flash() {
+        let d = deck_told_of(&[]);
+        assert_eq!(d.mode, Mode::Normal);
+        assert_eq!(d.current_flash(), Some("no program is left running"));
+    }
+
+    #[test]
+    fn any_other_key_leaves_the_programs_alone() {
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        for leaves in [escape, key('n'), ctrl('y'), ctrl('b')] {
+            let mut d = deck_told_of(&[leftover(4242, "sleep 300")]);
+            d.draw(80, 24);
+            d.on_key(leaves);
+            assert_eq!(d.mode, Mode::Normal, "{leaves:?}");
+            assert!(d.take_outgoing().is_empty(), "{leaves:?}");
+        }
+        // A pasted `y` is no yes.
+        let mut d = deck_told_of(&[leftover(4242, "sleep 300")]);
+        d.draw(80, 24);
+        d.on_paste("y");
+        assert!(matches!(d.mode, Mode::Leftovers { .. }));
+        assert!(d.take_outgoing().is_empty());
+    }
+
+    #[test]
+    fn a_yes_before_the_list_is_on_the_screen_ends_nothing() {
+        let left = [leftover(4242, "sleep 300"), leftover(4243, "sleep 300")];
+        let mut d = deck_told_of(&left);
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty());
+        // Nor on a window too small for one of them.
+        let screen = d.draw(80, 7);
+        assert!(screen.contains("make the window taller"), "{screen}");
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty());
+        d.draw(80, 24);
+        d.on_key(key('y'));
+        assert!(matches!(d.request().1, Request::EndLeftovers { .. }));
+    }
+
+    #[test]
+    fn what_is_typed_while_the_list_is_on_its_way_does_not_confirm_it() {
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('K'));
+        let (id, _) = d.request();
+        d.on_key(key('y'));
+        d.on_paste("y");
+        assert!(d.take_outgoing().is_empty(), "it waits, and goes to no pane");
+        let result = Ok(ReplyBody::Leftovers(vec![leftover(4242, "sleep 300")]));
+        d.hears(DaemonMsg::Reply { id, result });
+        d.draw(80, 24);
+        assert!(matches!(
+            d.mode,
+            Mode::Leftovers {
+                ending: Ending::Offered,
+                ..
+            }
+        ));
+        assert!(d.take_outgoing().is_empty());
+        assert!(d.current_flash().unwrap().contains("dropped"));
+    }
+
+    #[test]
+    fn what_is_typed_when_nothing_is_left_over_goes_to_the_pane() {
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('K'));
+        let (id, _) = d.request();
+        d.on_key(key('l'));
+        let result = Ok(ReplyBody::Leftovers(vec![]));
+        d.hears(DaemonMsg::Reply { id, result });
+        assert_eq!(inputs(&mut d), [(1, "l".into())]);
+    }
+
+    #[test]
+    fn a_yes_ends_only_the_programs_that_are_on_the_screen() {
+        let left: Vec<Leftover> = (100..130).map(|pid| leftover(pid, "sleep 300")).collect();
+        let mut d = deck_told_of(&left);
+        let screen = d.draw(80, 14);
+        let shown: Vec<u32> = (100..130)
+            .filter(|pid| screen.contains(&format!("{pid}  sleep")))
+            .collect();
+        assert!(!shown.is_empty() && shown.len() < left.len(), "{screen}");
+        let more = format!("{} more", left.len() - shown.len());
+        assert!(screen.contains(&more), "{screen}");
+        d.on_key(key('y'));
+        assert_eq!(d.request().1, Request::EndLeftovers { pids: shown });
+    }
+
+    #[test]
+    fn what_became_of_them_is_flashed_once_the_list_is_closed() {
+        let mut d = deck_told_of(&[leftover(4242, "sleep 300")]);
+        d.draw(80, 24);
+        d.on_key(key('y'));
+        let (id, _) = d.request();
+        d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(d.mode, Mode::Normal);
+        let result = Ok(ReplyBody::LeftoversEnded(vec![(4242, WireLeftoverEnd::Gone)]));
+        d.hears(DaemonMsg::Reply { id, result });
+        assert_eq!(d.current_flash(), Some("4242 had ended already"));
+        assert_eq!(d.mode, Mode::Normal);
     }
 }

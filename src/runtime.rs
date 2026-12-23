@@ -292,6 +292,16 @@ pub fn autostart(place: &Place, daemon: &mut Command, limits: StartLimits) -> Re
     }
 }
 
+/// As [`autostart`], for who starts none: the daemon at `place`, which has to be there.
+pub fn running(place: &Place) -> Result<Connected> {
+    if place.is_there()?
+        && let Some(conn) = place.find_daemon(LEAVING)?
+    {
+        return Ok(Connected { conn, started: false });
+    }
+    bail!(no_daemon(place.socket()))
+}
+
 /// Takes note of the end of a daemon that this process started, whenever that is: a deck can outlive it, and
 /// it would stay in the list of processes as one that ended and nobody asked about.
 fn reap(mut child: Child) {

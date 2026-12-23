@@ -6,7 +6,7 @@ pub mod pane;
 pub mod sidebar;
 pub mod theme;
 
-use crate::app::{Deck, Mode};
+use crate::app::{Deck, Ending, Mode};
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
@@ -463,6 +463,15 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
         let inner = inner(*r);
         deck.pane_size = (inner.height.max(2), inner.width.max(2));
     }
+    // What the dialog of the programs left running lists is what `y` ends: counted before it is drawn.
+    if let Mode::Leftovers {
+        left,
+        listed,
+        ending: Ending::Offered,
+    } = &mut deck.mode
+    {
+        *listed = overlay::leftovers_listed(f.area(), left.len());
+    }
     let tick = (now.timestamp_millis() / 100) as u64;
     let infos = infos(deck);
 
@@ -632,6 +641,7 @@ const HINTS_NEW_DIR: &[Hint] = &[
 const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
 const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
 const HINTS_ANY_KEY: &[Hint] = &[("any key", "close", 9)];
+const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9)];
 
 /// While a dialog is open it takes every key, so the footer names the dialog and lists its
 /// own keys, without the prefix. None outside a dialog.
@@ -646,6 +656,11 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
         Mode::Costs => (" COSTS ", HINTS_ANY_KEY),
         Mode::Inspect => (" INSPECT ", HINTS_ANY_KEY),
         Mode::Help => (" HELP ", HINTS_ANY_KEY),
+        Mode::Leftovers {
+            ending: Ending::Offered,
+            ..
+        } => (" LEFT RUNNING ", HINTS_LEFTOVERS),
+        Mode::Leftovers { .. } => (" LEFT RUNNING ", HINTS_ANY_KEY),
     })
 }
 

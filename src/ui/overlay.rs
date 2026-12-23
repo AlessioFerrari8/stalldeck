@@ -3,10 +3,11 @@
 
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
-use crate::app::{Deck, Mode};
+use crate::app::{self, Deck, Ending, Mode};
 use crate::hub::LogLevel;
 use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
+use crate::proto::{Leftover, WireLeftoverEnd};
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
@@ -252,6 +253,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
                 inspect(f, area, info, now);
             }
         }
+        Mode::Leftovers { left, listed, ending } => leftovers(f, area, left, *listed, ending),
         Mode::Help => help(f, area, deck),
         _ => {}
     }
@@ -302,6 +304,59 @@ fn input_line(label: &'static str, input: &str, w: u16, caret: Color) -> Line<'s
         Span::styled(shown, theme::bold()),
         Span::styled("▏", Style::new().fg(caret)),
     ])
+}
+
+/// How many of the `programs` left running the dialog lists on a screen of `area`: all of them, or as many as
+/// fit with a line under them that counts the others.
+pub(super) fn leftovers_listed(area: Rect, programs: usize) -> usize {
+    // The borders, the heading, a blank above and below the list, and the line of the keys.
+    let room = usize::from(area.height.saturating_sub(6));
+    if programs <= room {
+        programs
+    } else {
+        room.saturating_sub(1)
+    }
+}
+
+/// The programs a daemon that is gone has left running, each with what became of it once that is known.
+fn leftovers(f: &mut Frame, area: Rect, left: &[Leftover], listed: usize, ending: &Ending) {
+    let t = theme::t();
+    let ended: &[(u32, WireLeftoverEnd)] = match ending {
+        Ending::Answered(ended) => ended,
+        _ => &[],
+    };
+    let found = "A daemon that is gone left these running:";
+    let (heading, keys) = match ending {
+        // What is not listed is not ended.
+        Ending::Offered if listed == 0 => (found, "make the window taller to end them"),
+        Ending::Offered => (found, "y ends them · any other key leaves them"),
+        Ending::Sent => (found, "ending them…"),
+        Ending::Answered(_) => ("What became of them:", "any key closes"),
+    };
+    let digits = left.iter().map(|l| l.pid.to_string().len()).max().unwrap_or(1);
+    let room = usize::from(area.width.saturating_sub(8)).clamp(1, 96);
+    let mut lines = vec![Line::from(Span::styled(heading, theme::muted())), Line::raw("")];
+    for program in left.iter().take(listed) {
+        let outcome = ended.iter().find(|(pid, _)| *pid == program.pid);
+        let text = match outcome {
+            Some(&(_, end)) => format!("{} · {}", app::outcome(end), program.command),
+            None => program.command.clone(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:>digits$}  ", program.pid), theme::bold()),
+            Span::styled(clip(&text, room.saturating_sub(digits + 2)), Style::new().fg(t.ink)),
+        ]));
+    }
+    let more = left.len().saturating_sub(listed);
+    if more > 0 {
+        let text = format!("and {more} more that do not fit: ask again after these");
+        lines.push(Line::from(Span::styled(text, theme::faint())));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(keys, theme::faint())));
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).min(room) as u16;
+    let inner = dialog(f, area, width, lines.len() as u16, t.warn, "left running");
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The ledger as a table: one row per session seen since the deck started, closed panes
@@ -673,7 +728,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
                 ("␣ / a", "jump to whoever waits", true),
                 ("r / R", "restart an exited pane / resume its session", true),
                 (",", "rename the pane", true),
-                ("x", "close the pane", true),
+                ("x / K", "close the pane / end programs left running", true),
             ],
         ),
         (

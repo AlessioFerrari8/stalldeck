@@ -35,6 +35,17 @@ fn clamp((rows, cols): (u16, u16)) -> (u16, u16) {
     (rows.clamp(2, 1000), cols.clamp(2, 1000))
 }
 
+/// A layout opens only where no pane is (spec §4.1).
+fn no_panes(hub: &Hub) -> Result<()> {
+    let n = hub.panes.len();
+    let panes = if n == 1 { "pane" } else { "panes" };
+    ensure!(
+        n == 0,
+        "a daemon is running with {n} {panes}: attach with stalldeck, or kill-server first"
+    );
+    Ok(())
+}
+
 fn lossy(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -249,15 +260,13 @@ impl Shared {
         env: &ClientEnv,
         size: (u16, u16),
     ) -> Result<ReplyBody> {
-        let layout = layout::load(&self.layouts_dir(name)?, name)?;
+        let dir = self.layouts_dir(name)?;
+        // Before the file is looked for: with panes open it does not matter whether there is one.
+        self.with_hub(|hub, _| no_panes(hub))?;
+        let layout = layout::load(&dir, name)?;
         // One step: of two clients that find no panes only one goes on.
         let (_under_way, hold) = self.with_hub(|hub, audience| {
-            let n = hub.panes.len();
-            let panes = if n == 1 { "pane" } else { "panes" };
-            ensure!(
-                n == 0,
-                "a daemon is running with {n} {panes}: attach with stalldeck, or kill-server first"
-            );
+            no_panes(hub)?;
             let under_way = audience.begin_load().context("another client is loading a layout")?;
             anyhow::Ok((under_way, hub.hold_last()))
         })?;

@@ -217,7 +217,7 @@ impl Remote {
     }
 
     /// Puts an alert in the log, as `Hub::alert` does.
-    fn keep(&mut self, entry: LogEntry) {
+    pub(crate) fn keep(&mut self, entry: LogEntry) {
         if self.log.len() == LOG_CAP {
             self.log.pop_front();
         }

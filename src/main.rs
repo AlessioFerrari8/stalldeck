@@ -16,7 +16,7 @@ use stalldeck::daemon::process::{self, Flags};
 use stalldeck::hub::clean_name;
 use stalldeck::layout;
 use stalldeck::platform::{self, Tty, TtyWatch};
-use stalldeck::proto::{self, TermCaps};
+use stalldeck::proto::{self, DaemonOpts, TermCaps};
 use stalldeck::pty::Kind;
 use stalldeck::runtime::{self, Place, StartLimits};
 use stalldeck::ui;
@@ -69,14 +69,41 @@ struct Args {
     /// Colours the terminal can show. Detected from $COLORTERM and $TERM when left out.
     #[arg(long, value_enum)]
     color: Option<DepthArg>,
+    /// Which start-up flags were typed, for a daemon that runs already.
+    #[arg(skip)]
+    typed: Typed,
 }
 
-/// What is not a deck. The name of a pane's kind is never one of these.
+/// The start-up flags that were typed, which a daemon that runs already may not go by.
+#[derive(Clone, Copy, Debug, Default)]
+struct Typed {
+    history: bool,
+    interval: bool,
+    home: bool,
+    no_notify: bool,
+}
+
+/// The flags among those typed that say other than what `daemon` was started with (spec §4.1). A relative
+/// `--home` counts from `cwd`, as it does for a daemon that is started with it.
+fn ignored(flags: &Flags, typed: Typed, cwd: &Path, daemon: &DaemonOpts) -> Vec<&'static str> {
+    let home = flags.home.as_ref().map(|home| cwd.join(home));
+    let other_home = home.as_deref() != daemon.home.as_deref().map(Path::new);
+    let differs = [
+        ("--history", typed.history && flags.history != daemon.history as usize),
+        ("--interval", typed.interval && flags.interval != daemon.interval_ms),
+        ("--home", typed.home && other_home),
+        ("--no-notify", typed.no_notify && daemon.notify),
+    ];
+    differs
+        .into_iter()
+        .filter_map(|(flag, differs)| differs.then_some(flag))
+        .collect()
+}
+
+/// What is asked for in words. The name of a pane's kind is never one of these.
 #[derive(Subcommand, Debug, PartialEq)]
 enum Command {
-    /// Attach to the running daemon.
-    // Hidden, since it does nothing yet but say how.
-    #[command(hide = true)]
+    /// Attach to the daemon that is running. Only `stalldeck` without a subcommand starts one.
     Attach,
     /// List the panes of the running daemon.
     Ls,
@@ -91,33 +118,46 @@ enum Command {
     Daemon(Flags),
 }
 
+/// The arguments of the deck that `attach` does not take: they open panes.
+const OPENS_PANES: [&str; 4] = ["specs", "layout", "last", "resume"];
+
 /// The command line. A flag of the deck beside a subcommand is a mistake that is not passed over: only
-/// `--socket` means something to both.
+/// `--socket` means something to all of them, and `attach`, which is a deck, takes those that open nothing.
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Error> {
     let mut command = Args::command();
     let matches = command.try_get_matches_from_mut(args)?;
+    let typed = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     if let Some(subcommand) = matches.subcommand_name() {
-        let typed = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+        let taken = |id: &str| id == "socket" || subcommand == "attach" && !OPENS_PANES.contains(&id);
         let stray = command
             .get_arguments()
-            .find(|a| a.get_id() != "socket" && typed(a.get_id().as_str()));
+            .find(|a| !taken(a.get_id().as_str()) && typed(a.get_id().as_str()));
         if let Some(stray) = stray {
             let text = format!("`{stray}` cannot be used with `{subcommand}`");
             return Err(command.error(ErrorKind::ArgumentConflict, text));
         }
     }
-    Args::from_arg_matches(&matches)
+    let typed = Typed {
+        history: typed("history"),
+        interval: typed("interval"),
+        home: typed("home"),
+        no_notify: typed("no_notify"),
+    };
+    let mut args = Args::from_arg_matches(&matches)?;
+    args.typed = typed;
+    Ok(args)
 }
 
-/// Runs a subcommand. The exit code is 0 when it has done what it was asked for, and 1 when not.
-fn run_command(command: &Command, socket: Option<&Path>) -> Result<ExitCode> {
-    let place = || Place::find(&platform::process_env, socket);
+/// Does what the command line asks for. The exit code is 0 when it has been done, and 1 when not.
+fn run_command(args: &Args) -> Result<ExitCode> {
+    let place = || Place::find(&platform::process_env, args.start.socket.as_deref());
     let out = &mut std::io::stdout();
-    let done = match command {
-        Command::Attach => bail!("`stalldeck` without a subcommand attaches to the running daemon"),
-        Command::Ls => ctl::ls(&place()?, out).map(|()| true),
-        Command::KillServer { yes } => ctl::kill_server(&place()?, *yes, &mut std::io::stdin().lock(), out),
-        Command::Daemon(flags) => process::run(flags).map(|()| true),
+    let done = match &args.command {
+        None => return deck(args, true),
+        Some(Command::Attach) => return deck(args, false),
+        Some(Command::Ls) => ctl::ls(&place()?, out).map(|()| true),
+        Some(Command::KillServer { yes }) => ctl::kill_server(&place()?, *yes, &mut std::io::stdin().lock(), out),
+        Some(Command::Daemon(flags)) => process::run(flags).map(|()| true),
     };
     done.map(|done| if done { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
@@ -186,22 +226,30 @@ fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
 /// How this deck gets to its daemon, at the start and when that one is gone.
 struct Way {
     place: Place,
+    /// Whether it starts one when there is none, which `stalldeck attach` does not.
+    starts: bool,
     start: Flags,
+    typed: Typed,
     cwd: PathBuf,
     term: TermCaps,
     wake: Arc<Wake>,
 }
 
 impl Way {
-    /// Attaches `deck` to the daemon, which is started when there is none. Gives up when `stop` is set.
-    fn attach(&self, deck: &mut Deck, stop: &AtomicBool) -> Result<Link> {
+    /// Attaches `deck` to the daemon, which is started when there is none and `starts`. Gives up when `stop`
+    /// is set. Returns with the link what is to be said of the start-up flags that a daemon which was running
+    /// already does not go by; it is in the deck's log by then.
+    fn attach(&self, deck: &mut Deck, stop: &AtomicBool) -> Result<(Link, Option<String>)> {
         let exe = std::env::current_exe().context("cannot find the program to start the daemon with")?;
         let args = self.start.daemon_args(self.place.socket(), &self.cwd);
-        let (place, term, wake) = (self.place.clone(), self.term, self.wake.clone());
+        let (place, term, wake, starts) = (self.place.clone(), self.term, self.wake.clone(), self.starts);
         // On a thread of its own, which can be left alone: a daemon that hangs is waited for in many places.
         let (tell, attached) = channel();
         let work = move || {
             let connect = || {
+                if !starts {
+                    return runtime::running(&place);
+                }
                 let mut daemon = std::process::Command::new(&exe);
                 runtime::autostart(&place, daemon.args(&args), StartLimits::default())
             };
@@ -219,7 +267,20 @@ impl Way {
             }
         };
         deck.attach(&mut link, ANSWER, started)?;
-        Ok(link)
+        let said = self.unheeded(deck, started);
+        if let Some(said) = &said {
+            deck.note("start-up flags", said);
+        }
+        Ok((link, said))
+    }
+
+    /// What to say of the typed start-up flags that the daemon of `deck` does not go by, unless this client
+    /// has just started it.
+    fn unheeded(&self, deck: &Deck, started: bool) -> Option<String> {
+        let daemon = deck.remote.options.as_ref().filter(|_| !started)?;
+        let flags = ignored(&self.start, self.typed, &self.cwd, daemon);
+        let why = "ignored: the running daemon was started with other values";
+        (!flags.is_empty()).then(|| format!("{} {why}", flags.join(", ")))
     }
 }
 
@@ -322,9 +383,11 @@ fn main() -> Result<ExitCode> {
         statusline(raw.next().map(PathBuf::from));
     }
     let args = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
-    if let Some(command) = &args.command {
-        return run_command(command, args.start.socket.as_deref());
-    }
+    run_command(&args)
+}
+
+/// The deck, on this terminal. With `starts` a daemon is started when there is none.
+fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     let start = &args.start;
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
@@ -338,7 +401,7 @@ fn main() -> Result<ExitCode> {
         bail!("stalldeck needs a terminal");
     }
     let wake = Arc::new(Wake::default());
-    let (palette, depth) = look(&args);
+    let (palette, depth) = look(args);
     theme::init(palette, depth);
     // crossterm honours NO_COLOR by printing every colour change as an empty `ESC [ m`, which
     // resets bold and reverse video too. NO_COLOR has already chosen the mono theme, which
@@ -358,13 +421,19 @@ fn main() -> Result<ExitCode> {
     );
     let way = Way {
         place: Place::find(&platform::process_env, start.socket.as_deref())?,
+        starts,
         start: start.clone(),
+        typed: args.typed,
         cwd,
         term: term_caps(palette, depth),
         wake,
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let mut link = way.attach(&mut deck, &stop)?;
+    let (mut link, unheeded) = way.attach(&mut deck, &stop)?;
+    // Before the screen is taken, where it stays to be read.
+    if let Some(said) = unheeded {
+        eprintln!("stalldeck: {said}");
+    }
     if let Err(e) = open_panes(&mut deck, &mut link, saved.map(|name| (name, args.resume)), specs, END) {
         link.detach(GOODBYE);
         return Err(e);
@@ -529,7 +598,7 @@ fn run(
                         deck.lose("reconnecting…");
                         terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
                         match way.attach(deck, stop) {
-                            Ok(new) => *link = new,
+                            Ok((new, _)) => *link = new,
                             Err(_) if stop.load(Ordering::Relaxed) => {
                                 deck.lost = lost;
                                 return Ok(());
@@ -580,7 +649,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use stalldeck::client::Incoming;
-    use stalldeck::proto::{DaemonMsg, PaneMeta, WireKind};
+    use stalldeck::proto::{DaemonMsg, DaemonOpts, PaneMeta, WireKind};
 
     #[test]
     fn late_panics_are_capped_and_counted() {
@@ -740,6 +809,13 @@ mod tests {
         ] {
             assert_eq!(parse(&stray).err(), Some(ErrorKind::ArgumentConflict), "{stray:?}");
         }
+        // `attach` is a deck as well: what a client does on its own is for it, and so are the flags that a
+        // running daemon makes it ignore. What opens panes is not.
+        let client = "--no-bell --prefix ctrl-b --theme mono --color 16 --summary --history 900 --no-notify attach";
+        assert_eq!(command(&client.split(' ').collect::<Vec<_>>()), Some(Command::Attach));
+        for stray in [vec!["--last", "attach"], vec!["-l", "work", "attach"]] {
+            assert_eq!(parse(&stray).err(), Some(ErrorKind::ArgumentConflict), "{stray:?}");
+        }
         assert_eq!(parse(&["ls", "shell"]).err(), Some(ErrorKind::UnknownArgument));
         let after_a_pane = parse(&["shell", "ls"]).unwrap();
         assert!(after_a_pane.command.is_none() && parse_spec(&after_a_pane.specs[1], cwd).is_err());
@@ -748,8 +824,10 @@ mod tests {
     #[test]
     fn hidden_subcommands_are_not_in_the_help() {
         let help = Args::command().render_long_help().to_string();
-        assert!(help.contains("kill-server") && help.contains("  ls "), "{help}");
-        assert!(!help.contains("__daemon") && !help.contains("attach"), "{help}");
+        for listed in ["  attach ", "  ls ", "kill-server"] {
+            assert!(help.contains(listed), "{listed}: {help}");
+        }
+        assert!(!help.contains("__daemon"), "{help}");
     }
 
     #[test]
@@ -815,6 +893,36 @@ mod tests {
             line(&["shell"]),
             ["__daemon", "--socket=/run/sock", "--interval=1000", "--history=5000"]
         );
+    }
+
+    #[test]
+    fn only_a_typed_flag_that_differs_is_ignored() {
+        let daemon = DaemonOpts {
+            home: Some("/work/h".into()),
+            interval_ms: 300,
+            history: 500,
+            notify: false,
+        };
+        let of = |line: &str, daemon: &DaemonOpts| {
+            let args = parse(&line.split_whitespace().collect::<Vec<_>>()).unwrap();
+            ignored(&args.start, args.typed, Path::new("/work"), daemon)
+        };
+        let none: [&str; 0] = [];
+        // The defaults are not what the daemon has, but nobody typed them.
+        assert_eq!(of("shell", &daemon), none);
+        // The daemon was told the folder in full.
+        assert_eq!(of("--history 500 --interval 300 --home h/ --no-notify", &daemon), none);
+        assert_eq!(of("--history 900 --interval 300", &daemon), ["--history"]);
+        assert_eq!(
+            of("--interval 200 --home /other --history 500", &daemon),
+            ["--interval", "--home"]
+        );
+        let loud = DaemonOpts {
+            home: None,
+            notify: true,
+            ..daemon
+        };
+        assert_eq!(of("--no-notify --home h", &loud), ["--home", "--no-notify"]);
     }
 
     #[test]

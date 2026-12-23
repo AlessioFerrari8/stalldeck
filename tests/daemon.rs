@@ -3,6 +3,8 @@
 
 mod common;
 
+#[cfg(unix)]
+use common::OnTerminal;
 use common::{Client, Daemon, Scene, TERM, script, wait_for};
 use stalldeck::client::{Incoming, Link, Opened};
 use stalldeck::layout::{self, Layout};
@@ -1084,4 +1086,334 @@ fn what_a_dead_daemon_left_running_is_told_and_can_be_ended() {
     wait_for("it to end", || !runs(left.pid));
     assert!(runs(own) && daemon.is_alive());
     assert_eq!(left_over(&mut client), []);
+}
+
+// The deck as the client of the daemon (spec §4.1, "Commands under a running daemon"): the real binary on
+// a terminal of the test's own, which starts a daemon when there is none.
+
+/// The panes a client is told of when it attaches.
+#[cfg(unix)]
+fn panes_of(client: &mut Client) -> Vec<PaneMeta> {
+    client.until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => Some(panes.clone()),
+        _ => None,
+    })
+}
+
+/// Where `text` first stands on `screen`.
+#[cfg(unix)]
+fn place_of(screen: &[String], text: &str) -> Option<(usize, usize)> {
+    screen
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| Some((row, line.find(text)?)))
+}
+
+/// What a deck printed before it took the screen.
+#[cfg(unix)]
+fn before_the_screen(deck: &OnTerminal) -> String {
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (before, _) = printed.split_once("\x1b[?1049h").expect("it took the screen");
+    before.into()
+}
+
+/// What a deck printed after it gave the screen back, without the escape sequences.
+#[cfg(all(unix, stalltop))]
+fn after_the_screen(deck: &OnTerminal) -> String {
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (_, after) = printed.rsplit_once("\x1b[?1049l").expect("it gave the screen back");
+    let (mut said, mut chars) = (String::new(), after.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            // A sequence ends with a letter.
+            '\x1b' => drop(chars.by_ref().find(char::is_ascii_alphabetic)),
+            c => said.push(c),
+        }
+    }
+    said.trim().into()
+}
+
+#[cfg(unix)]
+#[test]
+fn attach_without_a_daemon_says_so() {
+    let scene = Scene::new("d-attach-none");
+    let mut deck = OnTerminal::start(scene.deck(&["attach"]));
+    assert_eq!(deck.ends(), 1);
+    let said = format!("no daemon is running (looked in {})", dir_of(&scene));
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    assert!(printed.contains(&said), "{printed}");
+    let left = std::fs::read_dir(scene.socket().parent().unwrap()).unwrap().count();
+    assert_eq!(left, 0, "it started none, and made nothing there");
+}
+
+/// `r` on a lost daemon is no bare `stalldeck` either.
+#[cfg(unix)]
+#[test]
+fn an_attached_deck_starts_no_daemon_when_it_reconnects() {
+    let scene = Scene::new("d-reconnect");
+    let mut daemon = scene.start(&[]);
+    scene.attach().open(&[]);
+    let mut deck = scene.on_a_terminal(scene.deck(&["attach"]));
+    let ran = scene.run(&["kill-server", "--yes"]);
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_eq!(daemon.ends(), Some(0));
+    wait_for("the deck to see it", || deck.on_screen("daemon gone"));
+    deck.types("r");
+    wait_for("the answer", || deck.on_screen("no daemon is running"));
+    assert!(!scene.socket().exists(), "it started none");
+    deck.types("q");
+    assert_eq!(deck.ends(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn autostart_then_attach() {
+    let scene = Scene::new("d-autostart");
+    let mut first = scene.on_a_terminal(scene.deck(&["shell=one"]));
+    // The shell puts the two halves together: what is typed is not what it answers.
+    first.types("echo auto''started\r");
+    wait_for("the shell to answer", || first.on_screen("autostarted"));
+    let seen = first.screen();
+    first.types("\x1dd");
+    assert_eq!(first.ends(), 0);
+    assert!(first.shows("detached · 1 agent running"));
+
+    // The daemon and the shell go on without it.
+    let mut client = scene.attach();
+    let daemon = client.pid;
+    let panes = panes_of(&mut client);
+    let [pane] = &panes[..] else {
+        panic!("one pane: {panes:?}");
+    };
+    let shell = pane.pid.unwrap();
+    assert!(runs(daemon) && runs(shell) && !pane.exited, "{pane:?}");
+    drop(client);
+
+    let mut second = scene.on_a_terminal(scene.deck(&["attach"]));
+    wait_for("the screen as it was", || second.on_screen("autostarted"));
+    let shown = second.screen();
+    for text in ["echo auto''started", "autostarted", "one"] {
+        let place = place_of(&seen, text);
+        assert!(place.is_some(), "{text}: {seen:#?}");
+        assert_eq!(place_of(&shown, text), place, "{text}: {shown:#?}");
+    }
+    second.types("\x1dq");
+    assert_eq!(second.ends(), 0);
+
+    let ran = scene.run(&["kill-server", "--yes"]);
+    assert_eq!((ran.code, ran.out.as_str()), (Some(0), "daemon stopped\n"), "{ran:?}");
+    wait_for("all of it to end", || {
+        !scene.socket().exists() && !runs(daemon) && !runs(shell)
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn specs_open_panes_in_the_running_daemon() {
+    let scene = Scene::new("d-specs");
+    let first = scene.on_a_terminal(scene.deck(&["shell=alpha"]));
+    let daemon = scene.attach().pid;
+    let _second = scene.on_a_terminal(scene.deck(&["shell=bravo"]));
+    wait_for("the first deck to have it", || first.on_screen("bravo"));
+    assert!(first.on_screen("alpha"), "{:#?}", first.screen());
+
+    let mut client = scene.attach();
+    assert_eq!(client.pid, daemon, "the same daemon");
+    let names: Vec<_> = panes_of(&mut client).into_iter().map(|p| p.name).collect();
+    assert_eq!(names, [Some("alpha".into()), Some("bravo".into())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn autostart_forwards_the_start_up_flags() {
+    let scene = Scene::new("d-flags");
+    let _first = scene.on_a_terminal(scene.deck(&["--history", "500", "--interval", "300", "shell"]));
+    let mut client = scene.attach();
+    let options = client.until("what it was started with", |msg| match msg {
+        DaemonMsg::Options(options) => Some(options.clone()),
+        _ => None,
+    });
+    let expected = DaemonOpts {
+        home: Some(scene.path("home").display().to_string()),
+        interval_ms: 300,
+        history: 500,
+        notify: false,
+    };
+    assert_eq!(options, expected);
+    drop(client);
+
+    // `--no-notify`, `--home` and the interval of this one say what the daemon has.
+    let mut second = scene.on_a_terminal(scene.deck(&["--history", "900", "--interval", "300"]));
+    let said = before_the_screen(&second);
+    assert_eq!(said.lines().count(), 1, "one line: {said:?}");
+    assert!(said.contains("--history ignored"), "{said:?}");
+    for same in ["--interval", "--home", "--no-notify"] {
+        assert!(!said.contains(same), "{same} does not differ: {said:?}");
+    }
+    // It is in the log too, for who did not see it go by.
+    second.types("\x1d!");
+    wait_for("the log", || second.on_screen("start-up flags  --history ignored"));
+
+    // A flag that was not typed is not compared, whatever the daemon has: here nothing is said.
+    let third = scene.on_a_terminal(scene.deck(&[]));
+    assert_eq!(before_the_screen(&third), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn last_is_refused_while_panes_are_open() {
+    let scene = Scene::new("d-refused");
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let pane = client.open(&[]);
+    let saved = Layout {
+        version: layout::VERSION,
+        panes: vec![],
+        focus: 0,
+        grid: false,
+        sidebar: true,
+    };
+    let layouts = layout::dir(&scene.path("config").join("stalldeck"));
+    layout::save(&layouts, "work", &saved).unwrap();
+
+    let refusal = "a daemon is running with 1 pane: attach with stalldeck, or kill-server first";
+    let asked: [&[&str]; 4] = [
+        &["--last"],
+        &["--last", "--resume"],
+        &["-l", "work", "shell=more"],
+        // Nobody need look for it: there is no room for a layout.
+        &["--layout", "none-such"],
+    ];
+    for args in asked {
+        let mut deck = OnTerminal::start(scene.deck(args));
+        assert_eq!(deck.ends(), 1, "{args:?}");
+        let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+        assert!(printed.contains(refusal), "{args:?}: {printed}");
+    }
+    let mut after = scene.attach();
+    let panes: Vec<_> = panes_of(&mut after).into_iter().map(|p| p.id).collect();
+    assert_eq!(panes, [pane], "nothing was changed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_layout_opens_in_an_empty_daemon() {
+    let scene = Scene::new("d-layout");
+    let layouts = layout::dir(&scene.path("config").join("stalldeck"));
+    std::fs::create_dir_all(&layouts).unwrap();
+    // As v2 wrote it.
+    let temp = std::env::temp_dir().display().to_string();
+    let pane =
+        |name: &str, cwd: &str| format!(r#"{{ "kind": "shell", "cwd": "{cwd}", "name": "{name}", "session": null }}"#);
+    let panes = [
+        pane("left", &temp),
+        pane("gone", "/no/such/folder"),
+        pane("right", &temp),
+    ];
+    let saved = format!(
+        r#"{{ "version": 1, "panes": [{}], "focus": 2, "grid": true, "sidebar": false }}"#,
+        panes.join(", ")
+    );
+    std::fs::write(layouts.join("work.json"), saved).unwrap();
+
+    // The daemon is not there: it is started for the layout.
+    let _deck = scene.on_a_terminal(scene.deck(&["-l", "work"]));
+    let mut client = scene.attach();
+    let (ui, log) = client.until("what there is", |msg| match msg {
+        DaemonMsg::Attached { ui, log, .. } => Some((*ui, log.clone())),
+        _ => None,
+    });
+    let panes = panes_of(&mut client);
+    let names: Vec<_> = panes.iter().map(|p| p.name.clone().unwrap_or_default()).collect();
+    assert_eq!(names, ["left", "right"]);
+    assert_eq!((ui.focus, ui.grid, ui.sidebar), (Some(panes[1].id), true, false));
+    let skipped = log.iter().find(|entry| entry.title == "layout work");
+    let skipped = skipped.unwrap_or_else(|| panic!("no alert: {log:?}"));
+    assert!(skipped.body.starts_with("shell skipped: "), "{skipped:?}");
+}
+
+/// A claude that has cost something: it writes what stalldeck reads of one, and waits while the folders of
+/// `scene` are there. It starts nothing and reads nothing of the user's.
+#[cfg(all(unix, stalltop))]
+fn costly_claude(scene: &Scene) -> std::path::PathBuf {
+    let bin = scene.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let claude = scene.path("home").join(".claude");
+    let (claude, folders) = (claude.display(), scene.path("").display().to_string());
+    let session = "3f0a9a4e-5b7c-4d1e-9f2a-000000000001";
+    let body = format!(
+        r#"mkdir -p '{claude}/sessions' '{claude}/projects/-test'
+stamp=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+printf '{{"type":"assistant","timestamp":"%s","requestId":"r1","message":{{"id":"m1","model":"claude-sonnet-5","usage":{{"input_tokens":200000,"output_tokens":10000}}}}}}\n' "$stamp" \
+    > '{claude}/projects/-test/{session}.jsonl'
+printf '{{"pid":%s,"sessionId":"{session}","cwd":"%s","startedAt":%s000,"status":"busy"}}' "$$" "$PWD" "$(date +%s)" \
+    > "{claude}/sessions/$$.json"
+while [ -d '{folders}' ]; do sleep 0.1; done
+"#
+    );
+    common::write_program(&bin.join("claude"), &body);
+    bin
+}
+
+#[cfg(all(unix, stalltop))]
+#[test]
+fn summary_prints_the_ledger_at_detach() {
+    let scene = Scene::new("d-summary");
+    let bin = costly_claude(&scene);
+    // Nothing of the user's is on it: the only claude there is the test's.
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let deck = |args: &[&str]| {
+        let mut cmd = scene.deck(args);
+        cmd.env("PATH", &path);
+        scene.on_a_terminal(cmd)
+    };
+    let mut first = deck(&["--interval", "200", "--summary", "claude"]);
+    // 200 000 tokens in and 10 000 out, at $2 and $10 a million.
+    wait_for("the cost", || first.on_screen("$0.50"));
+    first.types("\x1dd");
+    assert_eq!(first.ends(), 0);
+    let said = after_the_screen(&first);
+    assert!(said.contains("cost by session"), "{said}");
+    assert!(said.contains("$0.50"), "{said}");
+    assert!(said.ends_with("detached · 1 agent running"), "{said}");
+
+    let mut second = deck(&[]);
+    wait_for("the cost again", || second.on_screen("$0.50"));
+    second.types("\x1dd");
+    assert_eq!(second.ends(), 0);
+    assert_eq!(after_the_screen(&second), "detached · 1 agent running");
+}
+
+/// What a daemon that was killed left behind, a new deck lists on `Ctrl-] K` and ends after a `y`.
+#[cfg(unix)]
+#[test]
+fn ctrl_bracket_k_lists_what_a_dead_daemon_left_and_ends_it_after_a_yes() {
+    let scene = Scene::new("d-k");
+    let mut dead = scene.start(&[]);
+    let mut client = scene.attach();
+    run(&mut client, &stubborn(&scene, "ready")).unwrap();
+    let left = Left::new(pid_in(&scene, "ready"));
+    let list = scene.path("state").join("stalldeck/panes.json");
+    let listed = || std::fs::read_to_string(&list).is_ok_and(|text| text.contains(&left.pid.to_string()));
+    wait_for("it to be written down", listed);
+    signal(&mut dead, libc::SIGKILL);
+    assert_eq!(dead.ends(), None);
+    drop(client);
+
+    // The deck starts the next daemon, which looks at what the dead one had.
+    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+    deck.types("\x1dK");
+    let line = format!("{}  /bin/sh -c trap", left.pid);
+    wait_for("it to be listed", || deck.on_screen(&line));
+    assert!(runs(left.pid), "it was only listed");
+    deck.types("y");
+    wait_for("it to end", || !runs(left.pid));
+    let outcome = format!("{}  ended", left.pid);
+    wait_for("what became of it", || deck.on_screen(&outcome));
+    // Closed by any key, after which there is nothing left to list.
+    deck.types("x");
+    deck.types("\x1dK");
+    wait_for("the answer", || deck.on_screen("no program is left running"));
+    deck.types("\x1dd");
+    assert_eq!(deck.ends(), 0);
 }
