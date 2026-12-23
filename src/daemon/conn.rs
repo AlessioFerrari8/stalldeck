@@ -3,6 +3,7 @@
 use super::Shared;
 use super::client::Client;
 use super::report::{Report, Why};
+use super::requests::carry_out_resizes;
 use crate::proto::{
     ClientMsg, FRAME_MAX, FrameError, HandshakeAnswer, Hello, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, check_hello,
     decode, decode_hello_prefix, read_frame, write_frame,
@@ -96,12 +97,24 @@ impl Shared {
             client.report_dropped(why);
         }
         client.close();
-        let leaving = self.with_hub(|hub, audience| {
+        let (leaving, resizes) = self.with_hub(|hub, audience| {
             audience.leave(client.id);
-            // Those that print would notice by themselves that it is gone, the silent ones would not.
-            hub.panes.iter().for_each(|pane| pane.unwatch(client.id));
-            self.leave_if_empty(hub, audience)
+            let mut resizes = Vec::new();
+            for pane in &mut hub.panes {
+                // Those that print would notice by themselves that it is gone, the silent ones would not.
+                pane.unwatch(client.id);
+                if let Some((heir, (rows, cols))) = pane.claims.leave(client.id) {
+                    resizes.extend(pane.ask_size(rows, cols));
+                    // Also when the size stays: it is to hear that it is its own now.
+                    audience.look_again(heir);
+                }
+            }
+            if !resizes.is_empty() {
+                audience.refresh(hub);
+            }
+            (self.leave_if_empty(hub, audience), resizes)
         });
+        carry_out_resizes(resizes, || {});
         if leaving {
             self.wake_for_the_end();
         }

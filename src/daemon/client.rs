@@ -8,6 +8,7 @@ use super::view::ClientView;
 use crate::proto::{DaemonMsg, FRAME_MAX, ReplyBody, encoded_len};
 use crate::pty::Watcher;
 use crate::transport::Conn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -18,6 +19,8 @@ pub struct Client {
     /// By itself in an `Arc` since the panes it shows tell it when they have changed.
     pub outbox: Arc<Outbox>,
     view: Mutex<ClientView>,
+    /// Whether it has said which panes it shows.
+    showed: AtomicBool,
     watch: Watch,
     reports: Sender<Report>,
 }
@@ -29,9 +32,16 @@ impl Client {
             conn,
             outbox: Arc::default(),
             view: Mutex::default(),
+            showed: AtomicBool::new(false),
             watch,
             reports,
         }
+    }
+
+    /// Whether this is the first it says of what it shows, which it attaches showing. To be asked once
+    /// for each such message.
+    pub fn attaches_showing(&self) -> bool {
+        !self.showed.swap(true, Ordering::Relaxed)
     }
 
     /// It has said who it is, and from now on may take its time.
@@ -101,7 +111,7 @@ impl Client {
 
     #[cfg(test)]
     pub fn turns(&self) -> u64 {
-        self.outbox.turns.load(std::sync::atomic::Ordering::Relaxed)
+        self.outbox.turns.load(Ordering::Relaxed)
     }
 
     pub fn report_dropped(&self, why: Why) {

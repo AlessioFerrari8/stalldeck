@@ -16,6 +16,8 @@ pub struct Picture {
     pub frame: Frame,
     pub history: u32,
     pub offset: u32,
+    /// Whether another client gave the pane this size.
+    pub others_size: bool,
     /// The last frame's.
     pub seq: u64,
     pub full: bool,
@@ -33,7 +35,6 @@ impl Mirror {
         let had = self.panes.remove(&msg.pane);
         let what = format!("pane {} frame {}", msg.pane, msg.seq);
         assert_eq!(msg.seq, had.as_ref().map_or(1, |p| p.seq + 1), "{what}: one is missing");
-        assert!(!msg.others_size, "{what}: nobody else's size counts yet");
         assert!(msg.offset <= msg.history, "{what}: {} of {}", msg.offset, msg.history);
         if let Some((y, x)) = msg.cursor {
             assert!(
@@ -68,6 +69,7 @@ impl Mirror {
             },
             history: msg.history,
             offset: msg.offset,
+            others_size: msg.others_size,
             seq: msg.seq,
             full: msg.full,
             sent: msg.lines.len(),

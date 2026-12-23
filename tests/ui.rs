@@ -381,6 +381,114 @@ fn at_80x24_tabs_show_who_waits() {
     assert_eq!(frames.tabs.len(), 3, "three tabs fit in 80 columns: {header}");
 }
 
+/// What a pane's border says when another client gave it a size that is not the one it has here.
+const OTHERS_SIZE: &str = "size set by another client";
+
+/// A second deck on the daemon of an [`Attached`].
+struct Beside {
+    deck: Deck,
+    link: Link,
+}
+
+impl Beside {
+    fn to(first: &Attached) -> Beside {
+        let conn = Conn::connect(first._at.path()).unwrap();
+        let at = first._at.path();
+        let Opened::Attached(mut link) = Link::open(conn, at, common::TERM, SOON, Arc::default()).unwrap() else {
+            panic!("not welcomed: it is leaving");
+        };
+        let mut deck = Deck::new(Prefix(']'), std::env::temp_dir());
+        deck.attach(&mut link, SOON, false).unwrap();
+        Beside { deck, link }
+    }
+}
+
+/// Draws `deck` at this size and tells the daemon of it, again and again until the screen is as `done`
+/// wants it. Returns that screen.
+fn draws_until(
+    deck: &mut Deck,
+    link: &mut Link,
+    (w, h): (u16, u16),
+    what: &str,
+    mut done: impl FnMut(&Deck, &str) -> bool,
+) -> String {
+    let until = Instant::now() + SOON;
+    loop {
+        deck.exchange(link);
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| ui::render(f, deck, Utc::now())).unwrap();
+        let text = t.backend().to_string();
+        // Judged before anything else is heard: `done` sees the deck that was drawn.
+        let ready = done(deck, &text);
+        deck.report_view();
+        deck.exchange(link);
+        if ready {
+            return text;
+        }
+        assert!(Instant::now() < until, "timed out waiting for {what}: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether the picture of the first pane on the screen is of the size the pane has there.
+fn fits(deck: &Deck) -> bool {
+    deck.shown.first().is_some_and(|&(id, rows, cols)| {
+        let picture = deck.remote.pane(id).and_then(|p| p.picture.as_ref());
+        picture.is_some_and(|p| (p.frame.rows, p.frame.cols) == (rows, cols))
+    })
+}
+
+#[test]
+fn a_pane_sized_by_another_client_says_so() {
+    let mut a = deck();
+    a.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    assert!(!screen(&mut a, 120, 30).contains(OTHERS_SIZE));
+    let mut b = Beside::to(&a);
+    let text = draws_until(&mut b.deck, &mut b.link, (100, 24), "its size", |d, _| fits(d));
+    assert!(!text.contains(OTHERS_SIZE), "it gave the pane that size: {text}");
+    let text = draws_until(&mut a.deck, &mut a.link, (120, 30), "the note", |_, text| {
+        text.contains(OTHERS_SIZE)
+    });
+    let border = text.lines().find(|line| line.contains(OTHERS_SIZE)).unwrap_or_default();
+    assert!(
+        border.contains('╰') && border.contains('╯'),
+        "on the bottom border: {text}"
+    );
+
+    a.deck.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let text = draws_until(&mut a.deck, &mut a.link, (120, 30), "its own size", |d, _| fits(d));
+    assert!(!text.contains(OTHERS_SIZE), "it has typed: {text}");
+    draws_until(&mut b.deck, &mut b.link, (100, 24), "the note", |_, text| {
+        text.contains(OTHERS_SIZE)
+    });
+}
+
+#[test]
+fn resizing_my_own_window_never_shows_the_note() {
+    let mut a = deck();
+    a.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+    screen(&mut a, 120, 30);
+    let mut b = Beside::to(&a);
+    draws_until(&mut b.deck, &mut b.link, (100, 24), "its size", |d, _| fits(d));
+    // Seen here before it types: until then the picture from before the other one came would fit too.
+    draws_until(&mut a.deck, &mut a.link, (120, 30), "the note", |_, text| {
+        text.contains(OTHERS_SIZE)
+    });
+    a.deck.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    draws_until(&mut a.deck, &mut a.link, (120, 30), "its own size", |d, text| {
+        fits(d) && !text.contains(OTHERS_SIZE)
+    });
+    for size in [(110, 28), (132, 34), (90, 24)] {
+        let mut draws = 0;
+        draws_until(&mut a.deck, &mut a.link, size, "the new size", |d, text| {
+            assert!(!text.contains(OTHERS_SIZE), "at {size:?}: {text}");
+            draws += 1;
+            // The first one is drawn before the daemon has heard of the size.
+            draws > 1 && fits(d)
+        });
+    }
+}
+
 #[test]
 fn a_click_on_a_tab_lands_on_its_number() {
     let mut d = deck();

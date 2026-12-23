@@ -35,6 +35,23 @@ fn clamp((rows, cols): (u16, u16)) -> (u16, u16) {
     (rows.clamp(2, 1000), cols.clamp(2, 1000))
 }
 
+/// Gives the panes their new sizes, with no lock of the Hub held. `first_done` runs when those that
+/// could have it at once have theirs.
+///
+/// A resize needs the pane's emulator. Those that can have it get it before the panes are looked at,
+/// which mostly saves a picture of the old size. The others hold up nobody but the thread that asked,
+/// and not each other: a pane can be busy for a moment, because another client is just being sent its
+/// picture, or for long.
+pub fn carry_out_resizes(resizes: Vec<Resize>, first_done: impl FnOnce()) {
+    let mut busy: Vec<Resize> = resizes.into_iter().filter_map(Resize::try_carry_out).collect();
+    first_done();
+    while busy.len() > 1 {
+        thread::sleep(BUSY_PAUSE);
+        busy = busy.into_iter().filter_map(Resize::try_carry_out).collect();
+    }
+    busy.into_iter().for_each(Resize::carry_out);
+}
+
 /// A layout opens only where no pane is (spec §4.1).
 fn no_panes(hub: &Hub) -> Result<()> {
     let n = hub.panes.len();
@@ -88,20 +105,23 @@ impl Shared {
         }
     }
 
-    /// Has `client` be sent the pictures of `panes`, and of no others, and gives each the size it has
-    /// there. Of a pane that is listed twice the last one counts, and one that is not there is left
-    /// out.
+    /// Has `client` be sent the pictures of `panes`, and of no others, and gives each whose size is
+    /// its to set the size it has there (see [`crate::claims`]). Of a pane that is listed twice the
+    /// last one counts, and one that is not there is left out.
     fn show(&self, client: &Client, panes: Vec<(PaneId, u16, u16)>, ui: UiState) {
         let sizes = panes.into_iter().map(|(pane, rows, cols)| (pane, clamp((rows, cols))));
         let sizes: HashMap<PaneId, (u16, u16)> = sizes.collect();
+        let attaching = client.attaches_showing();
         let resizes: Vec<Resize> = self.with_hub(|hub, audience| {
             audience.viewed(hub, client.id, ui);
             let resized = hub.panes.iter_mut().filter_map(|pane| {
                 let Some(&(rows, cols)) = sizes.get(&pane.id) else {
                     pane.unwatch(client.id);
+                    pane.claims.hide(client.id);
                     return None;
                 };
                 pane.watch(client.id, client.watcher());
+                let (rows, cols) = pane.claims.show(client.id, (rows, cols), attaching)?;
                 pane.ask_size(rows, cols)
             });
             let resized: Vec<Resize> = resized.collect();
@@ -110,25 +130,29 @@ impl Shared {
             }
             resized
         });
-        // A resize needs the pane's emulator. Those that can have it get it before the panes are
-        // looked at, which mostly saves a picture of the old size. The others hold up nobody but this
-        // client's next message, and not each other: a pane can be busy for a moment, because another
-        // client is just being sent its picture, or for long.
-        let mut busy: Vec<Resize> = resizes.into_iter().filter_map(Resize::try_carry_out).collect();
-        client.look_again();
-        while busy.len() > 1 {
-            thread::sleep(BUSY_PAUSE);
-            busy = busy.into_iter().filter_map(Resize::try_carry_out).collect();
-        }
-        busy.into_iter().for_each(Resize::carry_out);
+        carry_out_resizes(resizes, || client.look_again());
     }
 
-    /// Does `typed` with the Hub, and takes the client's own view of `pane` to the live screen when
-    /// there was a program to type to.
+    /// Does `typed` with the Hub, and when there was a program to type to takes the client's own view
+    /// of `pane` to the live screen and gives the pane the size the client shows it at.
     fn input(&self, client: &Client, pane: PaneId, typed: impl FnOnce(&mut Hub) -> bool) {
-        if self.with_hub(|hub, _| typed(hub)) {
+        let (there, resize) = self.with_hub(|hub, audience| {
+            if !typed(hub) {
+                return (false, None);
+            }
+            let typed_in = hub.panes.iter_mut().find(|p| p.id == pane);
+            let resize = typed_in.and_then(|p| {
+                let (rows, cols) = p.claims.claim(client.id)?;
+                p.ask_size(rows, cols)
+            });
+            if resize.is_some() {
+                audience.refresh(hub);
+            }
+            (true, resize)
+        });
+        if there {
             client.view().to_live(pane);
-            client.look_again();
+            carry_out_resizes(resize.into_iter().collect(), || client.look_again());
         }
     }
 
@@ -141,7 +165,7 @@ impl Shared {
                 args,
                 env,
                 size,
-            } => self.new_pane(kind, &cwd, name.as_deref(), &args, ClientEnv::new(env), size),
+            } => self.new_pane(client, kind, &cwd, name.as_deref(), &args, ClientEnv::new(env), size),
             Request::Close { pane } => {
                 let closed = self.with_hub(|hub, _| hub.close(pane));
                 drop(closed.context(GONE)?);
@@ -152,7 +176,7 @@ impl Shared {
                     let size = hub.pane(pane).context(GONE)?.size();
                     hub.prepare_restart(pane, resume, size)
                 })?;
-                self.start(launch, ClientEnv::new(env)).map(ReplyBody::Pane)
+                self.start(client, launch, ClientEnv::new(env)).map(ReplyBody::Pane)
             }
             Request::Rename { pane, name } => {
                 self.with_hub(|hub, _| {
@@ -195,8 +219,10 @@ impl Shared {
         ended.into_iter().map(|(pid, end)| (pid, end.into())).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_pane(
         &self,
+        client: &Client,
         kind: WireKind,
         cwd: &str,
         name: Option<&str>,
@@ -211,21 +237,30 @@ impl Shared {
         let launch = self.with_hub(|hub, _| hub.prepare(kind.into(), Path::new(cwd), args, clamp(size)));
         let mut launch = launch?;
         launch.name = name.and_then(clean_name);
-        self.start(launch, env).map(ReplyBody::Pane)
+        self.start(client, launch, env).map(ReplyBody::Pane)
     }
 
-    /// The slow step of a start and then the last one. The program gets the variables of the client
-    /// that asked for it, `env`. By the time this returns every client has been told of the pane, so an
-    /// answer that names it comes after the list that has it.
+    /// The slow step of a start and then the last one. The pane's size is that of `client`, which
+    /// asked for it, and the program gets its variables, `env`. By the time this returns every client
+    /// has been told of the pane, so an answer that names it comes after the list that has it.
     ///
     /// Once the end has begun no pane goes in: the panes are ended only once, and one that came after
     /// that would have a program nobody ends. It is ended here, by its drop.
-    fn start(&self, mut launch: Launch, env: ClientEnv) -> Result<PaneId> {
+    fn start(&self, client: &Client, mut launch: Launch, env: ClientEnv) -> Result<PaneId> {
         launch.env = env;
         let mut started = Some(launch.spawn());
         let inserted = self.with_hub(|hub, _| {
             let in_time = started.take_if(|_| !self.is_ending());
-            in_time.map(|started| hub.insert(started))
+            in_time.map(|started| {
+                let (id, left_over) = hub.insert(started);
+                if let Ok(id) = &id
+                    && let Some(pane) = hub.panes.iter_mut().find(|p| p.id == *id)
+                {
+                    // It was started at the size the client gave, so there is nothing to resize.
+                    pane.claims.claim(client.id);
+                }
+                (id, left_over)
+            })
         });
         let Some((id, left_over)) = inserted else {
             bail!(ENDING);
@@ -293,7 +328,7 @@ impl Shared {
                 std::mem::forget(hold);
                 bail!(ENDING);
             }
-            match self.start_saved(name, saved, resume, env, size) {
+            match self.start_saved(client, name, saved, resume, env, size) {
                 Ok(id) if at <= layout.focus || focus.is_none() => focus = Some(id),
                 Ok(_) => {}
                 Err(e) => {
@@ -323,6 +358,7 @@ impl Shared {
 
     fn start_saved(
         &self,
+        client: &Client,
         layout: &str,
         saved: &SavedPane,
         resume: bool,
@@ -330,6 +366,6 @@ impl Shared {
         size: (u16, u16),
     ) -> Result<PaneId> {
         let launch = self.with_hub(|hub, _| hub.prepare_saved(layout, saved, resume, size))?;
-        self.start(launch, env.clone())
+        self.start(client, launch, env.clone())
     }
 }

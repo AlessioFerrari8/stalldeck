@@ -146,7 +146,7 @@ impl<'a> Sender<'a> {
                 glance: Glance {
                     rev: p.rev(),
                     size: p.size(),
-                    others_size: false,
+                    others_size: p.claims.is_others(self.client.id),
                 },
                 screen: p.screen().clone(),
             });

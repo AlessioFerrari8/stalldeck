@@ -2480,23 +2480,158 @@ fn a_view_resizes_the_program_too() {
     assert!(client.mirror.get(unknown).is_none());
 }
 
+/// Shows `pane` and nothing else at `size`, and returns once the daemon has dealt with that.
+fn shows(client: &mut TestClient, pane: PaneId, size: (u16, u16)) {
+    client.show(&[pane], size);
+    client.sync();
+}
+
 #[test]
-fn the_last_view_decides_the_size() {
+fn last_input_sets_the_size() {
     let daemon = daemon();
     let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
     let Some(pane) = clients[0].run(SIZES) else { return };
-    // The same view again counts as well: it is the last one that gave the pane a size.
-    for (who, size) in [(0, (20, 60)), (1, (30, 90)), (0, (20, 60)), (1, (30, 90))] {
-        clients[who].show(&[pane], size);
-        for client in &mut clients[..=who] {
-            client.picture_until(pane, "the size", |p| p.size() == size);
-        }
-        assert_eq!(daemon.sizes(pane), [size; 2]);
+    daemon.prints(pane, "ready");
+    let [first, second] = &mut clients;
+    shows(first, pane, (20, 60));
+    shows(second, pane, (30, 90));
+
+    first.key(pane, KeyCode::Char('x').into());
+    first.sync();
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
+
+    // What the other one shows changes nothing, nor do its scrolling and the release of a key.
+    shows(second, pane, (12, 50));
+    second.scroll(pane, 1);
+    second.key(
+        pane,
+        KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ),
+    );
+    second.sync();
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
+
+    // Until it types, or pastes.
+    second.paste(pane, "y");
+    second.sync();
+    assert_eq!(daemon.sizes(pane), [(12, 50); 2]);
+    first.picture_until(pane, "another's size", |p| p.others_size && p.size() == (12, 50));
+    second.picture_until(pane, "its own size", |p| !p.others_size && p.size() == (12, 50));
+
+    // The one that has it is followed as its window changes.
+    shows(second, pane, (14, 52));
+    assert_eq!(daemon.sizes(pane), [(14, 52); 2]);
+    shows(first, pane, (22, 70));
+    assert_eq!(daemon.sizes(pane), [(14, 52); 2]);
+    first.key(pane, KeyCode::Enter.into());
+    first.sync();
+    assert_eq!(daemon.sizes(pane), [(22, 70); 2]);
+    daemon.feed(pane, "now\n");
+    for client in &mut clients {
+        client.picture_until(pane, "the program's answer", |p| p.has("now 22 70"));
     }
-    // One that shows nothing gives no size.
-    clients[0].show(&[], SIZE);
-    clients[0].sync();
+}
+
+#[test]
+fn attaching_showing_a_pane_sets_its_size() {
+    let daemon = daemon();
+    let mut first = TestClient::attach(&daemon);
+    let Some(pane) = first.run(SIZES) else { return };
+    shows(&mut first, pane, (20, 60));
+
+    let mut second = TestClient::attach(&daemon);
+    second.sync();
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2], "it has not said what it shows");
+    shows(&mut second, pane, (30, 90));
     assert_eq!(daemon.sizes(pane), [(30, 90); 2]);
+    shows(&mut first, pane, (24, 70));
+    assert_eq!(daemon.sizes(pane), [(30, 90); 2], "a view alone takes nothing back");
+    shows(&mut second, pane, (31, 91));
+    assert_eq!(daemon.sizes(pane), [(31, 91); 2]);
+}
+
+#[test]
+fn a_new_panes_size_is_its_openers_to_set() {
+    let daemon = daemon();
+    let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
+    for client in &mut clients {
+        client.show(&[], SIZE);
+    }
+    let [opener, other] = &mut clients;
+    let pane = opener.shell_of(&daemon);
+    shows(other, pane, (10, 40));
+    assert_eq!(daemon.sizes(pane), [SIZE; 2]);
+    shows(opener, pane, (20, 60));
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
+
+    // So is that of a restarted one, by who restarted it.
+    opener.type_line(pane, "exit");
+    other.panes_until("the exit", |panes| panes[0].exited);
+    let new = pane_of(other.ask(restart(pane)));
+    shows(opener, new, (11, 41));
+    assert_eq!(daemon.sizes(new), [(20, 60); 2]);
+    shows(other, new, (12, 42));
+    assert_eq!(daemon.sizes(new), [(12, 42); 2]);
+}
+
+#[test]
+fn a_client_that_leaves_hands_the_size_on() {
+    let daemon = daemon();
+    let [mut first, mut second, mut third] = [(); 3].map(|()| TestClient::attach(&daemon));
+    let pane = first.shell_of(&daemon);
+    shows(&mut first, pane, (20, 60));
+    shows(&mut second, pane, (30, 90));
+    shows(&mut third, pane, (12, 50));
+    first.key(pane, KeyCode::Char('x').into());
+    first.sync();
+    assert_eq!(daemon.sizes(pane), [(20, 60); 2]);
+    third.show(&[], SIZE);
+    third.sync();
+
+    let left = |clients: usize| wait_until("it to leave", || daemon.members() == clients);
+    drop(first);
+    left(2);
+    // The latest of the others had it, and shows it no more.
+    wait_until("the size of the one that shows it", || {
+        daemon.sizes(pane) == [(30, 90); 2]
+    });
+    second.panes_until("the size in the list", |panes| {
+        (panes[0].rows, panes[0].cols) == (30, 90)
+    });
+    second.picture_until(pane, "its own size", |p| p.size() == (30, 90) && !p.others_size);
+    shows(&mut third, pane, (12, 50));
+    assert_eq!(daemon.sizes(pane), [(30, 90); 2]);
+    drop(second);
+    left(1);
+    wait_until("the size of the last one", || daemon.sizes(pane) == [(12, 50); 2]);
+    third.picture_until(pane, "its own size", |p| p.size() == (12, 50) && !p.others_size);
+    // With nobody left to hand it to the pane keeps what it has.
+    drop(third);
+    left(0);
+    assert_eq!(daemon.sizes(pane), [(12, 50); 2]);
+}
+
+#[test]
+fn a_size_handed_on_unchanged_is_still_told_to_its_new_owner() {
+    let daemon = daemon();
+    let mut first = TestClient::attach(&daemon);
+    let pane = first.shell_of(&daemon);
+    shows(&mut first, pane, SIZE);
+    let mut second = TestClient::attach(&daemon);
+    shows(&mut second, pane, SIZE);
+    shows(&mut first, pane, (20, 60));
+    first.picture_until(pane, "another's size", |p| p.others_size);
+    shows(&mut first, pane, SIZE);
+    // Nothing else moves the pane, so only the change of hands can bring a frame.
+    daemon.settle();
+    first.sync();
+    assert!(first.picture(pane).others_size);
+    drop(second);
+    first.picture_until(pane, "its own size", |p| !p.others_size);
+    assert_eq!(daemon.sizes(pane), [SIZE; 2]);
 }
 
 #[test]
@@ -2511,7 +2646,10 @@ fn two_clients_resizing_at_once_agree_at_the_end() {
         let held = (round % 2 == 0).then(|| emu.lock().unwrap());
         thread::scope(|scope| {
             for (client, size) in clients.iter_mut().zip(sizes) {
-                scope.spawn(move || client.show(&[pane], size));
+                scope.spawn(move || {
+                    client.paste(pane, "");
+                    client.show(&[pane], size);
+                });
             }
         });
         if held.is_some() {
@@ -2558,7 +2696,7 @@ fn a_busy_pane_does_not_stall_the_others() {
     let daemon = daemon();
     let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
     let [busy, other, hidden] = [(); 3].map(|()| clients[0].shell_of(&daemon));
-    for client in &mut clients {
+    for client in clients.iter_mut().rev() {
         client.show(&[busy, other], SIZE);
         client.picture_until(busy, "the busy one", |_| true);
         client.picture_until(other, "the other one", |_| true);
@@ -3586,7 +3724,9 @@ fn shutdown_during_a_flood_ends_every_thread() {
     write_frame(&stuck, &ClientMsg::View { panes, ui }).unwrap();
     wait_until("its size", || daemon.sizes(two) == [(200, 500); 2]);
     daemon.settled_turns(1);
-    // The other one goes on with pictures that take no time to make.
+    // The other one goes on with pictures that take no time to make. It types, to have the sizes back.
+    reading.paste(one, "");
+    reading.paste(two, "");
     reading.show(&[one, two], SIZE);
     for pane in [one, two] {
         wait_until("the small size", || daemon.sizes(pane) == [SIZE; 2]);

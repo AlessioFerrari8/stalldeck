@@ -78,18 +78,29 @@ pub fn render(
     // A context past the warning line shows on the left of the bottom border; the note on the
     // right wins when both do not fit.
     let note_w = note.as_ref().map_or(0, Line::width);
-    if let Some(badge) = context_badge(info.context_fraction())
-        && badge.width() + note_w + 3 <= rect.width as usize
-    {
+    let badge = context_badge(info.context_fraction()).filter(|b| b.width() + note_w + 3 <= rect.width as usize);
+    // Another client's size is said where there is room left for it, next to the note, and never cut:
+    // it explains what is seen, the rest asks for something to be done.
+    let others = picture.is_some_and(|p| p.others_size && !has_size(&p.frame, inner));
+    let others = others.then(|| Line::from(Span::styled(" size set by another client ", theme::faint())));
+    let taken: usize = [&badge, &note].into_iter().flatten().map(|l| l.width() + 1).sum();
+    let others = others.filter(|l| taken + l.width() + 2 <= rect.width as usize);
+    if let Some(badge) = badge {
         block = block.title_bottom(badge);
     }
-    if let Some(note) = note {
-        block = block.title_bottom(note.right_aligned());
+    for right in [others, note].into_iter().flatten() {
+        block = block.title_bottom(right.right_aligned());
     }
     f.render_widget(block, rect);
 
     let cursor = picture.and_then(|p| draw_frame(f.buffer_mut(), inner, &p.frame));
     cursor.filter(|_| show_cursor && offset == 0 && !info.exited)
+}
+
+/// Whether `frame` is of the size a program gets that is shown in `area`.
+fn has_size(frame: &screen::Frame, area: Rect) -> bool {
+    // No program has a smaller screen than 2 by 2.
+    (frame.rows, frame.cols) == (area.height.max(2), area.width.max(2))
 }
 
 /// ` ctx 92% ` as a label in the gauge's colour, once the context reaches the warning line.
@@ -177,7 +188,13 @@ fn color(c: Rgbish) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Remote;
     use crate::frame::{Attrs, Row, Run, Underline};
+    use crate::model::{Agent, Session};
+    use crate::proto::{DaemonMsg, FrameMsg, PaneMeta, WireKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::Path;
 
     fn run(text: &str, fg: Rgbish, attrs: Attrs, width: u16, wide: bool) -> Run {
         Run {
@@ -256,6 +273,141 @@ mod tests {
         assert_eq!(buf[(3, 0)].symbol(), "|", "nothing drawn past the area");
         assert_eq!(buf[(0, 1)].symbol(), " ", "the second row is below the area");
         assert_eq!(cursor, None);
+    }
+
+    /// A screen of `rows` by `cols` full of `x`.
+    fn full_of_x(rows: u16, cols: u16) -> screen::Frame {
+        let text = "x".repeat(usize::from(cols));
+        let row = Row {
+            runs: vec![run(&text, Rgbish::Default, Attrs::default(), cols, false)],
+        };
+        screen::Frame {
+            rows,
+            cols,
+            lines: vec![row; usize::from(rows)],
+            cursor: Some((rows - 1, cols - 1)),
+        }
+    }
+
+    #[test]
+    fn a_bigger_frame_is_clipped_and_a_smaller_one_padded() {
+        // The rectangle sits inside a larger buffer, so that a write outside it would show.
+        let written = |rect: Rect, rows, cols| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, rect.right() + 2, rect.bottom() + 2));
+            let cursor = draw_frame(&mut buf, rect, &full_of_x(rows, cols));
+            let area = buf.area;
+            let cells = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
+            let written: Vec<(u16, u16)> = cells.filter(|&at| buf[at].symbol() == "x").collect();
+            (written, cursor)
+        };
+        let filled = |rect: Rect| -> Vec<(u16, u16)> {
+            (rect.y..rect.bottom())
+                .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+                .collect()
+        };
+        let small = Rect::new(2, 1, 80, 24);
+        let (cells, cursor) = written(small, 40, 120);
+        assert_eq!((cells, cursor), (filled(small), None), "clipped to the rectangle");
+        let big = Rect::new(2, 1, 120, 40);
+        let (cells, cursor) = written(big, 24, 80);
+        assert_eq!(cells, filled(small), "the rest of the rectangle stays empty");
+        assert_eq!(cursor, Some((81, 24)));
+    }
+
+    /// The bottom border of a pane `width` wide, scrolled `offset` rows back, whose size is another client's.
+    fn border(width: u16, offset: u32, exited: bool, context: u64) -> String {
+        let mut remote = Remote::new();
+        remote.apply(DaemonMsg::Panes(vec![PaneMeta {
+            id: 1,
+            kind: WireKind::Claude,
+            cwd: "/work".into(),
+            name: None,
+            title: String::new(),
+            pid: Some(1),
+            exited,
+            exit_code: None,
+            rows: 40,
+            cols: 200,
+            history: 100,
+            last_session: None,
+            spawned_at: chrono::Utc::now(),
+            workspace: None,
+        }]));
+        let screen = full_of_x(40, 200);
+        remote.apply(DaemonMsg::Frame(FrameMsg {
+            pane: 1,
+            seq: 1,
+            rows: 40,
+            cols: 200,
+            others_size: true,
+            full: true,
+            lines: (0..).zip(screen.lines).collect(),
+            cursor: None,
+            history: 100,
+            offset,
+        }));
+        let mut session = Session::new(
+            Agent::Claude,
+            "abc",
+            Path::new("/work"),
+            chrono::Utc::now(),
+            Status::Idle,
+        );
+        session.model = Some("claude-opus-5-5".into());
+        session.context_tokens = context;
+        let info = Info {
+            number: 1,
+            kind: Kind::Claude,
+            project: "work".into(),
+            name: None,
+            window_title: String::new(),
+            cwd: "/work".into(),
+            focused: true,
+            exited,
+            exit_code: None,
+            pid: Some(1),
+            session: Some(session),
+            ctx_level: 0,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
+        let rect = Rect::new(0, 0, width, 6);
+        let pane = remote.pane(1).expect("the pane");
+        terminal
+            .draw(|f| {
+                render(f, rect, pane, &info, false, 0);
+            })
+            .unwrap();
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn the_note_of_another_clients_size_is_the_first_to_go_where_the_border_is_short() {
+        let note = " size set by another client ";
+        // Alone it needs its own width and the two corners.
+        assert!(border(30, 0, false, 0).contains(note));
+        assert!(!border(29, 0, false, 0).contains("size"), "not cut off in the middle");
+
+        let wide = border(100, 7, false, 0);
+        let (at, scrolled) = (wide.find(note), wide.find(" scrollback · 7 lines up "));
+        assert!(at < scrolled && at.is_some(), "{wide}");
+        let narrow = border(50, 7, false, 0);
+        assert!(
+            narrow.contains("scrollback · 7 lines up") && !narrow.contains("size"),
+            "{narrow}"
+        );
+
+        let exited = border(60, 0, true, 0);
+        assert!(
+            exited.contains("R resume · x close") && !exited.contains("size"),
+            "{exited}"
+        );
+
+        let badge = border(42, 0, false, 190_000);
+        assert!(badge.contains("ctx 95%") && badge.contains(note), "{badge}");
+        let badge = border(36, 0, false, 190_000);
+        assert!(badge.contains("ctx 95%") && !badge.contains("size"), "{badge}");
     }
 
     #[test]

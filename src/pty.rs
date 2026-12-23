@@ -1,6 +1,7 @@
 //! One agent running in a pseudo-terminal, with its screen kept up to date by an [`Emulator`]. How its
 //! program ends is in [`crate::program`].
 
+use crate::claims::Claims;
 use crate::emu::Emulator;
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
@@ -254,6 +255,8 @@ pub struct Pane {
     /// and the replies to the program's terminal queries, in the order they come.
     input: Sender<Vec<u8>>,
     sizing: Arc<Sizing>,
+    /// Whose size it has, for the daemon that shows it to clients.
+    pub claims: Claims,
     program: Arc<Program>,
     /// How the program was started, for people to read.
     pub command: String,
@@ -339,6 +342,7 @@ impl Pane {
             screen: screen.clone(),
             input: input.clone(),
             sizing: Arc::new(sizing),
+            claims: Claims::default(),
             program: running.clone(),
             command: program,
             endings: Arc::default(),

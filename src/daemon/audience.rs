@@ -176,6 +176,12 @@ impl Audience {
         self.members.retain(|m| m.client.send(msg.clone()));
     }
 
+    /// Has the sender of `client` look at its panes.
+    pub fn look_again(&self, client: u64) {
+        let members = self.members.iter().filter(|m| m.client.id == client);
+        members.for_each(|m| m.client.look_again());
+    }
+
     /// Keeps the view `client` reported, as its own and for the next one that attaches. A pane that
     /// was closed or restarted while the report was on its way is not focused again: the client's
     /// own focus, which followed the panes, stays. Returns what was kept.
