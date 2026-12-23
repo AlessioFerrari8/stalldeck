@@ -402,13 +402,7 @@ mod tests {
     #[test]
     fn messages_go_before_a_look_and_one_look_follows_them() {
         let outbox = Arc::new(Outbox::default());
-        // Not waited for without a limit: a look that does not come is to fail and not to hang.
-        let next = || {
-            let sender = outbox.clone();
-            in_thread(move || sender.next(PutOff::default()))
-                .recv_timeout(SOON)
-                .unwrap()
-        };
+        let next = || next_of(&outbox, PutOff::default());
         assert!(!outbox.is_urgent());
         outbox.changed(1);
         for msg in [alert("one"), alert("two")] {
@@ -424,7 +418,20 @@ mod tests {
         assert_eq!(next(), Next::Write(alert("three")));
         assert_eq!(next(), Next::Look);
         let past = put_off(1, Instant::now());
-        assert_eq!(outbox.next(past), Next::Look, "its time has come, whatever happened");
+        assert_eq!(
+            next_of(&outbox, past),
+            Next::Look,
+            "its time has come, whatever happened"
+        );
+    }
+
+    /// What a sender of `outbox` is to do next. Not waited for without a limit: what does not come is to
+    /// fail and not to hang.
+    fn next_of(outbox: &Arc<Outbox>, put_off: PutOff) -> Next {
+        let sender = outbox.clone();
+        in_thread(move || sender.next(put_off))
+            .recv_timeout(SOON)
+            .expect("something to do")
     }
 
     /// Has a sender of `outbox` wait for what is next, and returns once it does wait.
@@ -459,7 +466,7 @@ mod tests {
         // Nor does it when it changed during the look that put the other one off.
         outbox.changed(2);
         outbox.changed(1);
-        assert_eq!(outbox.next(far.clone()), Next::Look);
+        assert_eq!(next_of(&outbox, far.clone()), Next::Look);
         // What the client wants to see can have changed for any of them.
         let next = waiting(&outbox, far.clone());
         outbox.look_again();
@@ -481,7 +488,7 @@ mod tests {
         let next = waiting(&outbox, PutOff::default());
         outbox.push(alert("x"));
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Write(alert("x")));
-        assert_eq!(outbox.next(PutOff::default()), Next::Look);
+        assert_eq!(next_of(&outbox, PutOff::default()), Next::Look);
         let next = waiting(&outbox, PutOff::default());
         outbox.close();
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
@@ -515,7 +522,7 @@ mod tests {
         let next = waiting(&outbox, far.clone());
         outbox.push(alert("x"));
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::Write(alert("x")));
-        assert_eq!(outbox.next(far.clone()), Next::Look, "it can be about the panes");
+        assert_eq!(next_of(&outbox, far.clone()), Next::Look, "it can be about the panes");
         let next = waiting(&outbox, far.clone());
         outbox.close();
         assert_eq!(next.recv_timeout(SOON).unwrap().0, Next::End);
@@ -527,12 +534,16 @@ mod tests {
 
     #[test]
     fn a_client_that_reads_no_more_is_not_dropped_for_what_it_is_told() {
-        let outbox = Outbox::default();
+        let outbox = Arc::new(Outbox::default());
         assert_eq!(outbox.push(alert("waiting")), Pushed::Queued);
         assert!(outbox.abandon());
         assert!(!outbox.is_closed(), "what it had sent still counts");
         assert!(outbox.is_abandoned());
-        assert_eq!(outbox.next(PutOff::default()), Next::End, "what waited is let go of");
+        assert_eq!(
+            next_of(&outbox, PutOff::default()),
+            Next::End,
+            "what waited is let go of"
+        );
         for _ in 0..=MESSAGES_MAX {
             assert_eq!(outbox.push(alert("x")), Pushed::Closed);
         }

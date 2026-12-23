@@ -656,11 +656,16 @@ mod tests {
     use crate::platform::testing::{self, TempDir};
 
     /// A 10x40 pane running `program` in the temporary directory.
-    fn spawn((program, args): (String, Vec<String>)) -> (Pane, Arc<Wake>) {
+    fn spawn(program: (String, Vec<String>)) -> (Pane, Arc<Wake>) {
+        spawn_as(1, program)
+    }
+
+    /// As [`spawn`], as the pane of number `id`.
+    fn spawn_as(id: u64, (program, args): (String, Vec<String>)) -> (Pane, Arc<Wake>) {
         let wake = Arc::new(Wake::default());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let pane = Pane::spawn_command(
-            1,
+            id,
             Kind::Shell,
             program,
             &args,
@@ -1101,18 +1106,21 @@ mod tests {
 
     #[test]
     fn a_watcher_is_told_of_its_pane_until_it_is_taken_off() {
+        /// The number it was given each time it was told.
         #[derive(Default)]
-        struct Count(AtomicU64);
+        struct Count(Mutex<Vec<u64>>);
         impl Watcher for Count {
-            fn changed(&self, _: u64) {
-                self.0.fetch_add(1, Ordering::Relaxed);
+            fn changed(&self, pane: u64) {
+                self.0.lock().unwrap().push(pane);
             }
         }
-        let Some((mut pane, wake)) = run("read x; echo out; read x", None) else {
+        // Not the first pane: a number that is always the same is to be noticed.
+        let script = testing::script("read x; echo out; read x", None);
+        let Some((mut pane, wake)) = script.map(|program| spawn_as(7, program)) else {
             return;
         };
         let counts: [Arc<Count>; 2] = Default::default();
-        let told = || counts.each_ref().map(|c| c.0.load(Ordering::Relaxed));
+        let told = || counts.each_ref().map(|c| c.0.lock().unwrap().len() as u64);
         let weak = |i: usize| -> Weak<dyn Watcher> { Arc::downgrade(&counts[i]) as Weak<dyn Watcher> };
         pane.watch(1, weak(0));
         pane.watch(1, weak(0));
@@ -1135,6 +1143,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(told()[1], 1, "it was taken off");
+        let of_it = |c: &Arc<Count>| c.0.lock().unwrap().iter().all(|&id| id == 7);
+        assert!(counts.iter().all(of_it), "told of another pane");
         // One that is gone is forgotten the next time there is something to tell.
         let gone = Arc::new(Count::default());
         pane.watch(3, Arc::downgrade(&gone) as Weak<dyn Watcher>);

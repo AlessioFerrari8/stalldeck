@@ -25,6 +25,7 @@ use crate::stats::{AlertMsg, NullStats, Options, PaneInfo, StatsSource, Update, 
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use mirror::{Mirror, Picture};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -2627,21 +2628,32 @@ fn a_busy_pane_is_asked_for_a_turn() {
     let daemon = daemon();
     let mut other = TestClient::attach(&daemon);
     let pane = other.shell_of(&daemon);
+    // One that has nothing new, and is not to be put off with the busy one.
+    let Some(quiet) = other.run("sleep 60") else { return };
     let client = unserved(&daemon);
-    let screen = daemon.with_hub(|hub, _| {
-        let pane = hub.pane(pane).expect("the pane");
-        pane.watch(77, client.watcher());
-        pane.screen().clone()
-    });
+    let watch = |id: PaneId| {
+        daemon.with_hub(|hub, _| {
+            let pane = hub.pane(id).expect("the pane");
+            pane.watch(77, client.watcher());
+            pane.screen().clone()
+        })
+    };
+    let mut sender = Sender::new(&daemon, &client);
+    watch(quiet);
+    // Its blank picture goes out, and the client has it from here on.
+    sender.draw().unwrap();
+    let screen = watch(pane);
     let emu = daemon.emulator(pane);
     let _held = emu.lock().unwrap();
     // Takes down what may have been asked for before.
     screen.give_a_turn();
-    let again = Sender::new(&daemon, &client).draw().unwrap();
-    assert!(
-        again.panes.contains(&pane) && again.until.is_some(),
-        "it is to be tried again"
+    let again = sender.draw().unwrap();
+    assert_eq!(
+        again.panes,
+        HashSet::from([pane]),
+        "the busy one is to be tried again, and no other"
     );
+    assert!(again.until.is_some());
     // The reader puts its next change off for it: without that it would find the pane busy each time
     // while the program floods its screen.
     let from = Instant::now();
@@ -2860,7 +2872,7 @@ fn a_frame_too_large_is_reported_once_and_dropped() {
     client.type_line(other, "echo fine");
     client.picture_until(other, "the other pane", |p| p.has("fine"));
     assert!(client.mirror.get(pane).is_none());
-    // It is tried again by itself, later, and refused without another word.
+    // It is tried again without being asked for, and refused without another word.
     wait_until("a second try", || made.load(Ordering::Relaxed) >= 2);
     client.sync();
     assert!(daemon.reports.try_recv().is_err(), "it is reported once");

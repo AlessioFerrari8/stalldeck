@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | `accept` | takes connections and checks whose they are | `accept` | a connection; at the end the daemon connects to itself |
 //! | `client-N`, one per connection | the handshake, then carries out what the client sends | a read | bytes; its connection being interrupted |
-//! | `client-N-out`, one per client | writes the client's queue, then the pictures of the panes it shows ([`sender`]) | its [`outbox`], or the time when a pane may be looked at again | something queued; a change of a pane it shows, unless it waits for that time; the outbox being closed |
+//! | `client-N-out`, one per client | writes the client's queue, then the pictures of the panes it shows ([`sender`]) | its [`outbox`], or the time when a pane may be looked at again | something queued; a change of a pane it shows, unless that pane was put off until then; the outbox being closed |
 //! | `reaper` | ends the connections that were silent too long or have too much waiting, and at the end all that are left; has the daemon end when nobody has come in the time for the first client | the next time that is up, if any | a new connection, one to end or one that ended; the end |
 //! | `keeper` | takes the polls, scans the screens, works out the limits, notices a title, an exit | the [`Wake`] of the panes, or the time when a scan is due | a pane that comes or goes, its output or exit, a poll; the end |
 //! | `stats` ([`crate::stats`]) | polls the transcripts | its interval | the interval; the end |

@@ -582,3 +582,74 @@ fn what_is_typed_right_before_leaving_reaches_a_daemon_that_is_behind() {
     });
     wait_for("the last view", || view_of(&mut scene.attach()).grid);
 }
+
+/// At once, although the new pane is not there yet, and it says so.
+#[test]
+fn leaving_says_that_what_was_typed_for_a_new_pane_is_dropped() {
+    let scene = Scene::new("sig-unsent");
+    let mut deck = deck_with_a_shell(&scene, "here");
+    let daemon = scene.attach().pid;
+    let _stopped = Stopped::new(daemon);
+    deck.types(&format!("{PREFIX}ns\recho lost\r{PREFIX}d"));
+    assert_eq!(deck.ends(), 0);
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    assert!(
+        after.contains("detached · 1 agent running · what you typed"),
+        "{after:?}"
+    );
+}
+
+/// Also while a daemon that stands still owes the deck a pane.
+#[test]
+fn the_deck_can_be_left_while_it_waits_for_a_pane() {
+    let scene = Scene::new("sig-still");
+    let mut deck = deck_with_a_shell(&scene, "here");
+    let daemon = scene.attach().pid;
+    let _stopped = Stopped::new(daemon);
+    deck.types(&format!("{PREFIX}ns\r"));
+    // The keys are to come when the deck waits for the pane, which nothing shows.
+    std::thread::sleep(Duration::from_millis(500));
+    deck.types(&format!("{PREFIX}q"));
+    assert_eq!(deck.ends(), 0);
+}
+
+/// Also when which keys leave is understood only once the pane is there: the first prefix after `?` closes
+/// the help, so it and the next one are not the prefix typed twice.
+#[test]
+fn leaving_that_is_understood_only_later_is_done() {
+    let scene = Scene::new("sig-later");
+    let mut deck = deck_with_a_shell(&scene, "here");
+    let daemon = scene.attach().pid;
+    let stopped = Stopped::new(daemon);
+    deck.types(&format!("{PREFIX}ns\r{PREFIX}?{PREFIX}{PREFIX}q"));
+    // The keys are to reach the deck before the answer does, which nothing shows.
+    std::thread::sleep(Duration::from_millis(500));
+    drop(stopped);
+    assert_eq!(deck.ends(), 0);
+}
+
+/// Until there is a screen to put back, a signal ends the deck at once, also while it waits for a pane.
+#[test]
+fn a_signal_ends_a_deck_that_waits_for_its_first_pane() {
+    let scene = Scene::new("sig-start");
+    let asked = scripted_daemon(&scene, vec![]);
+    let mut deck = OnTerminal::start(scene.deck(&["shell"]));
+    assert!(matches!(asked.recv_timeout(SOON), Ok(ClientMsg::Req { .. })));
+    let from = Instant::now();
+    send_signal("TERM", deck.pid());
+    assert_ne!(deck.ends(), 0);
+    // It would wait for an answer for ten.
+    assert!(from.elapsed() < Duration::from_secs(4), "{:?}", from.elapsed());
+    assert!(!has(&deck.printed(), ALTERNATE_SCREEN));
+}
+
+/// Nor is a layout taken to be there when the daemon says nothing of it.
+#[test]
+fn a_daemon_that_loads_no_layout_is_an_error() {
+    let scene = Scene::new("sig-mute-layout");
+    let _asked = scripted_daemon(&scene, vec![]);
+    let mut deck = OnTerminal::start(scene.deck(&["-l", "work"]));
+    assert_eq!(deck.ends(), 1);
+    assert!(deck.shows("does not answer") && !has(&deck.printed(), ALTERNATE_SCREEN));
+}

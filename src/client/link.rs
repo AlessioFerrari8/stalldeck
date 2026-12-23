@@ -117,11 +117,7 @@ impl Link {
     /// leaves the connection as it is, and when an earlier one could not be written because the
     /// connection is over. How that ended comes out of [`Link::recv`].
     pub fn send(&self, msg: ClientMsg) -> Result<()> {
-        ensure!(
-            encoded_len(&msg)? <= FRAME_MAX,
-            "that is too much to send at once: at most {} MiB",
-            FRAME_MAX >> 20
-        );
+        fits(&msg)?;
         let outbox = self.outbox.as_ref();
         let sent = outbox.is_some_and(|outbox| outbox.send(msg).is_ok());
         ensure!(sent, "the connection to the daemon is over");
@@ -164,6 +160,16 @@ impl Link {
         let _ = self.send(ClientMsg::Detach);
         let _ = self.finish(limit);
     }
+}
+
+/// An error for what no frame can hold, which [`Link::send`] never sends.
+pub fn fits(msg: &ClientMsg) -> Result<()> {
+    ensure!(
+        encoded_len(msg)? <= FRAME_MAX,
+        "that is too much to send at once: at most {} MiB",
+        FRAME_MAX >> 20
+    );
+    Ok(())
 }
 
 impl Drop for Link {

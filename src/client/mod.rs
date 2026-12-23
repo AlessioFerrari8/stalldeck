@@ -14,7 +14,7 @@ mod tests;
 
 pub use attach::attach;
 pub(crate) use link::AHEAD;
-pub use link::{Link, Opened, no_answer};
+pub use link::{Link, Opened, fits, no_answer};
 pub use remote::{Effect, Picture, Remote, RemotePane};
 
 use crate::proto::{DaemonMsg, PaneId};

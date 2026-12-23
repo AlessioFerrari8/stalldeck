@@ -1,6 +1,6 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
-use crate::client::{AHEAD, Effect, Incoming, Link, Remote};
+use crate::client::{self, AHEAD, Effect, Incoming, Link, Remote};
 use crate::hub::{self, LogEntry, View, plain};
 use crate::layout;
 use crate::model::PaneState;
@@ -187,6 +187,8 @@ pub struct Deck {
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
     pub pending_bell: bool,
+    /// Leaving was found in what had been held, once it was let go: the main loop leaves.
+    pub pending_detach: bool,
     /// The daemon is gone, and why. What it had last stays on the screen.
     pub lost: Option<String>,
     /// Whether the daemon has said which panes there are.
@@ -226,6 +228,7 @@ impl Deck {
             unread: 0,
             bell: false,
             pending_bell: false,
+            pending_detach: false,
             lost: None,
             listed: false,
             reported: None,
@@ -301,9 +304,20 @@ impl Deck {
     /// Sends what is to be sent, which never waits.
     pub fn send(&mut self, link: &Link) {
         for msg in self.take_outgoing() {
+            // A request that fits no frame is never sent, so no answer comes for it: it is refused here.
+            let unsendable = match &msg {
+                ClientMsg::Req { id, .. } if client::fits(&msg).is_err() => Some(*id),
+                _ => None,
+            };
             // That a connection is over, and why, comes over the link.
             if let Err(e) = link.send(msg) {
-                self.flash(format!("{e:#}"));
+                match unsendable {
+                    Some(id) => {
+                        let result = Err(format!("{e:#}"));
+                        self.take(Incoming::Msg(DaemonMsg::Reply { id, result }));
+                    }
+                    None => self.flash(format!("{e:#}")),
+                }
             }
         }
     }
@@ -316,6 +330,10 @@ impl Deck {
         self.refusal = None;
         while !self.asked.is_empty() {
             self.send(link);
+            // What could not be sent has been answered by that.
+            if self.asked.is_empty() {
+                break;
+            }
             let left = until.saturating_duration_since(Instant::now());
             let incoming = link.recv(left).context("the daemon does not answer")?;
             self.take(incoming);
@@ -351,10 +369,17 @@ impl Deck {
         self.asked.values().any(|(asked, _)| asked.changes_panes())
     }
 
+    /// Whether something typed still waits for the panes to change, and would be lost by leaving now.
+    pub fn holds_typing(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// Keeps `typed` until the panes have changed. Only leaving does not wait for that.
     fn hold(&mut self, typed: Typed) -> Action {
         let leaves = matches!(typed, Typed::Key(key) if self.held_prefix() && is_detach(&key));
         if leaves {
+            // The prefix was part of leaving, and is not typing that is lost.
+            self.held.pop();
             return Action::Detach;
         }
         self.held.push(typed);
@@ -375,17 +400,17 @@ impl Deck {
         self.held.iter().rev().take_while(is_prefix).count() % 2 == 1
     }
 
-    /// Does what was typed meanwhile, now that the panes have changed, up to what changes them again.
+    /// Does what was typed meanwhile, now that the panes have changed, up to what changes them again or
+    /// leaves.
     fn release_held(&mut self) {
         let mut held = std::mem::take(&mut self.held).into_iter();
         while !self.holds_input()
+            && !self.pending_detach
             && let Some(typed) = held.next()
         {
             match typed {
-                // To leave is never held.
-                Typed::Key(key) => {
-                    self.on_key(key);
-                }
+                // Not all that leaves is known to when it is typed: the first prefix after `?` closes the help.
+                Typed::Key(key) => self.pending_detach = self.on_key(key) == Action::Detach,
                 Typed::Paste(text) => self.on_paste(&text),
             }
         }
@@ -399,7 +424,8 @@ impl Deck {
             self.flash(why);
         } else {
             self.held.clear();
-            self.flash(format!("{why} · what was typed for it is dropped"));
+            // What is lost first: a long reason is cut off at the end.
+            self.flash(format!("what you typed is dropped · {why}"));
         }
     }
 
@@ -1157,8 +1183,8 @@ mod tests {
     use crate::keys;
     use crate::platform::testing::{self, TempDir, in_thread};
     use crate::proto::{
-        FrameMsg, HandshakeAnswer, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneMeta, StatsView,
-        WireKind, WireLevel, read_frame, write_frame,
+        FRAME_MAX, FrameMsg, HandshakeAnswer, LimitsView, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR,
+        PaneMeta, StatsView, WireKind, WireLevel, read_frame, write_frame,
     };
     use crate::runtime::{Connected, Place};
     use crate::transport::{Conn, Listener};
@@ -1493,11 +1519,100 @@ mod tests {
             let result = answer.map_err(String::from);
             d.hears(DaemonMsg::Reply { id, result });
             assert_eq!(inputs(&mut d), []);
-            let told = format!("{why} · what was typed for it is dropped");
+            let told = format!("what you typed is dropped · {why}");
             assert_eq!(d.current_flash(), Some(&*told));
             types(&mut d, "");
             assert_eq!(inputs(&mut d), [(1, "Enter".into())], "and nothing more");
         }
+    }
+
+    /// A narrow footer cuts the end of a long reason, which is not to be the part that says the typing is gone.
+    #[test]
+    fn a_long_refusal_does_not_hide_that_the_typing_is_dropped() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        let (id, _) = d.request();
+        types(&mut d, "x");
+        let why = format!("{} is not a directory", "/very/long".repeat(20));
+        d.hears(DaemonMsg::Reply { id, result: Err(why) });
+        let screen = d.draw(80, 24);
+        assert!(screen.contains("what you typed is dropped"), "{screen}");
+    }
+
+    /// Which keys leave is not always known while the panes change: the first prefix after `?` closes the
+    /// help, so it and the next one are not the prefix typed twice.
+    #[test]
+    fn leaving_that_is_understood_only_later_is_done_when_the_panes_have_changed() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        let (id, _) = d.request();
+        d.command(KeyCode::Char('?'));
+        d.on_key(ctrl('b'));
+        assert_eq!(d.command(KeyCode::Char('q')), Action::None, "not known yet");
+        types(&mut d, "rm");
+        assert!(!d.pending_detach);
+        d.list(&[1, 2]);
+        let result = Ok(ReplyBody::Pane(2));
+        d.hears(DaemonMsg::Reply { id, result });
+        assert!(d.pending_detach);
+        assert_eq!(inputs(&mut d), [], "what came after it is typed nowhere");
+    }
+
+    #[test]
+    fn what_is_left_undone_on_leaving_is_known() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        assert_eq!(d.command(KeyCode::Char('d')), Action::Detach);
+        assert!(!d.holds_typing(), "the keys that leave are not typing that is lost");
+        types(&mut d, "ls");
+        assert_eq!(d.command(KeyCode::Char('d')), Action::Detach);
+        assert!(d.holds_typing());
+    }
+
+    /// What cannot be sent is never answered, and is not to be waited for.
+    #[test]
+    fn a_request_too_large_to_be_sent_is_refused_at_once() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let huge = "x".repeat(FRAME_MAX);
+        let mut link = link_to_a_daemon_that_says(Vec::new());
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('s'));
+        d.on_paste(&huge);
+        d.on_key(enter);
+        // Typed for the pane asked for, which will not come.
+        types(&mut d, "rm");
+        d.send(&link);
+        assert!(!d.holds_input(), "nothing is on its way");
+        let told = d.current_flash().unwrap();
+        assert!(told.contains("too much to send") && told.contains("dropped"), "{told}");
+        d.on_key(enter);
+        assert_eq!(inputs(&mut d), [(1, "Enter".into())], "typing goes on");
+
+        // Who waits for the answers, as for the panes of the command line, is told.
+        d.open_pane(Kind::Shell, Path::new(&huge), None, true).unwrap();
+        let refused = d.wait_for_answers(&mut link, Duration::from_secs(10)).unwrap();
+        assert!(refused.is_some_and(|why| why.contains("too much to send")));
+    }
+
+    /// What was typed for the panes of a daemon that is gone means nothing to the next one.
+    #[test]
+    fn what_was_held_at_a_loss_is_gone_with_the_next_daemon() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        types(&mut d, "rm");
+        d.take(Incoming::End(End::Closed));
+        let news = vec![
+            DaemonMsg::Panes(vec![meta(1)]),
+            DaemonMsg::Limits(LimitsView { agents: vec![] }),
+        ];
+        let mut link = link_to_a_daemon_that_says(news);
+        d.attach(&mut link, Duration::from_secs(10), false).unwrap();
+        assert!(!d.holds_typing());
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        d.list(&[1, 2]);
+        d.answer(Ok(ReplyBody::Pane(2)));
+        assert_eq!(inputs(&mut d), []);
     }
 
     #[test]
@@ -1516,9 +1631,8 @@ mod tests {
         }
     }
 
-    /// The other end of a link that says nothing more once it has welcomed the client.
-    #[test]
-    fn a_request_without_an_answer_is_an_error() {
+    /// A link to a daemon that welcomes one client, tells it `news` and then says nothing more.
+    fn link_to_a_daemon_that_says(news: Vec<DaemonMsg>) -> Link {
         let at = testing::endpoint();
         let listener = Listener::bind(at.path()).unwrap();
         in_thread(move || {
@@ -1531,14 +1645,23 @@ mod tests {
                 pid: 4242,
             };
             write_frame(&theirs, &welcome).unwrap();
+            for msg in &news {
+                write_frame(&theirs, msg).unwrap();
+            }
             while read_frame(&theirs, PRE_WELCOME_MAX).is_ok() {}
         });
         let conn = Conn::connect(at.path()).unwrap();
         let answer = Duration::from_secs(10);
-        let Opened::Attached(mut link) = Link::open(conn, at.path(), crate::ctl::TERM, answer, Arc::default()).unwrap()
-        else {
-            panic!("not welcomed");
-        };
+        match Link::open(conn, at.path(), crate::ctl::TERM, answer, Arc::default()).unwrap() {
+            Opened::Attached(link) => link,
+            _ => panic!("not welcomed"),
+        }
+    }
+
+    #[test]
+    fn a_request_without_an_answer_is_an_error() {
+        let answer = Duration::from_secs(10);
+        let mut link = link_to_a_daemon_that_says(Vec::new());
         let mut d = deck();
         d.load_layout("work", false);
         let silent = d.wait_for_answers(&mut link, Duration::from_millis(20)).unwrap_err();

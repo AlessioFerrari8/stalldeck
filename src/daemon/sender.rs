@@ -193,7 +193,8 @@ impl<'a> Sender<'a> {
     /// it would be as large, at every turn. A frame that is not whole is followed by one that does
     /// not follow on what the client has, so that it asks for a whole one, by which time the pane may
     /// show something else. A whole one that is dropped leaves the client waiting for it: the view's
-    /// hashes are cleared, and another is tried later until one fits.
+    /// hashes are cleared, and the looks that come after try another until one fits. Nothing brings such
+    /// a look about by itself; what changes on the panes does.
     fn send(&mut self, frame: FrameMsg) -> Result<(), Over> {
         #[cfg(test)]
         let frame = self.shared.hooks.frame(self.client.id, frame);

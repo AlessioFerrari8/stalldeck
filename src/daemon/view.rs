@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 /// that prints the same line without end would otherwise cost one for every chunk of its output.
 pub const LOOK_GAP: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(60));
 /// The least time between two tries at a whole picture whose last one was too large for the wire.
-/// The client waits for the answer to its Resync and cannot know that it was dropped, so the
-/// daemon tries again by itself; not at every look, since a pane too large to send is expensive to
-/// copy, but soon enough that a picture that shrinks is seen within a second.
+/// The client waits for the answer to its Resync and cannot know that it was dropped, so the next
+/// try is the daemon's to make, at a look that something else brings about. Not at every one, since a
+/// pane too large to send is expensive to copy, but soon enough that a picture that shrinks is seen
+/// within a second.
 pub const FULL_RETRY_GAP: Duration = Duration::from_secs(1);
 
 /// What can be told of a pane without its emulator, which may be busy.
@@ -114,8 +115,8 @@ impl ClientView {
     }
 
     /// A whole picture for this pane was too large to write, and never reached the client. The
-    /// client is still waiting for it and cannot ask again by itself, so the hashes are cleared
-    /// and another one is tried later ([`FULL_RETRY_GAP`]), until one fits.
+    /// client is still waiting for it and cannot ask again by itself, so the hashes are cleared:
+    /// the pane stays due, and a later look tries another, no sooner than [`FULL_RETRY_GAP`] from now.
     pub fn full_too_large(&mut self, pane: PaneId, now: Instant) {
         if let Some(view) = self.panes.get_mut(&pane) {
             if let Some(last) = view.last.as_mut() {

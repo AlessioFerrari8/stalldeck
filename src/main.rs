@@ -5,9 +5,10 @@ use clap::parser::ValueSource;
 use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
-    MouseButton, MouseEventKind,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
+use ratatui::layout::{Position, Rect};
 use stalldeck::app::{Action, Deck, Prefix};
 use stalldeck::client::{self, Link};
 use stalldeck::ctl::{self, ANSWER, END};
@@ -253,12 +254,17 @@ fn open_panes(
     Ok(())
 }
 
-/// What is said on leaving, when `running` programs go on in the daemon.
-fn detached(running: usize) -> String {
-    match running {
+/// What is said on leaving, when `running` programs go on in the daemon. `unsent` says that something typed
+/// was still waiting for it, see [`Deck::holds_typing`].
+fn detached(running: usize, unsent: bool) -> String {
+    let said = match running {
         0 => "detached".into(),
         1 => "detached · 1 agent running".into(),
         n => format!("detached · {n} agents running"),
+    };
+    match unsent {
+        true => format!("{said} · what you typed was still waiting for the daemon and is dropped"),
+        false => said,
     }
 }
 
@@ -417,8 +423,9 @@ fn main() -> Result<ExitCode> {
         Some(why) => drop(writeln!(std::io::stderr(), "stalldeck: {why}")),
         None => {
             let running = deck.remote.panes.iter().filter(|p| !p.state.exited).count();
+            let said = detached(running, deck.holds_typing());
             deck.detach(link, GOODBYE);
-            let _ = writeln!(out, "{}", detached(running));
+            let _ = writeln!(out, "{said}");
         }
     }
     result.map(|()| ExitCode::SUCCESS)
@@ -456,6 +463,9 @@ fn run(
         let raised = way.wake.count();
         let news = raised != drawn || more;
         more = deck.exchange(link);
+        if deck.pending_detach {
+            return Ok(());
+        }
         // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
         if news || last_draw.elapsed() >= Duration::from_millis(140) {
             drawn = raised;
@@ -529,7 +539,7 @@ fn run(
                     }
                 },
                 Event::Paste(text) => deck.on_paste(&text),
-                Event::Mouse(m) => on_mouse(terminal, deck, m)?,
+                Event::Mouse(m) => on_mouse(terminal.size()?.into(), deck, m),
                 _ => {}
             }
             way.wake.raise();
@@ -540,9 +550,10 @@ fn run(
     }
 }
 
-fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::event::MouseEvent) -> Result<()> {
-    let frames = ui::layout(terminal.size()?.into(), deck);
-    let at = ratatui::layout::Position::new(m.column, m.row);
+/// What the mouse does on a terminal of size `area`.
+fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) {
+    let frames = ui::layout(area, deck);
+    let at = Position::new(m.column, m.row);
     let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -562,12 +573,14 @@ fn on_mouse(terminal: &ratatui::DefaultTerminal, deck: &mut Deck, m: crossterm::
         }
         _ => {}
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
+    use stalldeck::client::Incoming;
+    use stalldeck::proto::{DaemonMsg, PaneMeta, WireKind};
 
     #[test]
     fn late_panics_are_capped_and_counted() {
@@ -608,9 +621,54 @@ mod tests {
 
     #[test]
     fn leaving_says_how_many_go_on() {
-        assert_eq!(detached(0), "detached");
-        assert_eq!(detached(1), "detached · 1 agent running");
-        assert_eq!(detached(3), "detached · 3 agents running");
+        assert_eq!(detached(0, false), "detached");
+        assert_eq!(detached(1, false), "detached · 1 agent running");
+        assert_eq!(detached(3, false), "detached · 3 agents running");
+        assert_eq!(
+            detached(1, true),
+            "detached · 1 agent running · what you typed was still waiting for the daemon and is dropped"
+        );
+    }
+
+    #[test]
+    fn the_mouse_moves_the_focus_only_while_the_daemon_is_there() {
+        let pane = |id| PaneMeta {
+            id,
+            kind: WireKind::Shell,
+            cwd: "/".into(),
+            name: None,
+            title: String::new(),
+            pid: None,
+            exited: false,
+            exit_code: None,
+            rows: 24,
+            cols: 80,
+            history: 0,
+            last_session: None,
+            spawned_at: Utc::now(),
+            workspace: None,
+        };
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        deck.take(Incoming::Msg(DaemonMsg::Panes(vec![pane(1), pane(2)])));
+        deck.grid = true;
+        let area = Rect::new(0, 0, 100, 30);
+        let frames = ui::layout(area, &deck);
+        let (_, second) = *frames.panes.iter().find(|(i, _)| *i == 1).unwrap();
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: second.x + 1,
+            row: second.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = MouseEventKind::Down(MouseButton::Left);
+        on_mouse(area, &mut deck, mouse(click));
+        assert_eq!(deck.focus, 1);
+        deck.focus = 0;
+        deck.lose("gone");
+        for kind in [click, MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            on_mouse(area, &mut deck, mouse(kind));
+            assert_eq!(deck.focus, 0, "{kind:?}");
+        }
     }
 
     #[test]
