@@ -783,13 +783,17 @@ mod tests {
     #[test]
     fn an_open_sync_update_is_flushed_without_more_bytes() {
         read_pipe(|w, screen| {
-            let from = Instant::now();
-            w.write_all(b"\x1b[?2026hlate").unwrap();
-            // Nothing more comes, and the pipe stays open: it is the 150 ms deadline that shows it. A busy
-            // machine can only make the time it is held for longer.
-            wait_until("the update to be flushed", || line(screen, 0) == "late");
-            let held = from.elapsed();
-            assert!(held >= Duration::from_millis(150), "held for {held:?} only");
+            // Nothing more comes after an update, and the pipe stays open: it is the 150 ms deadline that shows
+            // it. A busy machine can only make the time it is held for longer, so of several the quickest counts.
+            let held = (0..5).map(|n| {
+                let (from, shown) = (Instant::now(), format!("late {n}"));
+                w.write_all(format!("\x1b[?2026h\r{shown}").as_bytes()).unwrap();
+                wait_until("the update to be flushed", || line(screen, 0) == shown);
+                from.elapsed()
+            });
+            let quickest = held.min().expect("some were held");
+            assert!(quickest >= Duration::from_millis(150), "held for {quickest:?} only");
+            assert!(quickest < Duration::from_secs(1), "held for {quickest:?}");
         })
         .expect("the reader ended");
     }
