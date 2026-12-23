@@ -432,6 +432,20 @@ fn a_daemon_waits_for_the_one_that_is_leaving() {
     });
 }
 
+/// Without `--home` it reads its own, and says which: what a client compares its `--home` with.
+#[test]
+fn a_daemon_says_which_home_it_reads() {
+    let scene = Scene::new("d-own-home");
+    let mut cmd = scene.stalldeck(&["__daemon", "--no-notify"]);
+    cmd.env_remove("CODEX_HOME").stdout(Stdio::null()).stderr(Stdio::null());
+    let _daemon = scene.start_as(cmd);
+    let opts = scene.attach().until("its options", |msg| match msg {
+        DaemonMsg::Options(opts) => Some(opts.clone()),
+        _ => None,
+    });
+    assert_eq!(opts.home.as_deref(), scene.path("home").to_str());
+}
+
 #[test]
 fn a_daemon_is_as_its_flags_say() {
     let scene = Scene::new("d-flags");
