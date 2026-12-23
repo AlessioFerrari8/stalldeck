@@ -1122,7 +1122,7 @@ fn before_the_screen(deck: &OnTerminal) -> String {
 }
 
 /// What a deck printed after it gave the screen back, without the escape sequences.
-#[cfg(all(unix, stalltop))]
+#[cfg(unix)]
 fn after_the_screen(deck: &OnTerminal) -> String {
     let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
     let (_, after) = printed.rsplit_once("\x1b[?1049l").expect("it gave the screen back");
@@ -1334,6 +1334,39 @@ fn a_layout_opens_in_an_empty_daemon() {
     let skipped = log.iter().find(|entry| entry.title == "layout work");
     let skipped = skipped.unwrap_or_else(|| panic!("no alert: {log:?}"));
     assert!(skipped.body.starts_with("shell skipped: "), "{skipped:?}");
+}
+
+/// A pane whose program has ended stays, and is not one of those that are running.
+#[cfg(unix)]
+#[test]
+fn detaching_counts_only_the_panes_whose_program_runs() {
+    let scene = Scene::new("d-count");
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let go = scene.path("go");
+    std::fs::write(&go, "").unwrap();
+    let ends_at_once = run(&mut client, "exit 0").unwrap().id;
+    let waits = run(
+        &mut client,
+        &format!("while [ -e '{}' ]; do sleep 0.1; done", go.display()),
+    );
+    let ends_later = waits.unwrap().id;
+    let mut ended = |pane: PaneId| {
+        while !meta(&client, pane).exited {
+            client.until("its end", |msg| matches!(msg, DaemonMsg::Panes(_)).then_some(()));
+        }
+    };
+    let said_at_detach = || {
+        let mut deck = scene.on_a_terminal(scene.deck(&["attach"]));
+        deck.types("\x1dd");
+        assert_eq!(deck.ends(), 0);
+        after_the_screen(&deck)
+    };
+    ended(ends_at_once);
+    assert_eq!(said_at_detach(), "detached · 1 agent running");
+    std::fs::remove_file(&go).unwrap();
+    ended(ends_later);
+    assert_eq!(said_at_detach(), "detached");
 }
 
 /// A claude that has cost something: it writes what stalldeck reads of one, and waits while the folders of
