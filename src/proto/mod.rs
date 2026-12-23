@@ -59,7 +59,8 @@ pub enum ClientMsg {
         pane: PaneId,
         /// Up into the history when positive, down towards the live screen when negative. It is
         /// added to where the view is, saturating, and the sum is cut to the history there is:
-        /// `i32::MAX` is the oldest row, `i32::MIN` the live screen.
+        /// `i32::MAX` is the oldest row, `i32::MIN` the live screen. On a pane whose program has
+        /// exited, `i32::MIN` also stands for typing: the pane takes the size this client shows it at.
         by: i32,
     },
     /// Takes this client's view of the pane back to the live screen, as typing does: the client
