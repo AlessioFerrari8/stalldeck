@@ -405,6 +405,8 @@ pub struct Hub {
     endings: Arc<Endings>,
     /// What a daemon that died has left running, and nobody has ended since.
     leftovers: Vec<Known>,
+    /// Those of them that are over. A client can still list one, and is to be told what became of it.
+    settled: Vec<Known>,
     /// Whether the panes have changed since `take_unsaved` was last called.
     unsaved: bool,
     /// How many times it had something to give.
@@ -444,6 +446,7 @@ impl Hub {
             starts: Vec::new(),
             endings: Arc::default(),
             leftovers: Vec::new(),
+            settled: Vec::new(),
             unsaved: false,
             saves: 0,
             last_held: Weak::new(),
@@ -858,9 +861,16 @@ impl Hub {
         &self.leftovers
     }
 
-    /// Those with these `pids` have ended, or were none of the leftovers to begin with.
+    /// Those that have been forgotten.
+    pub fn settled_leftovers(&self) -> &[Known] {
+        &self.settled
+    }
+
+    /// Those with these `pids` have ended, or were none of the leftovers to begin with. They are listed and
+    /// written down no more.
     pub fn forget_leftovers(&mut self, pids: &[u32]) {
-        self.leftovers.retain(|known| !pids.contains(&known.pid));
+        let gone = |known: &mut Known| pids.contains(&known.pid);
+        self.settled.extend(self.leftovers.extract_if(.., gone));
         self.unsaved = true;
     }
 
@@ -2076,7 +2086,8 @@ mod tests {
             command: "claude".into(),
         };
         let mut h = hub();
-        h.report_leftovers(vec![known(a), known(b)]);
+        let first = known(a);
+        h.report_leftovers(vec![first.clone(), known(b)]);
         // As if the second had ended and its pid were another one's.
         let start_of = |pid| process_start(pid).map(|start| if pid == b { start + 1 } else { start });
         let shown = kept::still_running(h.leftovers(), &start_of);
@@ -2094,6 +2105,7 @@ mod tests {
         assert_eq!(end(&h, a), LeftoverEnd::Gone);
         h.forget_leftovers(&[a]);
         assert_eq!(h.leftovers(), [known(b)]);
+        assert_eq!(h.settled_leftovers(), [first]);
     }
 
     #[test]

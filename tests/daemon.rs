@@ -1086,6 +1086,10 @@ fn what_a_dead_daemon_left_running_is_told_and_can_be_ended() {
     wait_for("it to end", || !runs(left.pid));
     assert!(runs(own) && daemon.is_alive());
     assert_eq!(left_over(&mut client), []);
+    // Another deck that still lists it is not told that it was not ended.
+    let again = scene.attach().ask(Request::EndLeftovers { pids: vec![left.pid] });
+    let gone = vec![(left.pid, WireLeftoverEnd::Gone)];
+    assert_eq!(again, Ok(ReplyBody::LeftoversEnded(gone)));
 }
 
 // The deck as the client of the daemon (spec §4.1, "Commands under a running daemon"): the real binary on
