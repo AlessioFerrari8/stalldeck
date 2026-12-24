@@ -255,9 +255,11 @@ of an agent would be told twice.
 
 **Finished.** A pane is marked when its agent goes from working to done while nobody looks at it, by a reported
 state or else by the session's files where they record it (Claude's status file, the turns of Codex's log). Never by
-silence: the statuses stalltop guesses from the age of a log (`by_silence`) are left out. "Looking" is the focused
+silence: the statuses stalltop guesses from the age of a log (`by_silence`) are left out. A finish is told once
+until the agent is seen to work again: `idle` and then `done` are one, and so is a `done` that comes back after a
+question. "Looking" is the focused
 pane of a client that has said what it shows and has not said `Looking(false)` since; typing is looking. The mark
-goes when somebody looks or the agent works or asks again. The daemon keeps it, so that it holds with no client.
+goes when somebody looks or the agent works again, and is out of sight while it asks. The daemon keeps it, so that it holds with no client.
 
 All of it comes from untrusted output, which `cat` of a file is: every sequence is at most 4096 bytes, texts are
 cut and stripped of controls and of characters that turn text around, alerts are limited per pane (3 at once, then

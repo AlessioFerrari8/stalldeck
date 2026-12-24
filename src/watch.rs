@@ -99,6 +99,9 @@ pub struct Watch {
     /// The session whose files were last asked; `None` while the program says it itself.
     source: Option<String>,
     last: Option<Phase>,
+    /// The finish there has been since its work was last under way: whether that was a failure. Whatever says
+    /// it again, it is no news.
+    ended: Option<bool>,
     /// Set while it has finished and nobody has looked: whether it failed.
     unseen: Option<bool>,
     asks: Budget,
@@ -128,7 +131,7 @@ impl Watch {
         let finished = match phase {
             Some(phase) => self.enter(phase, &said, looked, now),
             None => {
-                self.last = None;
+                (self.last, self.ended) = (None, None);
                 None
             }
         };
@@ -183,15 +186,20 @@ impl Watch {
     fn enter(&mut self, phase: Phase, said: &str, looked: bool, now: Instant) -> Option<Heard> {
         let before = self.last.replace(phase);
         let failed = match phase {
-            Phase::Working | Phase::Blocked => {
-                self.unseen = None;
+            Phase::Working => {
+                (self.unseen, self.ended) = (None, None);
                 return None;
             }
-            Phase::Done if before != Some(Phase::Done) => false,
-            Phase::Failed if before != Some(Phase::Failed) => true,
+            Phase::Done => false,
+            Phase::Failed => true,
             Phase::Idle if before == Some(Phase::Working) => false,
             _ => return None,
         };
+        // A failure is still news after it was said to be done.
+        if self.ended.is_some_and(|was_failure| was_failure || !failed) {
+            return None;
+        }
+        self.ended = Some(failed);
         if looked {
             return None;
         }
@@ -212,9 +220,9 @@ impl Watch {
         self.unseen.take().is_some()
     }
 
-    /// Of a pane that has finished unseen, whether it failed.
+    /// Of a pane that has finished unseen, whether it failed. Not while it asks, which is shown instead.
     pub fn finished(&self) -> Option<bool> {
-        self.unseen
+        self.unseen.filter(|_| self.last != Some(Phase::Blocked))
     }
 
     /// Whether a request of the program to set the clipboard goes through at `now`: one a second (spec §3.3).
@@ -461,8 +469,9 @@ mod tests {
         assert_eq!(says(&mut watch, State::Idle, 2), done("finished"));
         assert_eq!(watch.finished(), Some(false));
         // Said again in other words it is the same finish.
-        assert_eq!(says(&mut watch, State::Done, 3), done("finished"));
+        assert_eq!(says(&mut watch, State::Done, 3), None);
         assert_eq!(says(&mut watch, State::Idle, 4), None);
+        assert_eq!(says(&mut watch, State::Done, 5), None);
         assert_eq!(watch.finished(), Some(false), "until it is looked at");
         assert!(watch.seen() && !watch.seen());
         assert_eq!(watch.finished(), None);
@@ -494,6 +503,29 @@ mod tests {
             None,
             "an answer that ends it is no finish"
         );
+    }
+
+    #[test]
+    fn a_done_that_comes_back_after_a_question_is_no_new_finish() {
+        // As when a part of the program asks something after the whole was done, and is then gone.
+        let mut watch = Watch::default();
+        let (now, utc) = at(0);
+        says(&mut watch, State::Working, 0);
+        watch.hear(told(State::Done, None, ""), true, now, utc);
+        says(&mut watch, State::Blocked, 1);
+        assert_eq!(says(&mut watch, State::Done, 2), None);
+        assert_eq!(watch.finished(), None, "it was looked at");
+        // One that nobody saw is still there to be seen once the question is gone.
+        says(&mut watch, State::Working, 3);
+        assert_eq!(says(&mut watch, State::Done, 4), done("finished"));
+        says(&mut watch, State::Blocked, 5);
+        assert_eq!(watch.finished(), None, "it asks");
+        assert_eq!(says(&mut watch, State::Done, 6), None);
+        assert_eq!(watch.finished(), Some(false));
+        // That it failed after all is news.
+        assert!(says(&mut watch, State::Error, 7).is_some());
+        assert_eq!(says(&mut watch, State::Done, 8), None);
+        assert_eq!(says(&mut watch, State::Error, 9), None);
     }
 
     #[test]
