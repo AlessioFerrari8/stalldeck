@@ -1,5 +1,6 @@
-//! Turns key events into the bytes a terminal program expects.
+//! Turns key events, and the mouse wheel, into the bytes a terminal program expects.
 
+use crate::emu::Modes;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Bytes for `key`. `app_cursor` is the program's "application cursor keys" mode (DECCKM).
@@ -109,6 +110,36 @@ fn function(n: u8, modifier: u8) -> Vec<u8> {
     }
 }
 
+/// The rows that a notch of the wheel stands for, where there is no program to say it to.
+pub const WHEEL_ROWS: u8 = 3;
+
+/// Bytes for a notch of the wheel at `(row, col)` of the screen, counted from 0: a mouse report for a program that
+/// asked for those, arrow keys for one on the alternate screen, and `None` for any other, which has a history.
+pub fn wheel(up: bool, (row, col): (u16, u16), modes: Modes) -> Option<Vec<u8>> {
+    if !modes.mouse {
+        let arrow = cursor(if up { b'A' } else { b'B' }, modes.application_cursor, 1);
+        return modes.alternate_scroll.then(|| arrow.repeat(WHEEL_ROWS.into()));
+    }
+    // The wheel is buttons 4 and 5, which a report numbers from 64.
+    let button = if up { 64 } else { 65 };
+    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
+    if modes.mouse_sgr {
+        return Some(format!("\x1b[<{button};{x};{y}M").into_bytes());
+    }
+    let mut report = b"\x1b[M".to_vec();
+    for number in [button, x, y] {
+        // Each as one character, from the space on. There is no more of them than these.
+        let number = 32 + number;
+        if modes.mouse_utf8 {
+            let c = char::from_u32(number.min(0x7ff)).unwrap_or(' ');
+            report.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            report.push(u8::try_from(number).unwrap_or(u8::MAX));
+        }
+    }
+    Some(report)
+}
+
 /// What a program that asked for bracketed paste finds around a paste.
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
@@ -189,6 +220,44 @@ mod tests {
         assert_eq!(encode(k(KeyCode::F(5), KeyModifiers::NONE), false), b"\x1b[15~");
         assert_eq!(encode(k(KeyCode::F(12), KeyModifiers::NONE), false), b"\x1b[24~");
         assert_eq!(encode(k(KeyCode::F(2), KeyModifiers::CONTROL), false), b"\x1b[1;5Q");
+    }
+
+    fn asked(modes: Modes) -> Modes {
+        Modes { mouse: true, ..modes }
+    }
+
+    #[test]
+    fn the_wheel_is_reported_as_the_program_asked() {
+        let sgr = asked(Modes {
+            mouse_sgr: true,
+            ..Modes::default()
+        });
+        assert_eq!(wheel(true, (2, 3), sgr).unwrap(), b"\x1b[<64;4;3M");
+        assert_eq!(wheel(false, (0, 299), sgr).unwrap(), b"\x1b[<65;300;1M");
+        // The old form has a byte for each number, which ends at 223.
+        let old = asked(Modes::default());
+        assert_eq!(wheel(true, (2, 3), old).unwrap(), [0x1b, b'[', b'M', 96, 36, 35]);
+        assert_eq!(wheel(false, (999, 299), old).unwrap(), [0x1b, b'[', b'M', 97, 255, 255]);
+        let wide = asked(Modes {
+            mouse_utf8: true,
+            ..Modes::default()
+        });
+        assert_eq!(wheel(true, (0, 299), wide).unwrap(), "\x1b[M`\u{14c}!".as_bytes());
+    }
+
+    #[test]
+    fn the_wheel_is_arrow_keys_on_a_full_screen_and_nothing_elsewhere() {
+        let full = Modes {
+            alternate_scroll: true,
+            ..Modes::default()
+        };
+        assert_eq!(wheel(true, (0, 0), full).unwrap(), b"\x1b[A\x1b[A\x1b[A");
+        let applied = Modes {
+            application_cursor: true,
+            ..full
+        };
+        assert_eq!(wheel(false, (0, 0), applied).unwrap(), b"\x1bOB\x1bOB\x1bOB");
+        assert_eq!(wheel(true, (0, 0), Modes::default()), None);
     }
 
     #[test]

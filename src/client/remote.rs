@@ -52,6 +52,8 @@ pub struct Remote {
     pub log: VecDeque<LogEntry>,
     /// What the daemon was started with; `None` until it has said so, as the first thing.
     pub options: Option<DaemonOpts>,
+    /// The minor of the protocol the daemon speaks (see [`crate::client::Link::minor`]).
+    pub minor: u16,
     /// Whether the daemon can tie a pane to its session at all; when it cannot, no card ever gets session
     /// data. Taken to be so until the daemon says it is not.
     pub process_data: bool,
@@ -103,6 +105,7 @@ impl Remote {
             limits: LimitsView::default(),
             log: VecDeque::new(),
             options: None,
+            minor: 0,
             process_data: true,
             layouts_dir: None,
             asked: HashSet::new(),

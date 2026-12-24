@@ -905,7 +905,7 @@ fn scrollback_note_shows_lines_up() {
     scrolled(&mut d, Some(KeyCode::PageUp), 25);
     scrolled(&mut d, Some(KeyCode::Esc), 0);
     assert_eq!(d.mode, Mode::Normal);
-    d.scroll_pane(0, true);
+    d.scroll_pane(0, true, (0, 0));
     scrolled(&mut d, None, 3);
     scrolled(&mut d, Some(KeyCode::Char('x')), 0);
 }

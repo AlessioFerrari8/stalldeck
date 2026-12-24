@@ -175,7 +175,7 @@ impl Way {
 pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
     let frames = ui::layout(area, deck);
     let at = Position::new(m.column, m.row);
-    let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
+    let pane = frames.panes.iter().find(|(_, r)| r.contains(at));
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if deck.mode == Mode::NewKind {
@@ -205,14 +205,12 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
                 return deck.on_key(key);
             }
         }
-        MouseEventKind::ScrollUp => {
-            if let Some(i) = pane {
-                deck.scroll_pane(i, true);
-            }
-        }
-        MouseEventKind::ScrollDown => {
-            if let Some(i) = pane {
-                deck.scroll_pane(i, false);
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            if let Some(&(i, rect)) = pane {
+                // Over the title or a margin it is at the nearest cell of the program's screen.
+                let inside = ui::inside(rect);
+                let cell = (at.y.saturating_sub(inside.y), at.x.saturating_sub(inside.x));
+                deck.scroll_pane(i, m.kind == MouseEventKind::ScrollUp, cell);
             }
         }
         _ => {}
@@ -225,7 +223,7 @@ mod tests {
     use super::*;
     use crate::app::Prefix;
     use crate::client::Incoming;
-    use crate::proto::{DaemonMsg, PaneMeta, WireKind};
+    use crate::proto::{ClientMsg, DaemonMsg, PaneMeta, WHEEL_MINOR, WireKind};
     use crate::pty::Kind;
     use chrono::Utc;
 
@@ -295,6 +293,41 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_is_at_the_cell_of_the_pane_under_the_pointer() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        deck.take(Incoming::Msg(DaemonMsg::Panes(vec![meta(1), meta(2)])));
+        deck.grid = true;
+        deck.remote.minor = WHEEL_MINOR;
+        let area = Rect::new(0, 0, 100, 30);
+        let (_, second) = ui::layout(area, &deck).panes[1];
+        let inside = ui::inside(second);
+        let mut turn = |column, row| {
+            let kind = MouseEventKind::ScrollUp;
+            let modifiers = KeyModifiers::NONE;
+            on_mouse(
+                area,
+                &mut deck,
+                MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers,
+                },
+            );
+            deck.take_outgoing()
+        };
+        let at = |row, col| ClientMsg::Wheel {
+            pane: 2,
+            up: true,
+            row,
+            col,
+        };
+        assert_eq!(turn(inside.x + 4, inside.y + 2), [at(2, 4)]);
+        // Its title is above the program's screen, and the margin beside it.
+        assert_eq!(turn(second.x, second.y), [at(0, 0)]);
+    }
+
+    #[test]
     fn a_click_on_the_count_of_alerts_opens_the_log() {
         let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
         deck.unread = 3;
@@ -302,9 +335,8 @@ mod tests {
         assert_eq!((deck.mode, deck.unread), (Mode::Log { sel: 0 }, 0));
     }
 
-    #[test]
-    fn the_mouse_moves_the_focus_only_while_the_daemon_is_there() {
-        let pane = |id| PaneMeta {
+    fn meta(id: u64) -> PaneMeta {
+        PaneMeta {
             id,
             kind: WireKind::Shell,
             cwd: "/".into(),
@@ -320,9 +352,13 @@ mod tests {
             spawned_at: Utc::now(),
             workspace: None,
             busy: None,
-        };
+        }
+    }
+
+    #[test]
+    fn the_mouse_moves_the_focus_only_while_the_daemon_is_there() {
         let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
-        deck.take(Incoming::Msg(DaemonMsg::Panes(vec![pane(1), pane(2)])));
+        deck.take(Incoming::Msg(DaemonMsg::Panes(vec![meta(1), meta(2)])));
         deck.grid = true;
         let area = Rect::new(0, 0, 100, 30);
         let frames = ui::layout(area, &deck);

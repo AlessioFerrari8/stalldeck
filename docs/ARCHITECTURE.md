@@ -158,6 +158,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Resync { pane }` | send the next frame whole |
 | `Req { id, request }` | new pane, close, restart, rename, save layout, load layout, kill-server, leftovers, end leftovers |
 | `Detach` | goodbye |
+| `Wheel { pane, up, row, col }` | since 2.1: a notch of the wheel at a cell of the pane's screen; the daemon types it to a program that asked for the mouse or is on the alternate screen, and moves the client's view otherwise |
 
 | Daemon → client | |
 |---|---|

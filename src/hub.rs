@@ -800,6 +800,21 @@ impl Hub {
         self.input(id, |pane| keys::paste(text, pane.bracketed_paste()))
     }
 
+    /// Tells the program of pane `id` of a notch of the wheel at the cell `at` of its screen (see [`keys::wheel`]).
+    /// Returns whether it was told: not one that has a history to be scrolled instead, or has exited.
+    pub fn wheel(&mut self, id: u64, up: bool, (row, col): (u16, u16)) -> bool {
+        let Some(pane) = self.panes.iter_mut().find(|p| p.id == id && !p.exited()) else {
+            return false;
+        };
+        let (rows, cols) = pane.size();
+        let at = (row.min(rows.saturating_sub(1)), col.min(cols.saturating_sub(1)));
+        let Some(bytes) = keys::wheel(up, at, pane.modes()) else {
+            return false;
+        };
+        pane.write(&bytes);
+        true
+    }
+
     /// Queues what `encode` makes of an input for pane `id`, unless it is gone or has exited. The
     /// modes are the ones last published, so a pane busy with a burst of output holds up nobody.
     fn input(&mut self, id: u64, encode: impl FnOnce(&Pane) -> Vec<u8>) -> bool {

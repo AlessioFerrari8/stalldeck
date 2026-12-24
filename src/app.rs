@@ -3,10 +3,11 @@
 use crate::client::{self, AHEAD, Effect, End, Incoming, Link, Remote};
 use crate::hub::{self, LogEntry, LogLevel, View, plain};
 use crate::kept::COMMAND_MAX;
+use crate::keys;
 use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
-use crate::proto::{ClientMsg, DaemonMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireLeftoverEnd};
+use crate::proto::{ClientMsg, DaemonMsg, Leftover, PaneId, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd};
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
@@ -328,6 +329,7 @@ impl Deck {
         self.outgoing.clear();
         self.asked.clear();
         self.held.clear();
+        self.remote.minor = link.minor;
         if let Err(e) = self.take_first(link, limit) {
             (self.remote, self.focus, self.cut_off) = before;
             return Err(e);
@@ -1300,16 +1302,35 @@ impl Deck {
         }
     }
 
-    /// Mouse wheel over a pane: scroll its history.
-    pub fn scroll_pane(&mut self, index: usize, up: bool) {
+    /// Mouse wheel over a pane, at the cell `(row, col)` of its program's screen. The daemon knows what that
+    /// program has asked for: it tells one that wants to hear of the wheel, and scrolls the history otherwise.
+    pub fn scroll_pane(&mut self, index: usize, up: bool, (row, col): (u16, u16)) {
         if self.lost.is_some() {
             return;
         }
         self.point_at(index);
-        if let Some(pane) = self.remote.panes.get(index).map(|p| p.state.id) {
-            let by = if up { 3 } else { -3 };
-            self.outgoing.push(ClientMsg::Scroll { pane, by });
-        }
+        let Some(pane) = self.remote.panes.get(index) else {
+            return;
+        };
+        let id = pane.state.id;
+        let screen = pane.picture.as_ref().map(|p| (p.frame.rows, p.frame.cols));
+        let (rows, cols) = screen.unwrap_or((u16::MAX, u16::MAX));
+        // A dialog keeps the input, and scroll mode is for the history. An older daemon knows only the view.
+        let msg = if self.mode == Mode::Normal && self.remote.minor >= WHEEL_MINOR {
+            ClientMsg::Wheel {
+                pane: id,
+                up,
+                row: row.min(rows.saturating_sub(1)),
+                col: col.min(cols.saturating_sub(1)),
+            }
+        } else {
+            let by = i32::from(keys::WHEEL_ROWS);
+            ClientMsg::Scroll {
+                pane: id,
+                by: if up { by } else { -by },
+            }
+        };
+        self.outgoing.push(msg);
     }
 
     fn send_key(&mut self, key: KeyEvent) {
@@ -1450,7 +1471,6 @@ mod tests {
     use crate::client::{End, Opened, attach};
     use crate::frame::{Attrs, Rgbish, Row, Run};
     use crate::hub::LOG_CAP;
-    use crate::keys;
     use crate::platform::testing::{self, TempDir, in_thread};
     use crate::proto::{
         FRAME_MAX, FrameMsg, HandshakeAnswer, LimitsView, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR,
@@ -1879,6 +1899,7 @@ mod tests {
         ];
         let mut link = link_to_a_daemon_that_says(news);
         d.attach(&mut link, Duration::from_secs(10), false).unwrap();
+        assert_eq!(d.remote.minor, PROTO_MINOR, "what that daemon understands is kept");
         assert!(!d.holds_typing());
         d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
         d.list(&[1, 2]);
@@ -2026,7 +2047,7 @@ mod tests {
         d.on_paste("text");
         // Nor with the mouse: there is no picture of the other pane.
         d.click(1);
-        d.scroll_pane(1, true);
+        d.scroll_pane(1, true, (0, 0));
         assert_eq!((d.mode.clone(), d.focus, d.grid), before);
         d.report_view();
         assert!(d.take_outgoing().is_empty());
@@ -2544,7 +2565,7 @@ mod tests {
     /// restarted pane all the same.
     #[test]
     fn what_is_typed_for_a_restarted_pane_goes_to_it_wherever_the_mouse_went() {
-        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true)];
+        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true, (0, 0))];
         for mouse in mice {
             let mut d = deck_with_an_exited_pane();
             d.command(KeyCode::Char('r'));
@@ -2565,7 +2586,7 @@ mod tests {
     /// comes, and gets what is typed.
     #[test]
     fn a_pane_chosen_while_another_restarts_keeps_the_focus() {
-        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true)];
+        let mice: [fn(&mut Deck); 2] = [|d| d.click(1), |d| d.scroll_pane(1, true, (0, 0))];
         for mouse in mice {
             let mut d = deck_with_an_exited_pane();
             d.command(KeyCode::Char('r'));
@@ -3081,9 +3102,9 @@ mod tests {
             assert_eq!(d.mode, Mode::Normal);
         }
 
-        d.scroll_pane(1, true);
+        d.scroll_pane(1, true, (0, 0));
         assert_eq!(d.focus, 1, "the wheel focuses the pane under it");
-        d.scroll_pane(0, false);
+        d.scroll_pane(0, false, (0, 0));
         let steps = [
             ClientMsg::Scroll { pane: 2, by: 3 },
             ClientMsg::Scroll { pane: 1, by: -3 },
@@ -3092,6 +3113,31 @@ mod tests {
         d.on_key(key('x'));
         let typed = d.take_outgoing();
         assert!(matches!(typed[..], [ClientMsg::Key { pane: 1, .. }]), "{typed:?}");
+    }
+
+    #[test]
+    fn the_wheel_says_where_it_was_to_a_daemon_that_knows_of_it() {
+        let mut d = deck_with(&[1, 2]);
+        d.remote.minor = WHEEL_MINOR;
+        d.scroll_pane(1, true, (4, 7));
+        let told = |up, row, col| ClientMsg::Wheel { pane: 2, up, row, col };
+        assert_eq!(d.take_outgoing(), [told(true, 4, 7)]);
+        // A cell beside the program's screen is the nearest one on it.
+        d.hears(DaemonMsg::Frame(frame(2, 1, "", 0)));
+        d.take_outgoing();
+        d.scroll_pane(1, false, (30, 90));
+        assert_eq!(d.take_outgoing(), [told(false, 23, 79)]);
+        // Not to a program while a dialog keeps the input, nor while its history is being read.
+        for mode in [Mode::Costs, Mode::Scroll] {
+            d.mode = mode;
+            d.scroll_pane(1, false, (0, 0));
+            assert_eq!(
+                d.take_outgoing(),
+                [ClientMsg::Scroll { pane: 2, by: -3 }],
+                "{:?}",
+                d.mode
+            );
+        }
     }
 
     /// What another client has made higher than the window here shows only its top rows, and a page of all of it

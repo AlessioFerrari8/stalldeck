@@ -30,7 +30,7 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    Depth, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, TermCaps, check_hello, decode_hello_prefix,
+    Depth, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, TermCaps, WHEEL_MINOR, check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -82,6 +82,10 @@ pub enum ClientMsg {
     Req { id: u32, req: Request },
     /// The client is leaving, and the panes stay.
     Detach,
+    /// A notch of the mouse wheel over a pane, at a cell of its screen (from 0). The daemon alone knows what the
+    /// program has asked for: it types the wheel to one that wants to hear of the mouse or has the whole screen to
+    /// itself, and moves this client's view through the history otherwise. Since [`WHEEL_MINOR`].
+    Wheel { pane: PaneId, up: bool, row: u16, col: u16 },
 }
 
 /// The part of a client's view that is saved with a layout and that the next client to attach
@@ -778,6 +782,12 @@ pub(crate) mod tests {
                 req: Request::Close { pane: 1 },
             },
             ClientMsg::Detach,
+            ClientMsg::Wheel {
+                pane: 7,
+                up: true,
+                row: 23,
+                col: u16::MAX,
+            },
         ]
     }
 

@@ -2,7 +2,7 @@
 //! program ends is in [`crate::program`].
 
 use crate::claims::Claims;
-use crate::emu::Emulator;
+use crate::emu::{Emulator, Modes};
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
 use crate::program::{Endings, GRACE, Program};
@@ -622,6 +622,11 @@ impl Pane {
 
     pub fn bracketed_paste(&self) -> bool {
         self.screen.modes().bracketed_paste
+    }
+
+    /// The modes its program has set, as last published.
+    pub fn modes(&self) -> Modes {
+        self.screen.modes()
     }
 
     /// The emulator itself, for a test that holds its lock as the reader would.

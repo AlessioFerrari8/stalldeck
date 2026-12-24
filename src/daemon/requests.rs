@@ -9,6 +9,7 @@ use super::client::Client;
 use super::sender::BUSY_PAUSE;
 use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name, plain};
 use crate::kept::{self, Known, LeftoverEnd};
+use crate::keys;
 use crate::layout::{self, SavedPane};
 use crate::platform;
 use crate::proto::{ClientMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
@@ -91,7 +92,15 @@ impl Shared {
                     self.input(client, pane, |hub| hub.key(pane, key));
                 }
             }
-            ClientMsg::Paste { pane, text } => self.input(client, pane, |hub| hub.paste(pane, &text)),
+            ClientMsg::Paste { pane, text } => {
+                self.input(client, pane, |hub| hub.paste(pane, &text));
+            }
+            ClientMsg::Wheel { pane, up, row, col } => {
+                if !self.input(client, pane, |hub| hub.wheel(pane, up, (row, col))) {
+                    let by = i32::from(keys::WHEEL_ROWS);
+                    self.scroll(client, pane, if up { by } else { -by });
+                }
+            }
             ClientMsg::Resync { pane } => {
                 client.view().resync(pane);
                 client.look_again();
@@ -159,8 +168,9 @@ impl Shared {
     }
 
     /// Does `typed` with the Hub, and when there was a program to type to takes the client's own view
-    /// of `pane` to the live screen and gives the pane the size the client shows it at.
-    fn input(&self, client: &Client, pane: PaneId, typed: impl FnOnce(&mut Hub) -> bool) {
+    /// of `pane` to the live screen and gives the pane the size the client shows it at. Returns whether
+    /// there was.
+    fn input(&self, client: &Client, pane: PaneId, typed: impl FnOnce(&mut Hub) -> bool) -> bool {
         let (there, resize) = self.with_hub(|hub, audience| {
             if !typed(hub) {
                 return (false, None);
@@ -171,6 +181,7 @@ impl Shared {
             client.view().to_live(pane);
             carry_out_resizes(resize.into_iter().collect(), || client.look_again());
         }
+        there
     }
 
     fn request(&self, client: &Client, req: Request) -> Result<ReplyBody> {

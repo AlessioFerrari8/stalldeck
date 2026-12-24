@@ -43,6 +43,8 @@ pub enum Opened {
 pub struct Link {
     /// The daemon's process.
     pub pid: u32,
+    /// The minor of the protocol it speaks: what was added after that one is not sent to it.
+    pub minor: u16,
     /// Which socket this was made to, for who waits until that daemon is gone: another one can listen at
     /// the same path by then. `None` when it was gone right after.
     pub socket: Option<SocketId>,
@@ -76,6 +78,7 @@ impl Link {
         let (writing, written) = channel();
         let mut link = Link {
             pid: 0,
+            minor: 0,
             socket: socket_id,
             conn,
             outbox: Some(outbox),
@@ -94,8 +97,8 @@ impl Link {
 
         let looked_in = looked_in(socket);
         match answered.recv_timeout(answer) {
-            Ok(Ok(HandshakeAnswer::Welcome { pid, .. })) => {
-                link.pid = pid;
+            Ok(Ok(HandshakeAnswer::Welcome { pid, minor, .. })) => {
+                (link.pid, link.minor) = (pid, minor);
                 Ok(Opened::Attached(link))
             }
             Ok(Ok(HandshakeAnswer::Refused { reason })) => bail!("{}", plain(&reason, PRE_WELCOME_MAX)),

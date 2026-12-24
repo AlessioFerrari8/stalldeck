@@ -146,8 +146,12 @@ agent's `Alt+↑`), press the prefix and then the chord: the program gets it.
 | any of the chords above | send that chord to the program |
 
 A click on a pane or on its entry in the list focuses it; one on `+ New agent` opens the dialog,
-where the kinds can be clicked too; one on a chord in the footer does it; the
-wheel scrolls the history of the pane under the pointer.
+where the kinds can be clicked too; one on a chord in the footer does it.
+
+The wheel is for the pane under the pointer. A program that asked for the mouse (opencode does) is
+told of it at that cell, another that has the whole screen (a pager, an editor) gets arrow keys,
+and for the rest, and in scroll mode, it moves through the pane's history. A daemon that an
+earlier stalldeck started knows only the history: end it once with `stalldeck kill-server`.
 
 ## What survives what
 
@@ -352,7 +356,7 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
   context, cost or limits.
 - **A subset of the terminal protocol.** No kitty keyboard protocol (Shift+Enter arrives as
   Enter; in Claude Code type `\` then Enter), no inline images, no clipboard escape (OSC 52),
-  and the mouse is not passed on to the programs.
+  and of the mouse only the wheel is passed on to the programs.
 - **Reflow on the normal screen only.** Full-screen programs redraw on resize, as the agents do.
 - **Nothing survives the daemon.** Screens and history are not saved to disk; a layout keeps
   which programs ran where.

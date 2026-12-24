@@ -313,6 +313,11 @@ pub struct Modes {
     pub bracketed_paste: bool,
     /// Any mouse reporting (click, drag or motion) is on.
     pub mouse: bool,
+    /// Mouse reports are wanted as numbers in text (mode 1006), or with characters for numbers (1005).
+    pub mouse_sgr: bool,
+    pub mouse_utf8: bool,
+    /// The alternate screen is up and the wheel is to come as arrow keys (mode 1007, on unless turned off).
+    pub alternate_scroll: bool,
     /// The kitty keyboard flags in effect (bit 1 disambiguate … bit 16 associated text).
     pub kitty_flags: u8,
 }
@@ -514,6 +519,9 @@ impl Emulator {
             application_cursor: mode.contains(TermMode::APP_CURSOR),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             mouse: mode.intersects(TermMode::MOUSE_MODE),
+            mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
+            mouse_utf8: mode.contains(TermMode::UTF8_MOUSE),
+            alternate_scroll: mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
             kitty_flags: ((mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
                 >> TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros()) as u8,
         }
@@ -982,7 +990,17 @@ mod tests {
         emu.feed(b"\x1b[?1h\x1b[?2004h\x1b[?1000h");
         let modes = emu.modes();
         assert!(modes.application_cursor && modes.bracketed_paste && modes.mouse);
-        emu.feed(b"\x1b[?1l\x1b[?2004l\x1b[?1000l");
+        assert!(!modes.mouse_sgr && !modes.mouse_utf8 && !modes.alternate_scroll);
+        // The later of the two forms of a report counts.
+        emu.feed(b"\x1b[?1005h\x1b[?1049h");
+        let modes = emu.modes();
+        assert!(modes.mouse_utf8 && !modes.mouse_sgr && modes.alternate_scroll);
+        emu.feed(b"\x1b[?1006h");
+        assert!(emu.modes().mouse_sgr && !emu.modes().mouse_utf8);
+        // A full screen can ask not to have the wheel as arrow keys.
+        emu.feed(b"\x1b[?1007l");
+        assert!(!emu.modes().alternate_scroll);
+        emu.feed(b"\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?1007h");
         assert_eq!(emu.modes(), Modes::default());
     }
 

@@ -2358,6 +2358,60 @@ fn a_key_release_types_nothing() {
     client.picture_until(pane, "the others", |p| p.offset == 0 && p.has("ready bcd"));
 }
 
+/// A client that shows a pane which runs `script`, once its screen says `ready`.
+fn ready(daemon: &Running, script: &str) -> Option<(TestClient, PaneId)> {
+    let mut client = TestClient::attach(daemon);
+    let pane = client.run(script)?;
+    client.show(&[pane], (10, 40));
+    client.picture_until(pane, "the program", |p| p.has("ready"));
+    Some((client, pane))
+}
+
+fn wheel(client: &TestClient, pane: PaneId, up: bool, (row, col): (u16, u16)) {
+    client.send(&ClientMsg::Wheel { pane, up, row, col });
+}
+
+#[test]
+fn a_program_that_asked_for_the_mouse_is_told_of_the_wheel() {
+    let daemon = daemon();
+    let asked = "stty raw -echo; printf '\\033[?1049h\\033[?1000h\\033[?1006hready '; exec cat -v";
+    let Some((mut client, pane)) = ready(&daemon, asked) else {
+        return;
+    };
+    wheel(&client, pane, true, (2, 3));
+    client.picture_until(pane, "the report", |p| p.has("ready ^[[<64;4;3M"));
+    // A cell beside the screen is the nearest one on it.
+    wheel(&client, pane, false, (u16::MAX, u16::MAX));
+    client.picture_until(pane, "the other one", |p| p.has("ready ^[[<64;4;3M^[[<65;40;10M"));
+}
+
+#[test]
+fn the_wheel_is_arrow_keys_for_a_full_screen_that_wants_no_mouse() {
+    let daemon = daemon();
+    let script = "stty raw -echo; printf '\\033[?1049hready '; exec cat -v";
+    let Some((mut client, pane)) = ready(&daemon, script) else {
+        return;
+    };
+    wheel(&client, pane, true, (0, 0));
+    client.picture_until(pane, "the arrows", |p| p.has("ready ^[[A^[[A^[[A"));
+    wheel(&client, pane, false, (0, 0));
+    client.picture_until(pane, "and down", |p| p.has("ready ^[[A^[[A^[[A^[[B^[[B^[[B"));
+}
+
+#[test]
+fn the_wheel_moves_through_the_history_of_any_other_program() {
+    let daemon = daemon();
+    let Some((mut client, pane)) = ready(&daemon, &format!("seq 50; {SPELLED}")) else {
+        return;
+    };
+    wheel(&client, pane, true, (0, 0));
+    client.picture_until(pane, "the step", |p| p.offset == 3);
+    wheel(&client, pane, false, (0, 0));
+    client.picture_until(pane, "back", |p| p.offset == 0);
+    client.sync();
+    assert_eq!(client.picture(pane).last(), "ready", "nothing was typed");
+}
+
 #[test]
 fn a_paste_is_bracketed_by_the_panes_mode() {
     let script = "stty raw -echo; printf 'ready '; head -c 3 | cat -v; printf ' \\033[?2004hset '; exec cat -v";

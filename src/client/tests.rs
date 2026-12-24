@@ -846,6 +846,7 @@ fn connects_and_gets_the_panes() {
     let dirty = Arc::default();
     let mut link = attach_with(daemon.at.path(), &dirty);
     assert_eq!(link.pid, std::process::id());
+    assert_eq!(link.minor, PROTO_MINOR);
     assert_eq!(link.socket, platform::socket_id(daemon.at.path()));
     let mut remote = Remote::new();
     link.until(&mut remote, "the panes", |r| !r.panes.is_empty());
