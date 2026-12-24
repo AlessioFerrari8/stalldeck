@@ -277,7 +277,8 @@ scrollback of every pane (5000 lines by default).
 
 **Terminal queries.** The emulator answers the cursor position, status, device attributes, the
 size in cells and pixels and the colour queries (fixed colours), through the writer's queue, so
-that they stay in order with what was typed. The window title is kept, control characters
+that they stay in order with what was typed; past 64 KiB of replies that the program has not read
+it gets no more until it reads. The window title is kept, control characters
 removed and cut to 256 characters.
 
 **Input.** The writer thread exists because a PTY holds only a few kilobytes of input: past

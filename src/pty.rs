@@ -15,8 +15,8 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -179,6 +179,62 @@ struct Sizing {
     pty: Mutex<(Box<dyn MasterPty + Send>, (u16, u16))>,
 }
 
+/// What waits to be written to the program, in the order it came: what is typed and pasted, and the replies to
+/// its queries.
+#[derive(Clone)]
+struct Input {
+    queue: Sender<Piece>,
+    /// How many bytes of replies wait there.
+    replies: Arc<AtomicUsize>,
+}
+
+/// How many bytes of replies wait at most.
+const REPLIES_WAITING: usize = 64 * 1024;
+
+/// One piece of what waits.
+enum Piece {
+    Typed(Vec<u8>),
+    Reply(Vec<u8>),
+}
+
+impl Input {
+    fn new() -> (Input, Receiver<Piece>) {
+        let (queue, queued) = mpsc::channel();
+        let replies = Arc::default();
+        (Input { queue, replies }, queued)
+    }
+
+    /// Queues what a person has typed or pasted, however much waits: there is no other source of it.
+    fn typed(&self, bytes: &[u8]) {
+        let _ = self.queue.send(Piece::Typed(bytes.to_vec()));
+    }
+
+    /// Queues the reply to a query, unless too many wait already: a program that asks and never reads an answer
+    /// would have the daemon keep them all. For the reader thread alone.
+    fn reply(&self, bytes: Vec<u8>) {
+        if self.replies.load(Ordering::Acquire) + bytes.len() > REPLIES_WAITING {
+            return;
+        }
+        self.replies.fetch_add(bytes.len(), Ordering::AcqRel);
+        let _ = self.queue.send(Piece::Reply(bytes));
+    }
+}
+
+/// The writer thread: until nobody is left who could queue something, or the terminal is closed.
+fn write_queued(mut writer: impl Write, queued: Receiver<Piece>, replies: &AtomicUsize) {
+    for piece in queued {
+        let (bytes, of_replies) = match &piece {
+            Piece::Typed(bytes) => (bytes, 0),
+            Piece::Reply(bytes) => (bytes, bytes.len()),
+        };
+        let written = writer.write_all(bytes).and_then(|()| writer.flush());
+        replies.fetch_sub(of_replies, Ordering::AcqRel);
+        if written.is_err() {
+            break;
+        }
+    }
+}
+
 /// Closes the terminal of a pane that is gone, when it is dropped. The threads that read and write there have
 /// it open too, and would wait on it for as long as anything the program has started has the other end.
 struct Close(Arc<Sizing>);
@@ -263,7 +319,7 @@ pub struct Pane {
     screen: Screen,
     /// Bytes for the program, written to the pty by a thread of its own: what the user types,
     /// and the replies to the program's terminal queries, in the order they come.
-    input: Sender<Vec<u8>>,
+    input: Input,
     sizing: Arc<Sizing>,
     /// Whose size it has, for the daemon that shows it to clients.
     pub claims: Claims,
@@ -322,7 +378,7 @@ impl Pane {
         cmd.env("COLORTERM", "truecolor");
         // All that can fail comes before the program, but for the threads.
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
-        let mut writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
+        let writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -330,7 +386,7 @@ impl Pane {
         drop(pair.slave);
         let running = Program::adopt(child).with_context(|| format!("cannot start `{program}`"))?;
         let running = Arc::new(running);
-        let (input, queued) = mpsc::channel::<Vec<u8>>();
+        let (input, queued) = Input::new();
         let screen = Screen::new(Emulator::new(rows, cols, history));
         let exited = Arc::new(AtomicBool::new(false));
         let changes = Arc::new(Changes::new(id, wake));
@@ -370,18 +426,12 @@ impl Pane {
 
         // A pty holds a few kilobytes of input. Past that, a write waits for the program
         // to read, which could be never: it must not be the UI thread that waits.
-        // The queue is not bounded, since the person typing or pasting is its only source.
         // If the program dies while a write is waiting, Linux does not wake that write, so
         // the thread stays parked (no lock, no CPU) until the pane is closed.
+        let replies = pane.input.replies.clone();
         std::thread::Builder::new()
             .name(format!("pane-{id}-input"))
-            .spawn(move || {
-                for bytes in queued {
-                    if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
-                        break;
-                    }
-                }
-            })
+            .spawn(move || write_queued(writer, queued, &replies))
             .context("cannot start the pty writer thread")?;
 
         Ok(pane)
@@ -393,7 +443,7 @@ impl Pane {
         if self.exited() || bytes.is_empty() {
             return;
         }
-        let _ = self.input.send(bytes.to_vec());
+        self.input.typed(bytes);
     }
 
     /// Resizes the pty and the emulated screen, which it waits for. No-op when the size is
@@ -572,7 +622,7 @@ impl Drop for Pane {
 fn reader_thread(
     reader: Box<dyn Read + Send>,
     screen: &Screen,
-    input: &Sender<Vec<u8>>,
+    input: &Input,
     program: &Program,
     exited: &AtomicBool,
     changes: &Changes,
@@ -612,7 +662,7 @@ const CHUNKS_IN_FLIGHT: usize = 8;
 fn read_output(
     mut reader: Box<dyn Read + Send>,
     screen: &Screen,
-    input: &Sender<Vec<u8>>,
+    input: &Input,
     changes: &Changes,
     is_over: impl Fn() -> bool,
 ) {
@@ -672,7 +722,7 @@ fn read_output(
         };
         let Some(replies) = replies else { return };
         for reply in replies {
-            let _ = input.send(reply);
+            input.reply(reply);
         }
         changes.tell();
     }
@@ -757,7 +807,7 @@ mod tests {
     fn read_pipe(feed: impl FnOnce(&mut std::io::PipeWriter, &Screen)) -> Option<Piped> {
         let (reader, mut writer) = std::io::pipe().unwrap();
         let screen = Screen::new(Emulator::new(5, 20, 10));
-        let (input, queued) = mpsc::channel();
+        let (input, queued) = Input::new();
         let (done, ended) = mpsc::channel();
         let s = screen.clone();
         std::thread::spawn(move || {
@@ -767,7 +817,10 @@ mod tests {
         feed(&mut writer, &screen);
         drop(writer);
         ended.recv_timeout(Duration::from_secs(5)).ok()?;
-        Some((screen, queued.try_iter().collect()))
+        let bytes = |piece| match piece {
+            Piece::Typed(bytes) | Piece::Reply(bytes) => bytes,
+        };
+        Some((screen, queued.try_iter().map(bytes).collect()))
     }
 
     fn line(screen: &Screen, row: usize) -> String {
@@ -786,7 +839,7 @@ mod tests {
             return;
         };
         let screen = Screen::new(Emulator::new(5, 20, 10));
-        let (input, _queued) = mpsc::channel();
+        let (input, _queued) = Input::new();
         let (wake, exited) = (Arc::new(Wake::default()), AtomicBool::new(false));
         let changes = Changes::new(1, wake.clone());
         std::thread::scope(|s| {
@@ -811,7 +864,7 @@ mod tests {
         let over = Arc::new(AtomicBool::new(false));
         let (s, is_over) = (screen.clone(), over.clone());
         let ended = testing::in_thread(move || {
-            let (input, changes) = (mpsc::channel().0, Changes::new(1, Arc::default()));
+            let (input, changes) = (Input::new().0, Changes::new(1, Arc::default()));
             read_output(Box::new(reader), &s, &input, &changes, || {
                 is_over.load(Ordering::Acquire)
             });
@@ -828,6 +881,43 @@ mod tests {
     fn replies_go_to_the_writer_queue_in_order() {
         let (_, queued) = read_pipe(|w, _| w.write_all(b"ab\x1b[6n\x1b[5n").unwrap()).expect("the reader ended");
         assert_eq!(queued, [b"\x1b[1;3R".to_vec(), b"\x1b[0n".to_vec()]);
+    }
+
+    /// Of a program that asks and asks, and reads no answer.
+    #[test]
+    fn replies_that_nobody_takes_are_queued_up_to_a_limit() {
+        let asks = b"\x1b[6n".repeat(20_000);
+        let (_, queued) = read_pipe(|w, _| w.write_all(&asks).unwrap()).expect("the reader ended");
+        let waiting: usize = queued.iter().map(Vec::len).sum();
+        let one = b"\x1b[1;1R";
+        assert!(
+            (REPLIES_WAITING - one.len()..=REPLIES_WAITING).contains(&waiting),
+            "{waiting}"
+        );
+        assert!(queued.iter().all(|reply| reply == one), "none is cut");
+    }
+
+    #[test]
+    fn what_is_typed_is_queued_behind_any_number_of_replies() {
+        let (input, queued) = Input::new();
+        for _ in 0..3 {
+            input.reply(vec![b'r'; REPLIES_WAITING / 2]);
+        }
+        let typed = vec![b't'; 2 * REPLIES_WAITING];
+        input.typed(&typed);
+        let replies = input.replies.clone();
+        let written = testing::in_thread(move || {
+            let mut written = Vec::new();
+            write_queued(&mut written, queued, &replies);
+            written
+        });
+        wait_until("all to be written", || input.replies.load(Ordering::Acquire) == 0);
+        // The program reads again, and gets its answers again.
+        input.reply(b"again".to_vec());
+        drop(input);
+        let written = written.recv_timeout(Duration::from_secs(5)).expect("the writer ended");
+        let expected = [vec![b'r'; REPLIES_WAITING], typed, b"again".to_vec()].concat();
+        assert!(written == expected, "{} bytes", written.len());
     }
 
     #[test]
