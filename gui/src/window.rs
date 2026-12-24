@@ -142,6 +142,13 @@ fn show(way: Option<Way>, deck: Deck) -> Result<()> {
     app.failed.map_or(Ok(()), Err)
 }
 
+/// Hands `store` what `deck` has to go to the clipboard, where `--osc52` lets it (spec §3.3).
+fn store_copy(deck: &mut Deck, store: impl FnOnce(String)) {
+    if let Some(text) = deck.pending_copy.take() {
+        store(text);
+    }
+}
+
 /// The size of letters of `points` on a screen that shows everything `scale` times as large.
 fn pixels(points: f32, scale: f64) -> f32 {
     points * 96.0 / 72.0 * scale as f32
@@ -291,13 +298,10 @@ impl App {
             return;
         }
         let more = self.deck.exchange(link);
-        // What a program copies, where `--osc52` lets it (spec §3.3).
-        if let Some(text) = self.deck.pending_copy.take()
-            && let Some(clipboard) = &self.clipboard
-        {
-            clipboard.store(text, false);
-        }
-        let Some(way) = &self.way else { return };
+        self.copy_for_program();
+        let (Some(way), Some(link)) = (&self.way, &self.link) else {
+            return;
+        };
         if more {
             // There may be more, after what else is waiting.
             way.wake.raise();
@@ -305,6 +309,17 @@ impl App {
         if self.deck.lost.is_some() {
             self.became = way.what_became(&self.deck, link);
         }
+    }
+
+    /// Sees to what a program wants on the clipboard, which a message of the daemon brings, or under
+    /// `--osc52 ask` the user's own input lets through.
+    fn copy_for_program(&mut self) {
+        let clipboard = &self.clipboard;
+        store_copy(&mut self.deck, |text| {
+            if let Some(clipboard) = clipboard {
+                clipboard.store(text, false);
+            }
+        });
     }
 
     fn redraw(&self) {
@@ -428,6 +443,7 @@ impl App {
         if self.deck.pending_detach {
             event_loop.exit();
         }
+        self.copy_for_program();
         // At once, and not with the next frame: the program's answer is what is waited for.
         if let Some(link) = self.link.as_ref().filter(|_| self.deck.lost.is_none()) {
             self.deck.send(link);
@@ -706,5 +722,15 @@ mod tests {
         assert!(why.contains("cannot find the program stalldeck: No such file"), "{why}");
         let key = |c| KeyEvent::from(KeyCode::Char(c));
         assert!(matches!(deck.on_key(key('q')), Action::Detach), "and it can be closed");
+    }
+
+    #[test]
+    fn what_is_to_go_to_the_clipboard_is_put_there_once() {
+        let mut deck = never_attached(&anyhow!("no daemon"));
+        let mut stored = Vec::new();
+        deck.pending_copy = Some("hello".into());
+        store_copy(&mut deck, |text| stored.push(text));
+        store_copy(&mut deck, |text| stored.push(text));
+        assert_eq!((stored, deck.pending_copy), (vec!["hello".to_string()], None));
     }
 }
