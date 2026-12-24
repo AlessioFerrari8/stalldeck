@@ -467,7 +467,7 @@ impl Pane {
                 pixel_height: 0,
             })
             .map_err(|e| anyhow!("cannot open a pty: {e}"))?;
-        let mut cmd = CommandBuilder::new(&program);
+        let mut cmd = CommandBuilder::new(located(&program, cwd));
         cmd.args(args);
         cmd.cwd(cwd);
         env.apply(&mut cmd, std::env::vars_os().map(|(name, _)| name));
@@ -782,6 +782,16 @@ impl Drop for Pane {
     }
 }
 
+/// What the pty is to be handed to run `program` in `cwd`. A shell takes a path with a folder in it from where it
+/// stands, but the pty looks in the folders of `PATH` for all that does not start with `./` or `../`.
+fn located(program: &str, cwd: &Path) -> PathBuf {
+    match program.chars().any(std::path::is_separator) {
+        // Which leaves an absolute one as it is.
+        true => cwd.join(program),
+        false => program.into(),
+    }
+}
+
 /// The reader thread: reads until the program's side of the pty closes, or the pane and its program are both
 /// gone, asks for the exit code, then marks the pane exited. A panic while reading or parsing ends only this
 /// pane, which then shows as exited like any other, instead of staying "running" with a screen that no longer
@@ -1005,6 +1015,38 @@ mod tests {
 
     fn line(screen: &Screen, row: usize) -> String {
         screen.read(|emu| emu.line_text(row)).unwrap()
+    }
+
+    /// A program named by a path into the pane's folder is run from there, as in a shell, and is kept and shown
+    /// as it was typed.
+    #[test]
+    fn a_program_given_relative_to_the_panes_folder_is_found_there() {
+        let Some((shell, _)) = testing::script("", None) else {
+            return;
+        };
+        let dir = TempDir::new("relative");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".venv")).unwrap();
+        // A link, and not a script just written: a test that forks meanwhile would make that one busy.
+        for program in ["sub/script", ".venv/script"] {
+            testing::symlink(Path::new(&shell), &dir.path().join(program)).unwrap();
+            let wake = Arc::new(Wake::default());
+            let mut pane = Pane::spawn_command(
+                1,
+                Kind::Command,
+                program.into(),
+                &["-c", "echo ran-here; read line"],
+                &ClientEnv::default(),
+                None,
+                dir.path(),
+                (10, 40),
+                DEFAULT_HISTORY,
+                wake,
+            )
+            .expect(program);
+            wait_for(&mut pane, "ran-here");
+            assert_eq!(pane.command, program);
+        }
     }
 
     #[test]

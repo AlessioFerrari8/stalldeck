@@ -1065,14 +1065,15 @@ impl Deck {
         &self.agents
     }
 
-    /// Offers these agents beside the built-in ones.
+    /// Offers these agents beside the built-in ones. One whose program is named from the pane's folder counts as
+    /// found: the folder is chosen later, and a start that fails says so.
     pub fn set_agents(&mut self, agents: Vec<CommandLine>) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let found = |agent: &CommandLine| {
-            agent
-                .argv
-                .first()
-                .is_some_and(|program| platform::on_path(program, &path))
+            agent.argv.first().is_some_and(|program| {
+                let in_the_folder = program.contains(std::path::is_separator) && Path::new(program).is_relative();
+                in_the_folder || platform::on_path(program, &path)
+            })
         };
         self.agents = agents
             .into_iter()
@@ -5290,6 +5291,21 @@ mod tests {
         d.hears(attached());
         assert_eq!(d.current_flash(), Some("configuration: /c/config.toml: line 2: no"));
         assert_eq!(d.remote.log.len(), 1);
+    }
+
+    /// Which folder it starts from is chosen later, so nothing says now whether it is there.
+    #[test]
+    fn an_agent_in_the_panes_folder_is_not_said_to_be_missing() {
+        let mut d = newer(&[1]);
+        let agent = CommandLine {
+            argv: vec!["sub/agent".into()],
+            agent: Some("local".into()),
+        };
+        d.set_agents(vec![agent]);
+        assert!(d.agents()[0].1);
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('1'));
+        assert!(d.draw(80, 30).contains("New local"));
     }
 
     #[test]

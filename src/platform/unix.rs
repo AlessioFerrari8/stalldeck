@@ -374,7 +374,8 @@ pub fn env_allowed(name: &str) -> bool {
 }
 
 /// Whether `program` is an executable file in one of the directories of `path` (a `PATH`
-/// value). A program given with a `/` is checked where it is.
+/// value). A program given with a `/` is checked where it is, so it is to be an absolute one: a relative one is
+/// run from the pane's folder, which this does not know.
 pub fn on_path(program: &str, path: &OsStr) -> bool {
     let executable = |p: &Path| {
         p.metadata()
