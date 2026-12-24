@@ -34,6 +34,10 @@ pub struct Marks {
 struct Search {
     pattern: String,
     hit: (Spot, Spot),
+    /// All the matches, as the text had them at `revision` (see [`Emulator::revision`]). A search reads the whole
+    /// history with the emulator held, which is not done again for a step through text that is the same.
+    found: Vec<(Spot, Spot)>,
+    revision: u64,
 }
 
 /// The cursor of a selection, and where it is selected from.
@@ -91,9 +95,14 @@ impl Marks {
     /// there are: (0, 0) with none.
     pub fn find(&mut self, emu: &Emulator, pattern: &str, older: bool) -> (u32, u32) {
         self.held = true;
-        let found = emu.find(pattern);
+        let revision = emu.revision();
+        let before = self.search.take().filter(|s| s.pattern == pattern);
+        let last = before.as_ref().map(|s| s.hit.0);
+        let found = match before {
+            Some(search) if search.revision == revision => search.found,
+            _ => emu.find(pattern),
+        };
         let rows = self.shape.0 as i64;
-        let last = self.search.take().filter(|s| s.pattern == pattern).map(|s| s.hit.0);
         let from = self.keys().map(|picked| picked.cursor).or(last);
         let below = Spot {
             line: self.top + rows,
@@ -121,12 +130,15 @@ impl Marks {
         if let Some(picked) = self.picked.as_mut().filter(|picked| picked.by_keys) {
             picked.cursor = hit.0;
         }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let which = (count(found.len() - at), count(found.len()));
         self.search = Some(Search {
             pattern: pattern.to_string(),
             hit,
+            found,
+            revision,
         });
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        (count(found.len() - at), count(found.len()))
+        which
     }
 
     /// Puts a cursor in the text, unless there is one: on the match of the search, which is then over, else on
@@ -188,10 +200,10 @@ impl Marks {
             Motion::PageDown => row(from.line + page),
             Motion::Top => Spot { line: first, col: 0 },
             Motion::Bottom => Spot { line: last, col: 0 },
-            Motion::LineStart => self.line_start(emu, from),
+            Motion::LineStart => self.line_start(emu, from, first),
             Motion::LineEnd => {
-                let start = self.line_start(emu, from);
-                let mut at = self.line_end(emu, from);
+                let start = self.line_start(emu, from, first);
+                let mut at = self.line_end(emu, from, last);
                 while at > start && emu.cell(at).0 == ' ' {
                     at = self.before(emu, at).unwrap_or(start);
                 }
@@ -220,7 +232,7 @@ impl Marks {
                         break;
                     }
                 }
-                self.word_start(emu, at)
+                self.word_start(emu, at, first)
             }
         };
         if let Some(picked) = &mut self.picked {
@@ -293,7 +305,7 @@ impl Marks {
             Some(anchor) => (anchor, picked.unit),
             None => (picked.cursor, PickUnit::Line),
         };
-        let (from, to) = self.range(emu, a, picked.cursor, unit);
+        let (from, to) = self.range(emu, a, picked.cursor, unit, emu.lines());
         emu.text(from, to)
     }
 
@@ -317,7 +329,9 @@ impl Marks {
         }
         let Some(picked) = &self.picked else { return };
         if let Some(anchor) = picked.anchor {
-            paint(frame, top, self.range(emu, anchor, picked.cursor, picked.unit));
+            // Only what is in the frame: one wrapped line can be as long as the whole history.
+            let seen = (top, top + i64::from(frame.rows) - 1);
+            paint(frame, top, self.range(emu, anchor, picked.cursor, picked.unit, seen));
         }
         if picked.by_keys {
             let row = u16::try_from(picked.cursor.line - top).ok();
@@ -352,13 +366,14 @@ impl Marks {
         }
     }
 
-    /// The first and the last cell of what is selected from `a` to `b`, in the order of reading.
-    fn range(&self, emu: &Emulator, a: Spot, b: Spot, unit: PickUnit) -> (Spot, Spot) {
+    /// The first and the last cell of what is selected from `a` to `b`, in the order of reading. The ends of a
+    /// word or of a line are looked for no further than the lines `first` to `last`.
+    fn range(&self, emu: &Emulator, a: Spot, b: Spot, unit: PickUnit, (first, last): (i64, i64)) -> (Spot, Spot) {
         let (from, to) = (a.min(b), a.max(b));
         match unit {
             PickUnit::Cell => (from, to),
-            PickUnit::Word => (self.word_start(emu, from), self.word_end(emu, to)),
-            PickUnit::Line => (self.line_start(emu, from), self.line_end(emu, to)),
+            PickUnit::Word => (self.word_start(emu, from, first), self.word_end(emu, to, last)),
+            PickUnit::Line => (self.line_start(emu, from, first), self.line_end(emu, to, last)),
         }
     }
 
@@ -380,11 +395,11 @@ impl Marks {
         (line <= emu.lines().1).then_some(Spot { line, col: 0 })
     }
 
-    /// The first cell of the word that `at` is in, or `at` when it is in none.
-    fn word_start(&self, emu: &Emulator, mut at: Spot) -> Spot {
+    /// The first cell of the word that `at` is in, or `at` when it is in none, from line `first` on.
+    fn word_start(&self, emu: &Emulator, mut at: Spot, first: i64) -> Spot {
         while in_word(emu, at)
             && let Some(before) = self.before(emu, at)
-            && (before.line == at.line || emu.wraps(before.line))
+            && (before.line == at.line || before.line >= first && emu.wraps(before.line))
             && in_word(emu, before)
         {
             at = before;
@@ -392,10 +407,10 @@ impl Marks {
         at
     }
 
-    fn word_end(&self, emu: &Emulator, mut at: Spot) -> Spot {
+    fn word_end(&self, emu: &Emulator, mut at: Spot, last: i64) -> Spot {
         while in_word(emu, at)
             && let Some(after) = self.after(emu, at)
-            && (after.line == at.line || emu.wraps(at.line))
+            && (after.line == at.line || after.line <= last && emu.wraps(at.line))
             && in_word(emu, after)
         {
             at = after;
@@ -403,17 +418,17 @@ impl Marks {
         at
     }
 
-    fn line_start(&self, emu: &Emulator, at: Spot) -> Spot {
+    fn line_start(&self, emu: &Emulator, at: Spot, first: i64) -> Spot {
         let mut line = at.line;
-        while emu.wraps(line - 1) {
+        while line > first && emu.wraps(line - 1) {
             line -= 1;
         }
         Spot { line, col: 0 }
     }
 
-    fn line_end(&self, emu: &Emulator, at: Spot) -> Spot {
+    fn line_end(&self, emu: &Emulator, at: Spot, last: i64) -> Spot {
         let mut line = at.line;
-        while emu.wraps(line) {
+        while line < last && emu.wraps(line) {
             line += 1;
         }
         Spot {
@@ -791,5 +806,47 @@ mod tests {
             emu.feed(format!("later {i}\r\n").as_bytes());
         }
         assert_eq!(marks.copy(&emu), (String::new(), false), "nothing of it is left");
+    }
+
+    #[test]
+    fn a_step_to_the_next_match_searches_anew_only_when_the_text_has_changed() {
+        let mut emu = numbered(30);
+        let mut marks = live(&emu);
+        assert_eq!(marks.find(&emu, "line 3", true), (1, 2));
+        let found = |marks: &Marks| marks.search.as_ref().map(|search| search.found.as_ptr());
+        let kept = found(&marks);
+        assert_eq!(marks.find(&emu, "line 3", true), (2, 2));
+        assert_eq!(marks.find(&emu, "line 3", false), (1, 2));
+        assert_eq!(found(&marks), kept);
+        emu.feed(b"line 3 again");
+        assert_eq!(marks.find(&emu, "line 3", false), (1, 3), "the new one is found");
+        emu.resize(4, 30);
+        emu.resize(4, 20);
+        let kept = found(&marks);
+        marks.find(&emu, "line 3", true);
+        assert_ne!(found(&marks), kept, "the lines were wrapped again");
+    }
+
+    #[test]
+    fn the_ends_of_a_word_and_of_a_line_are_looked_for_no_further_than_asked() {
+        // One wrapped line of one word, far longer than the screen.
+        let mut emu = Emulator::new(2, 10, 100);
+        emu.feed(&[b'x'; 200]);
+        let marks = live(&emu);
+        let (first, last) = emu.lines();
+        let at = Spot {
+            line: first + 9,
+            col: 3,
+        };
+        let spot = |line, col| Spot { line, col };
+        for unit in [PickUnit::Word, PickUnit::Line] {
+            let near = (at.line - 1, at.line + 1);
+            assert_eq!(
+                marks.range(&emu, at, at, unit, near),
+                (spot(near.0, 0), spot(near.1, 9))
+            );
+            let whole = marks.range(&emu, at, at, unit, (first, last));
+            assert_eq!(whole, (spot(first, 0), spot(last, 9)));
+        }
     }
 }

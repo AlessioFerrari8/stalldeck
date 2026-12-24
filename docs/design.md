@@ -1670,7 +1670,8 @@ Built for the focused pane (2.4). Search over all panes, with a dialog of hits, 
   `Clear` and the view goes back to the live screen. A new pattern starts from the bottom of what the view shows.
 - The daemon runs `RegexSearch` over the history and the screen with every special character escaped, so the text
   is looked for as typed, also across a wrapped line; case counts once a capital is typed. At most 10,000 matches,
-  the newest, and 1 KiB of pattern. The emulator is held for one whole search (5,000 lines by default).
+  the newest, and 1 KiB of pattern. The emulator is held for one whole search (5,000 lines by
+  default), which a step to the next match through unchanged text does not repeat.
 - The match is marked by inverting its cells in that client's frames: no client has to know of marks, and the
   others see none. While there is one the view is pinned to its line and does not move with new output; a match
   outside the view comes to its middle. A resize, or the program changing screens, drops the marks; a

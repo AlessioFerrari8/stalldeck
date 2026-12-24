@@ -450,6 +450,8 @@ pub struct Emulator {
     pushed: u64,
     /// Lines of history kept at most.
     history_limit: usize,
+    /// See [`Emulator::revision`].
+    revision: u64,
     /// What the parser drops and stalldeck acts on, read beside it.
     scanner: Scanner,
     records: Records,
@@ -481,6 +483,7 @@ impl Emulator {
             query_colours: (DEFAULT_FG, DEFAULT_BG),
             pushed: 0,
             history_limit: history,
+            revision: 0,
             scanner: Scanner::default(),
             records: Records::default(),
             notices: Notices::default(),
@@ -586,6 +589,11 @@ impl Emulator {
         self.pushed
     }
 
+    /// Another number whenever the text may have changed: after each parse and each resize.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Runs `parse` and adds the rows it pushed into the history to [`Emulator::pushed`].
     ///
     /// While the history is not full, its growth is the count. Once it is, the grid's display
@@ -596,6 +604,7 @@ impl Emulator {
     /// nothing; with a full history such a scroll is counted as well, as alacritty's own view
     /// would move.
     fn count_pushed(&mut self, parse: impl FnOnce(&mut Emulator)) {
+        self.revision += 1;
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let grid = self.term.grid_mut();
         let before = grid.history_size();
@@ -718,6 +727,7 @@ impl Emulator {
     /// Re-wraps the normal screen to the new width. Sizes below one line and two columns are
     /// raised to that.
     pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.revision += 1;
         self.term.resize(Size::new(rows, cols));
     }
 
