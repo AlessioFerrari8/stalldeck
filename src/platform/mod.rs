@@ -181,6 +181,25 @@ pub mod testing {
         answer
     }
 
+    /// What a client may send of its environment on every system.
+    pub const SENT_EVERYWHERE: [&str; 3] = ["PATH", "VIRTUAL_ENV", "LANG"];
+    /// And what it may send everywhere but on Windows, with two for all that start with `LC_`.
+    pub const NOT_SENT_ON_WINDOWS: [&str; 6] = [
+        "SSH_AUTH_SOCK",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LC_ALL",
+        "LC_CTYPE",
+    ];
+
+    /// What a client may send on this system. Spelled out here, and not asked of the list that is tested: a name
+    /// that is missing there would not be missed.
+    pub fn client_names() -> Vec<&'static str> {
+        let more = NOT_SENT_ON_WINDOWS.iter().filter(|_| !cfg!(windows));
+        SENT_EVERYWHERE.iter().chain(more).copied().collect()
+    }
+
     /// A directory under the system's temporary one, removed with what is in it on drop.
     pub struct TempDir(PathBuf);
 
@@ -541,20 +560,13 @@ mod tests {
     #[test]
     fn the_allow_list_per_system() {
         let windows = cfg!(windows);
-        for name in ["PATH", "VIRTUAL_ENV", "LANG"] {
+        for name in testing::SENT_EVERYWHERE {
             assert!(env_allowed(name), "{name}");
         }
         for name in ["PATHEXT", "Path"] {
             assert_eq!(env_allowed(name), windows, "{name}");
         }
-        for name in [
-            "SSH_AUTH_SOCK",
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "LC_ALL",
-            "LC_CTYPE",
-        ] {
+        for name in testing::NOT_SENT_ON_WINDOWS {
             assert_eq!(env_allowed(name), !windows, "{name}");
         }
         for name in [
@@ -568,6 +580,17 @@ mod tests {
             "TERM",
             "COLORTERM",
             "NO_COLOR",
+            // Those of the terminal or the session the client is in, which the pane is not.
+            "TMUX",
+            "SSH_TTY",
+            "TERM_PROGRAM",
+            "XAUTHORITY",
+            "LANGUAGE",
+            // Those that have a program run something else first.
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "PYTHONPATH",
             "",
             "PATH ",
             "MANPATH",
@@ -592,6 +615,8 @@ mod tests {
             var("VIRTUAL_ENV", "/a\0b"),
             var("DISPLAY", &format!("{longest}x")),
             var("LC_ALL", &longest),
+            // Fewer characters than the limit has bytes, and more bytes.
+            var("LC_CTYPE", &"\u{20ac}".repeat(30_000)),
         ];
         let kept = allowed_env(given);
         let sizes: Vec<_> = kept.iter().map(|(name, value)| (name.as_str(), value.len())).collect();
@@ -606,8 +631,10 @@ mod tests {
     fn a_client_sends_what_a_message_can_carry() {
         let broken = testing::path_not_utf8().into_os_string();
         let vars = [
-            ("PATH".into(), "/client/bin".into()),
+            // One that cannot be sent keeps none of those after it back.
             ("VIRTUAL_ENV".into(), broken.clone()),
+            ("PATH".into(), "/client/bin".into()),
+            ("SSH_AUTH_SOCK".into(), "/agent".into()),
             ("LANG".into(), "C.UTF-8".into()),
             (broken.clone(), "x".into()),
             ("HOME".into(), broken),
@@ -615,7 +642,11 @@ mod tests {
         ];
         let (sent, left_out) = sendable(vars.into_iter());
         let var = |name: &str, value: &str| (name.to_string(), value.to_string());
-        assert_eq!(sent, [var("PATH", "/client/bin"), var("LANG", "C.UTF-8")]);
+        let mut expected = vec![var("PATH", "/client/bin"), var("LANG", "C.UTF-8")];
+        if !cfg!(windows) {
+            expected.insert(1, var("SSH_AUTH_SOCK", "/agent"));
+        }
+        assert_eq!(sent, expected);
         assert_eq!(
             left_out,
             ["VIRTUAL_ENV", "DISPLAY"],
@@ -623,7 +654,8 @@ mod tests {
         );
         // The variables of the tests' own process, of which it has this one everywhere.
         let (own, _) = client_env();
-        assert!(own.iter().all(|(name, _)| env_allowed(name)), "{own:?}");
+        let text = |(name, value): (OsString, OsString)| Some((name.into_string().ok()?, value.into_string().ok()?));
+        assert_eq!(own, allowed_env(std::env::vars_os().filter_map(text)));
         let path = own.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
         assert_eq!(path.map(|(_, value)| value.into()), process_env("PATH"));
     }

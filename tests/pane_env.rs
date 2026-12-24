@@ -5,14 +5,18 @@
 
 mod common;
 
-use common::{Client, Daemon, Scene, shell, wait_for};
+use common::{Client, Daemon, Scene, shell, wait_for, write_program};
 use stalldeck::proto::{ClientMsg, PaneId, ReplyBody, Request, WireKind};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// A daemon with `vars` in its environment, and no folder with programs on its `PATH`.
+/// A daemon with `vars` in its environment, and no folder with programs on its `PATH` unless they name one.
+/// It also has a variable whose name is not UTF-8, which is legal and which no client can send.
 fn daemon_with<'a>(scene: &'a Scene, vars: &[(&str, &str)]) -> Daemon<'a> {
     let mut cmd = scene.daemon(&[]);
     cmd.env("PATH", scene.path("no-programs"))
+        .env(OsStr::from_bytes(b"CAF\xe9"), "au lait")
         .env_remove("STALLDECK_CLAUDE_TAP")
         .envs(vars.iter().copied());
     scene.start_as(cmd)
@@ -79,6 +83,39 @@ fn an_agent_is_looked_for_on_the_clients_path() {
     let pane = open(&mut client, request(WireKind::Codex, &args, &env));
     client.show(pane);
     client.picture_until(pane, "what it prints", |rows| rows[0] == "codex runs");
+}
+
+/// The two can have the same agent in different versions, and only the one the user would run themselves will do.
+#[test]
+fn the_clients_agent_comes_before_the_daemons() {
+    let scene = Scene::new("e-two");
+    let [ours, theirs] = ["daemon-bin", "client-bin"].map(|whose| {
+        let bin = scene.path(whose);
+        std::fs::create_dir(&bin).unwrap();
+        write_program(&bin.join("codex"), &format!("echo of {whose}\n"));
+        bin.to_str().unwrap().to_string()
+    });
+    let _daemon = daemon_with(&scene, &[("PATH", &ours)]);
+    let mut client = scene.attach();
+    for (env, row) in [(&[("PATH", &*theirs)][..], "of client-bin"), (&[], "of daemon-bin")] {
+        let pane = open(&mut client, request(WireKind::Codex, &[], env));
+        client.show(pane);
+        client.picture_until(pane, row, |rows| rows[0] == row);
+    }
+}
+
+/// What the daemon was started on is not where the pane is drawn.
+#[test]
+fn a_pane_has_the_deck_for_its_terminal() {
+    let scene = Scene::new("e-term");
+    let _daemon = daemon_with(&scene, &[("TERM", "dumb"), ("COLORTERM", "no")]);
+    let mut client = scene.attach();
+    let pane = open(
+        &mut client,
+        request(WireKind::Shell, &["-c", "echo $TERM $COLORTERM"], &[]),
+    );
+    client.show(pane);
+    client.picture_until(pane, "the deck's", |rows| rows[0] == "xterm-256color truecolor");
 }
 
 /// The fake `claude` writes down its arguments and what it finds in the tap's variables.

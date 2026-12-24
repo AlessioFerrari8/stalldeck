@@ -1445,28 +1445,27 @@ mod tests {
 
     #[test]
     fn a_program_gets_the_clients_word_for_the_whole_list() {
-        // As if this process had these two, one of which it has on the list.
-        let applied = |sent: Vec<(String, String)>| {
+        let list = testing::client_names();
+        let own = "STALLDECK_TEST";
+        // What a program finds of the list and of `own`, when this process has all of them.
+        let applied = |sent: &[&str]| {
             let mut cmd = CommandBuilder::new("x");
-            cmd.env("VIRTUAL_ENV", "/daemon/.venv");
-            cmd.env("STALLDECK_TEST", "the daemon's");
-            let inherited = ["VIRTUAL_ENV", "STALLDECK_TEST"].map(OsString::from);
-            ClientEnv::new(sent).apply(&mut cmd, inherited.into_iter());
-            ["VIRTUAL_ENV", "LC_TEST", "STALLDECK_TEST"].map(|name| {
-                let value = cmd.get_env(name)?;
-                Some(value.to_str().unwrap().to_string())
-            })
+            let names = || list.iter().copied().chain([own]);
+            names().for_each(|name| cmd.env(name, "the daemon's"));
+            let sent = sent.iter().map(|&name| (name.into(), "the client's".into())).collect();
+            ClientEnv::new(sent).apply(&mut cmd, names().map(OsString::from));
+            let value = |name: &str| cmd.get_env(name).map(|value| value.to_str().unwrap().to_string());
+            (list.iter().map(|name| value(name)).collect::<Vec<_>>(), value(own))
         };
-        let var = |name: &str| (name.to_string(), "the client's".to_string());
-        let (own, client) = (Some("the daemon's".to_string()), Some("the client's".to_string()));
-        assert_eq!(applied(vec![var("LC_TEST")]), [None, client.clone(), own.clone()]);
-        assert_eq!(
-            applied(vec![var("STALLDECK_TEST"), var("VIRTUAL_ENV")]),
-            [client, None, own.clone()]
-        );
-        // It has said that it has none of the list.
-        assert_eq!(applied(vec![var("STALLDECK_TEST")]), [None, None, own.clone()]);
-        assert_eq!(applied(vec![]), [Some("/daemon/.venv".into()), None, own]);
+        let (ours, theirs) = (Some("the daemon's".to_string()), Some("the client's".to_string()));
+        for &name in &list {
+            let expected = list.iter().map(|&n| theirs.clone().filter(|_| n == name)).collect();
+            assert_eq!(applied(&[name]), (expected, ours.clone()), "{name}");
+        }
+        // One that is not on the list stays the daemon's, but a client that sends it has said that it has none of
+        // the list.
+        assert_eq!(applied(&[own]), (vec![None; list.len()], ours.clone()));
+        assert_eq!(applied(&[]), (vec![ours.clone(); list.len()], ours));
     }
 
     #[test]
