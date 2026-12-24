@@ -227,6 +227,7 @@ mod tests {
             busy: None,
             command: None,
             ends: [None, None, None],
+            marked: false,
             reported: None,
             failed: false,
             finished: false,

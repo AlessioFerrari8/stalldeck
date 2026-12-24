@@ -2,7 +2,7 @@
 //! project's folder can change what the keys do or what a program may do. Every key of it is optional. A file
 //! that is wrong counts for nothing: the defaults apply, and the line that is wrong is told.
 
-use crate::app::{Osc52, Prefix};
+use crate::app::{Osc52, Prefix, Preset};
 use crate::command::CommandLine;
 use crate::keymap::{Act, Key, Keymap, Table};
 use crate::platform;
@@ -31,6 +31,8 @@ const NAME_MAX: usize = 24;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub theme: Option<Palette>,
+    /// How the grid places its panes when a deck starts.
+    pub preset: Option<Preset>,
     pub prefix: Option<String>,
     pub history: Option<usize>,
     pub osc52: Option<Osc52>,
@@ -77,6 +79,7 @@ pub struct Chosen<'a> {
 #[serde(deny_unknown_fields)]
 struct File {
     theme: Option<Spanned<String>>,
+    preset: Option<Spanned<String>>,
     prefix: Option<Spanned<String>>,
     history: Option<Spanned<i64>>,
     osc52: Option<Spanned<String>>,
@@ -162,6 +165,11 @@ pub fn parse(text: &str) -> Result<Config, Wrong> {
         let named = Palette::from_str(theme.get_ref(), false);
         let why = |_| wrong(theme.span(), "theme is ember, mocha, nord or mono".into());
         config.theme = Some(named.map_err(why)?);
+    }
+    if let Some(preset) = file.preset {
+        let named = Preset::from_str(preset.get_ref(), false);
+        let why = |_| wrong(preset.span(), "preset is grid, main, columns or rows".into());
+        config.preset = Some(named.map_err(why)?);
     }
     if let Some(osc52) = file.osc52 {
         let named = Osc52::from_str(osc52.get_ref(), false);
@@ -305,6 +313,9 @@ impl Config {
         if let Some(name) = self.theme.and_then(|t| value_name(t.to_possible_value())) {
             let _ = writeln!(out, "theme = {}", quoted(&name));
         }
+        if let Some(preset) = self.preset {
+            let _ = writeln!(out, "preset = {}", quoted(preset.name()));
+        }
         if let Some(prefix) = &self.prefix {
             let _ = writeln!(out, "prefix = {}", quoted(prefix));
         }
@@ -374,6 +385,7 @@ mod tests {
 
     const FILLED: &str = r#"
 theme = "nord"
+preset = "main"
 prefix = "ctrl-b"
 history = 20000
 osc52 = "ask"
@@ -397,6 +409,7 @@ detach = "D"
     fn a_file_says_every_setting_and_the_flags_beat_it() {
         let config = parse(FILLED).unwrap();
         assert_eq!(config.bell, Some(false));
+        assert_eq!(config.preset, Some(Preset::Main));
         assert_eq!(config.warn_at, Some(vec![50, 90]));
         assert_eq!(config.keys.chords.label(Act::Close), None);
         assert_eq!(config.keys.chords.label(Act::New), Some("Alt+T"));
@@ -419,6 +432,7 @@ detach = "D"
             ("\n\nthem = \"nord\"\n", 3, "them"),
             ("theme = \"solar\"\n", 1, "theme"),
             ("osc52 = \"yes\"\n", 1, "osc52"),
+            ("preset = \"spiral\"\n", 1, "preset"),
             ("prefix = \"b\"\n", 1, "prefix"),
             ("history = \"many\"\n", 1, "invalid type"),
             ("[limits]\nwarn_at = [90, 80]\n", 2, "warn_at"),

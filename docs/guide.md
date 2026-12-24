@@ -135,6 +135,28 @@ The last row is for programs that use one of these keys themselves, such as nano
 In scroll mode, `↑` `↓` or `k` `j` move by a line, `PgUp` `PgDn` by a page, `g` and `G` go to the top and the bottom,
 and `Esc` returns to the live screen. So does typing in the pane.
 
+## Layouts of the grid, and marked panes
+
+`Alt+Z` shows all the panes at once. `Ctrl-]` `p` changes how they are placed, round these four:
+
+| Layout | |
+|---|---|
+| `grid` | rows and columns, as even as they come |
+| `main` | the first pane large on the left, the others one above the other beside it |
+| `columns` | side by side |
+| `rows` | one above the other |
+
+"The first" is the first in the order of the list. The layout a deck starts with is `preset` in the
+[configuration file](#configuration-file).
+
+To watch some of the panes, mark them with `Ctrl-]` `m` (they get a `▪` beside their number) and press `Ctrl-]` `M`:
+the grid then has the marked ones only, and next and previous go among them. Going to another pane, by its number or
+with a click, shows all of them again until a marked one has the focus. `Ctrl-]` `M` ends it. A restarted pane keeps
+its mark.
+
+Marks, and the layout picked with `p`, are those of the terminal or window you are at: they are not saved in a
+layout, and detaching forgets them.
+
 ## Searching a pane
 
 `Ctrl-] /`, or `/` in scroll mode, opens a search line in the footer. Type what you look for and press `Enter`: the
@@ -479,6 +501,7 @@ else: a file in a project's folder changes nothing. Every setting is optional.
 
 ```toml
 theme = "ember"          # ember, mocha, nord, mono
+preset = "grid"          # grid, main, columns, rows: how the grid places its panes
 prefix = "ctrl-]"
 history = 5000           # lines of scrollback per pane, 100 to 100000 (daemon)
 osc52 = "off"            # off, ask, on: may a program set the clipboard
@@ -509,8 +532,8 @@ as a file that says just that. It ends with status 1 if the file is wrong.
 ### Changing keys
 
 The names are `new`, `next`, `previous`, `pane1` to `pane9`, `waiting`, `close`, `restart`, `resume`, `grid`,
-`zoom`, `sidebar`, `scroll`, `search`, `copy`, `rename`, `save`, `costs`, `log`, `inspect`, `leftovers`, `help` and
-`detach`, in both tables. A value is a key, a list of keys, or `false`; it replaces the usual keys of that name. A
+`zoom`, `sidebar`, `layout`, `mark`, `marked`, `scroll`, `search`, `copy`, `rename`, `save`, `costs`, `log`,
+`inspect`, `leftovers`, `help` and `detach`, in both tables. A value is a key, a list of keys, or `false`; it replaces the usual keys of that name. A
 key you give to one name is taken from whatever had it by default; giving one key to two names is an error.
 
 A key is a character (`n`, `R`, `?`) or `up`, `down`, `left`, `right`, `enter`, `tab`, `backtab`, `space`, `pageup`,

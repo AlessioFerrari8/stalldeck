@@ -18,7 +18,7 @@ use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -217,9 +217,11 @@ impl Prefix {
 /// What a request that is on its way will change here when its answer comes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
-    /// A new pane, which a restarted one is too, and whether it is to be focused.
+    /// A new pane, which a restarted one is too: whether it is to be focused, and whether it is to be marked,
+    /// as the one it takes the place of was.
     NewPane {
         focus: bool,
+        marked: bool,
     },
     /// A layout, whose view this deck takes on.
     Load {
@@ -247,6 +249,42 @@ impl Asked {
             self,
             Asked::NewPane { .. } | Asked::Load { .. } | Asked::Panes | Asked::Leftovers
         )
+    }
+}
+
+/// How the grid places the panes it shows, the first of them in the order of the list first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Preset {
+    /// Rows and columns, as even as they come.
+    #[default]
+    Grid,
+    /// The first pane large on the left, the others one above the other beside it.
+    Main,
+    /// Side by side.
+    Columns,
+    /// One above the other.
+    Rows,
+}
+
+impl Preset {
+    /// The one after this, round again after the last.
+    fn next(self) -> Preset {
+        match self {
+            Preset::Grid => Preset::Main,
+            Preset::Main => Preset::Columns,
+            Preset::Columns => Preset::Rows,
+            Preset::Rows => Preset::Grid,
+        }
+    }
+
+    /// What the configuration file calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Grid => "grid",
+            Preset::Main => "main",
+            Preset::Columns => "columns",
+            Preset::Rows => "rows",
+        }
     }
 }
 
@@ -292,6 +330,13 @@ pub struct Deck {
     /// In the grid, the focused pane shown alone for a while; `z` or `Enter` tiles again.
     pub zoom: bool,
     pub sidebar: bool,
+    /// How the grid places its panes.
+    pub preset: Preset,
+    /// Show only the marked panes, while the focused one is marked: going to another pane shows all of them
+    /// until a marked one has the focus again.
+    pub only_marked: bool,
+    /// The panes this client has marked.
+    marked: HashSet<PaneId>,
     /// The first pane among the entries of the list, as the last draw had it: it stays while the focus is in
     /// what is shown of a list that is too long.
     pub list_first: usize,
@@ -464,6 +509,9 @@ impl Deck {
             prefix,
             keys: Keymap::default(),
             wrong_config: None,
+            preset: Preset::default(),
+            only_marked: false,
+            marked: HashSet::new(),
             flash: None,
             launch_cwd,
             pane_size: (24, 80),
@@ -725,6 +773,7 @@ impl Deck {
             self.listed = true;
             self.follow(focused);
             self.keep_to_marked_pane();
+            self.forget_gone_marks();
             self.forget_mouse_of_gone_panes();
         }
         if empties {
@@ -733,6 +782,8 @@ impl Deck {
         match effect {
             None => {}
             Some(Effect::Attached(view)) => {
+                // The numbers of the panes are those of this daemon.
+                (self.only_marked, self.marked) = (false, HashSet::new());
                 self.start_from(view);
                 self.say_wrong_config();
             }
@@ -843,7 +894,10 @@ impl Deck {
 
     fn answered(&mut self, asked: Asked, result: Result<ReplyBody, String>) {
         match (asked, result) {
-            (Asked::NewPane { focus: true }, Ok(ReplyBody::Pane(pane))) => {
+            (Asked::NewPane { focus: true, marked }, Ok(ReplyBody::Pane(pane))) => {
+                if marked {
+                    self.marked.insert(pane);
+                }
                 self.focus_when_there(pane);
                 // The daemon sends the list first, so it was closed again already.
                 if self.awaited.is_some() && !self.held.is_empty() {
@@ -1107,7 +1161,7 @@ impl Deck {
             env: self.env.clone(),
             size: self.pane_size,
         };
-        self.ask(Asked::NewPane { focus }, req);
+        self.ask(Asked::NewPane { focus, marked: false }, req);
         Ok(())
     }
 
@@ -1131,7 +1185,7 @@ impl Deck {
             env: self.env.clone(),
             size: self.pane_size,
         };
-        self.ask(Asked::NewPane { focus }, req);
+        self.ask(Asked::NewPane { focus, marked: false }, req);
         Ok(())
     }
 
@@ -1218,7 +1272,8 @@ impl Deck {
             env: self.env.clone(),
         };
         // What is typed meanwhile is for the pane that takes this one's place, wherever the focus is then.
-        self.ask(Asked::NewPane { focus: true }, req);
+        let marked = self.is_marked(pane.id);
+        self.ask(Asked::NewPane { focus: true, marked }, req);
     }
 
     pub fn focused_pane(&self) -> Option<&PaneState> {
@@ -1248,11 +1303,78 @@ impl Deck {
         }
     }
 
+    /// Goes `step` places on in the list, past the panes that are not shown while only the marked ones are.
     pub fn focus_next(&mut self, step: isize) {
-        let n = self.remote.panes.len() as isize;
+        let shown = self.visible();
+        let n = shown.len() as isize;
+        let at = shown.iter().position(|&i| i == self.focus).unwrap_or(0) as isize;
         if n > 0 {
-            self.focus = (self.focus as isize + step).rem_euclid(n) as usize;
+            self.focus = shown[(at + step).rem_euclid(n) as usize];
         }
+    }
+
+    pub fn is_marked(&self, pane: PaneId) -> bool {
+        self.marked.contains(&pane)
+    }
+
+    /// Whether the marked panes are shown and no others.
+    pub fn filtering(&self) -> bool {
+        let focused = self.focused_pane().is_some_and(|p| self.is_marked(p.id));
+        self.only_marked && focused
+    }
+
+    /// The places in the list of the panes that there are to see.
+    pub fn visible(&self) -> Vec<usize> {
+        let all = self.filtering();
+        let panes = self.remote.panes.iter().enumerate();
+        panes
+            .filter(|(_, p)| !all || self.is_marked(p.state.id))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn forget_gone_marks(&mut self) {
+        let panes = &self.remote.panes;
+        self.marked.retain(|&pane| panes.iter().any(|p| p.state.id == pane));
+        self.only_marked &= !self.marked.is_empty();
+    }
+
+    fn toggle_mark(&mut self) {
+        let Some(pane) = self.focused_pane().map(|p| p.id) else {
+            self.flash("no pane to mark");
+            return;
+        };
+        if !self.marked.remove(&pane) {
+            self.marked.insert(pane);
+        }
+        self.only_marked &= !self.marked.is_empty();
+    }
+
+    fn toggle_only_marked(&mut self) {
+        if self.only_marked && self.filtering() {
+            self.only_marked = false;
+            return;
+        }
+        let first = self.remote.panes.iter().position(|p| self.is_marked(p.state.id));
+        let Some(first) = first else {
+            let how = self.key_for(Act::Mark);
+            let how = how.map_or(String::new(), |key| format!(" · {key} marks one"));
+            self.flash(format!("no pane is marked{how}"));
+            return;
+        };
+        (self.only_marked, self.grid, self.zoom) = (true, true, false);
+        if !self.filtering() {
+            self.focus = first;
+        }
+    }
+
+    /// The next way of placing the panes of the grid; from one pane, the grid as it was.
+    fn next_preset(&mut self) {
+        if self.grid && !self.zoom {
+            self.preset = self.preset.next();
+        }
+        (self.grid, self.zoom) = (true, false);
+        self.flash(format!("layout: {}", self.preset.name()));
     }
 
     /// Has the daemon save the layout as `name`.
@@ -1786,6 +1908,9 @@ impl Deck {
                 }
             }
             Act::Sidebar => self.sidebar = !self.sidebar,
+            Act::Layout => self.next_preset(),
+            Act::Mark => self.toggle_mark(),
+            Act::Marked => self.toggle_only_marked(),
             Act::Scroll => {
                 if !self.remote.panes.is_empty() {
                     self.mode = Mode::Scroll;
@@ -2241,7 +2366,7 @@ impl Deck {
         }
         if self.focus != was && self.held.is_empty() {
             for (asked, _) in self.asked.values_mut() {
-                if *asked == (Asked::NewPane { focus: true }) {
+                if matches!(asked, Asked::NewPane { focus: true, .. }) {
                     *asked = Asked::Panes;
                 }
             }
@@ -5189,5 +5314,102 @@ mod tests {
             (argv, name.as_deref()),
             (vec!["/bin/sh".to_string(), "--yes".into()], Some("mine"))
         );
+    }
+
+    /// The places in the list of the panes that a draw shows, and where.
+    fn tiles(d: &Deck) -> Vec<(usize, ratatui::layout::Rect)> {
+        crate::ui::layout(ratatui::layout::Rect::new(0, 0, 130, 40), d).panes
+    }
+
+    #[test]
+    fn the_layouts_of_the_grid_follow_one_another() {
+        let mut d = deck_with(&[1, 2, 3]);
+        d.command(KeyCode::Char('p'));
+        assert_eq!(
+            (d.grid, d.preset),
+            (true, Preset::Grid),
+            "from one pane, the grid as it was"
+        );
+        let grid = tiles(&d);
+        assert_eq!((grid[0].1.y, grid[2].1.y > grid[0].1.y), (grid[1].1.y, true));
+
+        d.command(KeyCode::Char('p'));
+        assert_eq!(d.current_flash(), Some("layout: main"));
+        let main = tiles(&d);
+        assert!(main[0].1.width > main[1].1.width, "{main:?}");
+        assert!(main[0].1.height > main[1].1.height, "{main:?}");
+        assert_eq!((main[1].1.x, main[1].1.width), (main[2].1.x, main[2].1.width));
+
+        d.command(KeyCode::Char('p'));
+        assert_eq!(d.preset, Preset::Columns);
+        assert!(
+            tiles(&d)
+                .iter()
+                .all(|(_, r)| (r.y, r.height) == (main[0].1.y, main[0].1.height))
+        );
+        d.command(KeyCode::Char('p'));
+        assert_eq!(d.preset, Preset::Rows);
+        assert!(
+            tiles(&d)
+                .iter()
+                .all(|(_, r)| (r.x, r.width) == (main[0].1.x, grid[2].1.width))
+        );
+        d.command(KeyCode::Char('p'));
+        assert_eq!(d.preset, Preset::Grid);
+    }
+
+    #[test]
+    fn only_the_marked_panes_can_be_shown() {
+        let mut d = deck_with(&[1, 2, 3, 4]);
+        let shown = |d: &Deck| tiles(d).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
+        d.command(KeyCode::Char('M'));
+        assert_eq!(d.current_flash(), Some("no pane is marked · Ctrl-B m marks one"));
+        for place in ['2', '4'] {
+            d.command(KeyCode::Char(place));
+            d.command(KeyCode::Char('m'));
+        }
+        d.command(KeyCode::Char('1'));
+        d.command(KeyCode::Char('M'));
+        assert_eq!(
+            (d.grid, d.focus, shown(&d)),
+            (true, 1, vec![1, 3]),
+            "the first marked has the focus"
+        );
+        d.flash = None;
+        let screen = d.draw(130, 30);
+        assert!(screen.contains("Marked") && screen.contains("2 ▪ "), "{screen}");
+        // The next and the previous one are among those that are shown.
+        d.command(KeyCode::Tab);
+        assert_eq!(d.focus, 3);
+        d.command(KeyCode::Tab);
+        assert_eq!(d.focus, 1);
+        // One that is asked for by its place is shown with all the others, until the focus is marked again.
+        d.command(KeyCode::Char('3'));
+        assert_eq!((d.focus, shown(&d)), (2, vec![0, 1, 2, 3]));
+        d.command(KeyCode::Char('2'));
+        assert_eq!(shown(&d), [1, 3]);
+        d.command(KeyCode::Char('M'));
+        assert_eq!(shown(&d), [0, 1, 2, 3]);
+
+        // Without its marked panes there is nothing to keep to.
+        d.command(KeyCode::Char('M'));
+        d.list(&[1, 3]);
+        assert!(!d.only_marked && !d.is_marked(2));
+    }
+
+    #[test]
+    fn a_restarted_pane_keeps_its_mark() {
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('m'));
+        let gone = PaneMeta {
+            exited: true,
+            ..meta(1)
+        };
+        d.hears(DaemonMsg::Panes(vec![gone]));
+        d.take_outgoing();
+        d.command(KeyCode::Char('r'));
+        d.list(&[2]);
+        d.answer(Ok(ReplyBody::Pane(2)));
+        assert!(d.is_marked(2));
     }
 }

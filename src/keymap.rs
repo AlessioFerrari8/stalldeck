@@ -19,6 +19,9 @@ pub enum Act {
     Grid,
     Zoom,
     Sidebar,
+    Layout,
+    Mark,
+    Marked,
     Scroll,
     Search,
     Copy,
@@ -34,7 +37,7 @@ pub enum Act {
 
 impl Act {
     /// All of them, in the order in which they are listed.
-    pub const ALL: [Act; 30] = [
+    pub const ALL: [Act; 33] = [
         Act::New,
         Act::Next,
         Act::Previous,
@@ -54,6 +57,9 @@ impl Act {
         Act::Grid,
         Act::Zoom,
         Act::Sidebar,
+        Act::Layout,
+        Act::Mark,
+        Act::Marked,
         Act::Scroll,
         Act::Search,
         Act::Copy,
@@ -81,6 +87,9 @@ impl Act {
             Act::Grid => "grid",
             Act::Zoom => "zoom",
             Act::Sidebar => "sidebar",
+            Act::Layout => "layout",
+            Act::Mark => "mark",
+            Act::Marked => "marked",
             Act::Scroll => "scroll",
             Act::Search => "search",
             Act::Copy => "copy",
@@ -385,6 +394,9 @@ impl Default for Keymap {
             (Key::plain('z'), Act::Grid),
             (named(KeyCode::Enter), Act::Zoom),
             (Key::plain('s'), Act::Sidebar),
+            (Key::plain('p'), Act::Layout),
+            (Key::plain('m'), Act::Mark),
+            (Key::plain('M'), Act::Marked),
             (Key::plain('['), Act::Scroll),
             (named(KeyCode::PageUp), Act::Scroll),
             (Key::plain('/'), Act::Search),

@@ -6,7 +6,7 @@ pub mod pane;
 pub mod sidebar;
 pub mod theme;
 
-use crate::app::{Deck, Ending, Mode};
+use crate::app::{Deck, Ending, Mode, Preset};
 use crate::command::CommandLine;
 use crate::keymap::{Act, Key, Keymap};
 use crate::model::{self as fmt, Session, Status};
@@ -156,9 +156,10 @@ pub fn layout(area: Rect, deck: &Deck) -> Frames {
         lay_out_list(&mut frames, list, deck);
     }
     if n > 0 {
-        if deck.grid && n > 1 && !deck.zoom {
-            let (panes, rules) = tile(frames.body, n);
-            frames.panes = panes;
+        let visible = deck.visible();
+        if deck.grid && visible.len() > 1 && !deck.zoom {
+            let (cells, rules) = arrange(frames.body, visible.len(), deck.preset);
+            frames.panes = cells.into_iter().map(|(at, cell)| (visible[at], cell)).collect();
             frames.rules.extend(rules);
         } else {
             frames.panes = vec![(deck.focus.min(n - 1), frames.body)];
@@ -211,15 +212,45 @@ fn lay_out_list(frames: &mut Frames, list: Rect, deck: &Deck) {
     frames.sidebar = Some(list);
 }
 
-/// `n` panes tiled in rows and columns that fill `area`, but for the rules between them.
-fn tile(area: Rect, n: usize) -> (Vec<(usize, Rect)>, Vec<Rect>) {
-    let cols = (n as f64).sqrt().ceil() as usize;
+/// The first cell of part `i` of `parts` of `size` cells from `first` on, and how many it has, with a cell for a
+/// rule after each but the last.
+fn part(first: u16, size: u16, parts: usize, i: usize) -> (u16, u16) {
+    let edge = |i: usize| (usize::from(size) + 1) * i / parts;
+    (first + edge(i) as u16, (edge(i + 1) - edge(i)).saturating_sub(1) as u16)
+}
+
+/// `n` panes in `area` as `preset` places them, each with its number from 0, and the rules between them.
+fn arrange(area: Rect, n: usize, preset: Preset) -> (Vec<(usize, Rect)>, Vec<Rect>) {
+    match preset {
+        Preset::Grid => tile(area, n, (n as f64).sqrt().ceil() as usize),
+        Preset::Columns => tile(area, n, n),
+        Preset::Rows => tile(area, n, 1),
+        Preset::Main if n < 2 => tile(area, n, 1),
+        Preset::Main => {
+            // Three fifths for the main one: what stands beside it is for keeping an eye on.
+            let width = u16::try_from(u32::from(area.width) * 3 / 5).unwrap_or(area.width);
+            let main = Rect { width, ..area };
+            let beside = Rect {
+                x: area.x + (width + 1).min(area.width),
+                width: area.width.saturating_sub(width + 1),
+                ..area
+            };
+            let (stack, mut rules) = tile(beside, n - 1, 1);
+            rules.push(Rect {
+                x: main.right(),
+                width: u16::from(width < area.width),
+                ..area
+            });
+            let stack = stack.into_iter().map(|(at, cell)| (at + 1, cell));
+            (std::iter::once((0, main)).chain(stack).collect(), rules)
+        }
+    }
+}
+
+/// `n` panes tiled in rows of `cols` that fill `area`, but for the rules between them. The last row's panes share
+/// its whole width.
+fn tile(area: Rect, n: usize, cols: usize) -> (Vec<(usize, Rect)>, Vec<Rect>) {
     let rows = n.div_ceil(cols);
-    // The first cell of part `i` of `parts`, and how many it has, with a cell for a rule after each but the last.
-    let part = |first: u16, size: u16, parts: usize, i: usize| {
-        let edge = |i: usize| (usize::from(size) + 1) * i / parts;
-        (first + edge(i) as u16, (edge(i + 1) - edge(i)).saturating_sub(1) as u16)
-    };
     let (mut panes, mut rules) = (Vec::new(), Vec::new());
     for r in 0..rows {
         let in_row = if r == rows - 1 { n - cols * (rows - 1) } else { cols };
@@ -297,6 +328,8 @@ pub struct Info {
     pub command: Option<CommandLine>,
     /// The chords that restart it, resume its session and close it, those that are not switched off.
     pub ends: [Option<String>; 3],
+    /// This client has marked it.
+    pub marked: bool,
     /// What its program says it does (spec §3.4).
     pub reported: Option<Status>,
     /// Its program says that it failed.
@@ -314,10 +347,11 @@ impl Info {
     /// What stands before the name of one of the first nine: the digit that goes to it, with `Alt` or after the
     /// prefix, and which tells apart panes that read the same.
     pub fn digit(&self) -> String {
-        match self.number {
+        let digit = match self.number {
             1..=9 => format!("{} ", self.number),
             _ => String::new(),
-        }
+        };
+        if self.marked { digit + "▪ " } else { digit }
     }
 
     /// What names it where a kind is named: its kind, or for a command the program or the custom agent.
@@ -415,6 +449,7 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
             Info {
                 command: deck.remote.command(p.id).cloned(),
                 ends: [Act::Restart, Act::Resume, Act::Close].map(|act| deck.keys.chords.label(act).map(String::from)),
+                marked: deck.is_marked(p.id),
                 reported: report.and_then(|r| r.status.clone()),
                 failed: report.is_some_and(|r| r.failed),
                 finished: report.is_some_and(|r| r.finished),
@@ -555,6 +590,9 @@ const PREFIX_ROW: &[(Act, &str, u8)] = &[
     (Act::Grid, "grid", 6),
     (Act::Zoom, "zoom", 4),
     (Act::Sidebar, "sidebar", 3),
+    (Act::Layout, "layout", 3),
+    (Act::Mark, "mark", 2),
+    (Act::Marked, "marked", 2),
     (Act::Scroll, "scroll", 4),
     (Act::Search, "search", 4),
     (Act::Copy, "copy", 4),
@@ -947,6 +985,8 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<Hint<'_>>)
             Some(("Exited", theme::loud(t.bad))),
             exited_row(matches!(pane.kind, Kind::Shell | Kind::Command)),
         )
+    } else if deck.filtering() {
+        (Some(("Marked", theme::loud(t.accent))), CHORD_ROW)
     } else {
         (None, CHORD_ROW)
     };
@@ -1019,12 +1059,13 @@ mod tests {
     use crate::limits::{AgentLimits, LimitAgent, Shown, Source};
     use crate::model::Agent;
     use crate::proto::{DaemonMsg, PaneMeta, WireKind};
+    use clap::ValueEnum;
 
     #[test]
     fn tiles_and_the_rules_between_them_cover_the_area_without_overlap() {
         let area = Rect::new(3, 1, 100, 40);
-        for n in 2..=9 {
-            let (panes, rules) = tile(area, n);
+        for (n, preset) in (1..=9).flat_map(|n| Preset::value_variants().iter().map(move |&p| (n, p))) {
+            let (panes, rules) = arrange(area, n, preset);
             assert_eq!(panes.len(), n);
             let all: Vec<Rect> = panes.iter().map(|(_, r)| *r).chain(rules).collect();
             let covered: u32 = all.iter().map(|r| r.area()).sum();
@@ -1038,7 +1079,9 @@ mod tests {
         }
         // However small it is.
         for (w, h) in [(0, 0), (1, 1), (3, 2)] {
-            tile(Rect::new(0, 0, w, h), 9);
+            for &preset in Preset::value_variants() {
+                arrange(Rect::new(0, 0, w, h), 9, preset);
+            }
         }
     }
 
@@ -1061,6 +1104,7 @@ mod tests {
             busy,
             command: None,
             ends: [None, None, None],
+            marked: false,
             reported: None,
             failed: false,
             finished: false,
@@ -1101,6 +1145,7 @@ mod tests {
             busy: None,
             command: None,
             ends: [None, None, None],
+            marked: false,
             reported: Some(reported),
             failed,
             finished: false,
@@ -1133,6 +1178,7 @@ mod tests {
             busy: None,
             command: None,
             ends: [None, None, None],
+            marked: false,
             reported: Some(Status::Idle),
             failed,
             finished,
@@ -1159,7 +1205,7 @@ mod tests {
 
     #[test]
     fn four_panes_make_a_two_by_two() {
-        let (panes, rules) = tile(Rect::new(0, 0, 81, 21), 4);
+        let (panes, rules) = arrange(Rect::new(0, 0, 81, 21), 4, Preset::Grid);
         assert_eq!(panes[0].1, Rect::new(0, 0, 40, 10));
         assert_eq!(panes[3].1, Rect::new(41, 11, 40, 10));
         assert_eq!(rules.len(), 3, "one across, and one between each two");

@@ -1081,6 +1081,14 @@ prefix, the scrollback, the default of `--osc52`, notifications and the shares o
   the help, the hints on a pane and the clicks on them are made from the same map. A chord must have Alt or Ctrl,
   or be a function key, and cannot be the prefix. The keys of dialogs and of the modes of a pane are not in it.
 
+### 4.9 Presets and marked panes
+
+`Deck::preset` says how the grid places its cells (`ui::arrange`): grid, main and stack, columns, rows. A client
+can mark panes and have the grid show only those. The filter holds while the focused pane is a marked one
+(`Deck::filtering`): that way nothing that moves the focus (a new pane, a click in the list, `Alt+J`) has to
+know of it, and the focused pane is always on the screen. Both are the client's own and go with it: the daemon
+is told only which panes are shown and at which size, as before.
+
 ## 5. Migration of v2 modules
 
 | v2 | v3 |

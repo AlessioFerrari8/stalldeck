@@ -109,6 +109,7 @@ fn main() -> Result<()> {
     theme::init(args.theme, Depth::Truecolor);
     let setup = setup(&args, typed(&matches)).map(|(way, mut deck)| {
         deck.keys = loaded.config.keys;
+        deck.preset = loaded.config.preset.unwrap_or_default();
         deck.set_agents(loaded.config.agents);
         if let Some(why) = &loaded.error {
             eprintln!("stalldeck-app: {why}");

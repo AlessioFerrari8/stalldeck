@@ -903,8 +903,21 @@ fn chord_rows(deck: &Deck) -> Vec<HelpRow> {
 fn command_rows(deck: &Deck) -> Vec<HelpRow> {
     let key = |act| deck.keys.commands.label(act).map(String::from);
     let fixed = |text: &str| Some(text.to_string());
+    let keys = |acts: &[Act]| {
+        let each: Vec<String> = acts.iter().filter_map(|&act| key(act)).collect();
+        (!each.is_empty()).then(|| each.join(" / "))
+    };
     [
-        (key(Act::Zoom), "zoom the focused tile", true),
+        (
+            keys(&[Act::Zoom, Act::Layout]),
+            "zoom the focused tile / next layout of the grid",
+            true,
+        ),
+        (
+            keys(&[Act::Mark, Act::Marked]),
+            "mark the pane / show only the marked",
+            true,
+        ),
         (key(Act::Rename), "rename the pane", true),
         (key(Act::Scroll), "scroll the pane's history", true),
         (key(Act::Search), "search it: n older, N newer", true),
@@ -913,9 +926,12 @@ fn command_rows(deck: &Deck) -> Vec<HelpRow> {
         (fixed("g G"), "top / bottom", false),
         (fixed("Esc"), "back to the live screen", false),
         (key(Act::Save), "save the layout (stalldeck -l NAME)", true),
-        (key(Act::Costs), "cost of every session so far", true),
         (key(Act::Log), "alert log; Enter goes to the pane", true),
-        (key(Act::Inspect), "inspect the focused pane", true),
+        (
+            keys(&[Act::Costs, Act::Inspect]),
+            "cost of every session / inspect the focused pane",
+            true,
+        ),
         (key(Act::Leftovers), "end programs left running", true),
         (
             Some(deck.prefix.label()),

@@ -474,6 +474,7 @@ mod tests {
             busy: None,
             command: None,
             ends: ["Alt+R", "Alt+⇧R", "Alt+W"].map(|key| Some(key.into())),
+            marked: false,
             reported: None,
             failed: false,
             finished: false,

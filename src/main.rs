@@ -238,6 +238,7 @@ fn say_config(args: &mut Args, out: &mut dyn Write) -> Result<bool> {
         .unwrap_or_else(|| Warnings::default().shares().into());
     let applies = Config {
         theme: Some(args.theme),
+        preset: Some(loaded.config.preset.unwrap_or_default()),
         prefix: Some(args.prefix.clone()),
         history: Some(args.start.history),
         osc52: Some(args.osc52),
@@ -507,6 +508,7 @@ fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     // All that can go wrong with the daemon does so before the screen changes, and is a plain error.
     let mut deck = Deck::new(prefix, cwd.clone());
     deck.keys = loaded.config.keys;
+    deck.preset = loaded.config.preset.unwrap_or_default();
     deck.set_agents(loaded.config.agents);
     deck.wrong_config.clone_from(&loaded.error);
     deck.bell = !args.no_bell;
