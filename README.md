@@ -107,6 +107,7 @@ stalldeck kill-server   # end the daemon and everything in its panes
 | `Alt+N` | new pane |
 | `Alt+↑` `Alt+↓` | previous, next pane |
 | `Alt+1` to `Alt+9` | go to that pane |
+| `Alt+Shift+↑` `Alt+Shift+↓` | move the pane up or down the list |
 | `Alt+J` | go to the pane that waits for you |
 | `Alt+Z` | one pane, or all of them tiled |
 | `Alt+W` | close the pane (asks first while its program runs) |

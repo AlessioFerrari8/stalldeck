@@ -15,6 +15,8 @@ pub const PROTO_MINOR: u16 = 6;
 /// The minor from which a daemon starts any command in a pane and asks before a layout runs one, and a client is
 /// told which panes run one ([`super::DaemonMsg::Commands`], [`super::WireKind::Command`]).
 pub const COMMAND_MINOR: u16 = 6;
+/// The minor from which a daemon moves a pane in the list ([`super::Request::Move`]).
+pub const MOVE_MINOR: u16 = 6;
 /// The minor from which a client knows [`super::DaemonMsg::Unmarked`].
 pub const UNMARKED_MINOR: u16 = 5;
 /// The minor from which a daemon knows [`super::ClientMsg::Mark`], and answers it.

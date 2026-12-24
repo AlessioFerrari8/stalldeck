@@ -1089,6 +1089,12 @@ can mark panes and have the grid show only those. The filter holds while the foc
 know of it, and the focused pane is always on the screen. Both are the client's own and go with it: the daemon
 is told only which panes are shown and at which size, as before.
 
+### 4.10 The order of the panes
+
+The order of the list is the daemon's (`Hub::panes`): `Request::Move` (2.6) changes a pane's place with its
+neighbour. Every client sees the new list, the focus stays on the pane it was on, `Alt+1` to `Alt+9` count in the
+new order, and since a layout lists the panes in that order, layouts and `last` keep it without a new field.
+
 ## 5. Migration of v2 modules
 
 | v2 | v3 |

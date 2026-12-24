@@ -854,6 +854,19 @@ impl Hub {
         Ok(())
     }
 
+    /// Changes the place of pane `id` with that of the one above it, or with `up` false the one below; at the end
+    /// of the list nothing happens. The list is what `Alt+1` to `Alt+9` count in, and what a layout keeps.
+    pub fn move_pane(&mut self, id: u64, up: bool) -> Result<()> {
+        let i = self.position(id).context(GONE)?;
+        let with = if up { i.checked_sub(1) } else { Some(i + 1) };
+        if let Some(with) = with.filter(|&with| with < self.panes.len()) {
+            self.panes.swap(i, with);
+            self.publish_panes();
+            self.panes_differ();
+        }
+        Ok(())
+    }
+
     /// Types `key` in pane `id`, as the modes its program has set want it (spec §4.4 `Key`). Returns
     /// whether there is a running program to type to.
     pub fn key(&mut self, id: u64, key: KeyEvent) -> bool {

@@ -11,8 +11,8 @@ use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
 use crate::proto::{
-    COMMAND_MINOR, ClientMsg, DaemonMsg, LayoutCommandView, Leftover, MARK_MINOR, MarkOp, Motion, PaneId, PickUnit,
-    REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd,
+    COMMAND_MINOR, ClientMsg, DaemonMsg, LayoutCommandView, Leftover, MARK_MINOR, MOVE_MINOR, MarkOp, Motion, PaneId,
+    PickUnit, REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd,
 };
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
@@ -1313,6 +1313,17 @@ impl Deck {
         }
     }
 
+    /// Has the daemon move the focused pane up or down the list. The focus goes with it.
+    fn move_focused(&mut self, up: bool) {
+        let Some(pane) = self.focused() else { return };
+        if self.remote.minor < MOVE_MINOR {
+            let why = "the running daemon is too old to move panes";
+            self.flash(format!("{why} · stalldeck kill-server ends it and its panes"));
+            return;
+        }
+        self.ask(Asked::Panes, Request::Move { pane, up });
+    }
+
     pub fn is_marked(&self, pane: PaneId) -> bool {
         self.marked.contains(&pane)
     }
@@ -1873,6 +1884,8 @@ impl Deck {
             Act::Pane(place) => self.focus_index(usize::from(place) - 1),
             Act::Next => self.focus_next(1),
             Act::Previous => self.focus_next(-1),
+            Act::MoveUp => self.move_focused(true),
+            Act::MoveDown => self.move_focused(false),
             Act::Close => self.close_focused(),
             Act::Restart => self.restart_focused(false),
             Act::Resume => self.restart_focused(true),
@@ -3539,7 +3552,7 @@ mod tests {
         let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
         typed.push(KeyEvent::new(KeyCode::Char('n'), ctrl_alt));
         typed.push(KeyEvent::new(KeyCode::Up, ctrl_alt));
-        typed.push(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT | KeyModifiers::ALT));
+        typed.push(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT | KeyModifiers::ALT));
         for key in typed {
             d.on_key(key);
             let sent = d.take_outgoing();
@@ -5411,5 +5424,37 @@ mod tests {
         d.list(&[2]);
         d.answer(Ok(ReplyBody::Pane(2)));
         assert!(d.is_marked(2));
+    }
+
+    #[test]
+    fn the_focused_pane_is_moved_up_and_down_the_list() {
+        let shift_alt = |code| KeyEvent::new(code, KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let mut d = newer(&[1, 2]);
+        d.on_key(shift_alt(KeyCode::Down));
+        assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Move { pane: 1, up: false });
+        d.list(&[2, 1]);
+        assert_eq!(d.focus, 1, "the focus goes with the pane");
+        d.command(KeyCode::Char('{'));
+        assert_eq!(d.request().1, Request::Move { pane: 1, up: true });
+
+        let mut old = deck_with(&[1, 2]);
+        old.take_outgoing();
+        old.on_key(shift_alt(KeyCode::Down));
+        assert!(old.take_outgoing().is_empty());
+        assert!(
+            old.current_flash().unwrap().contains("too old"),
+            "{:?}",
+            old.current_flash()
+        );
+    }
+
+    #[test]
+    fn the_help_says_how_a_pane_is_moved_while_the_chords_are_the_usual_ones() {
+        let mut d = configured(&[1], "[chords]\nmove-up = false\n");
+        d.mode = Mode::Help;
+        assert!(!d.draw(80, 40).contains("move it"));
+        let mut d = deck_with(&[1]);
+        d.mode = Mode::Help;
+        assert!(d.draw(80, 24).contains("previous / next pane; with ⇧, move it"));
     }
 }

@@ -135,6 +135,12 @@ The last row is for programs that use one of these keys themselves, such as nano
 In scroll mode, `↑` `↓` or `k` `j` move by a line, `PgUp` `PgDn` by a page, `g` and `G` go to the top and the bottom,
 and `Esc` returns to the live screen. So does typing in the pane.
 
+## The order of the panes
+
+`Alt+Shift+↑` and `Alt+Shift+↓`, or `Ctrl-]` `{` and `}`, move the focused pane up and down the list. `Alt+1` to
+`Alt+9` count in that order, the grid follows it, and layouts keep it. A daemon from an older version cannot move
+panes: end it with `stalldeck kill-server`.
+
 ## Layouts of the grid, and marked panes
 
 `Alt+Z` shows all the panes at once. `Ctrl-]` `p` changes how they are placed, round these four:
@@ -531,7 +537,7 @@ as a file that says just that. It ends with status 1 if the file is wrong.
 
 ### Changing keys
 
-The names are `new`, `next`, `previous`, `pane1` to `pane9`, `waiting`, `close`, `restart`, `resume`, `grid`,
+The names are `new`, `next`, `previous`, `move-up`, `move-down`, `pane1` to `pane9`, `waiting`, `close`, `restart`, `resume`, `grid`,
 `zoom`, `sidebar`, `layout`, `mark`, `marked`, `scroll`, `search`, `copy`, `rename`, `save`, `costs`, `log`,
 `inspect`, `leftovers`, `help` and `detach`, in both tables. A value is a key, a list of keys, or `false`; it replaces the usual keys of that name. A
 key you give to one name is taken from whatever had it by default; giving one key to two names is an error.

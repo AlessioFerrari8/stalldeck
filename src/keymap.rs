@@ -10,6 +10,9 @@ pub enum Act {
     New,
     Next,
     Previous,
+    /// Change places with the pane above in the list, and with the one below.
+    MoveUp,
+    MoveDown,
     /// Go to this place of the list, counted from 1.
     Pane(u8),
     Waiting,
@@ -37,10 +40,12 @@ pub enum Act {
 
 impl Act {
     /// All of them, in the order in which they are listed.
-    pub const ALL: [Act; 33] = [
+    pub const ALL: [Act; 35] = [
         Act::New,
         Act::Next,
         Act::Previous,
+        Act::MoveUp,
+        Act::MoveDown,
         Act::Pane(1),
         Act::Pane(2),
         Act::Pane(3),
@@ -79,6 +84,8 @@ impl Act {
             Act::New => "new",
             Act::Next => "next",
             Act::Previous => "previous",
+            Act::MoveUp => "move-up",
+            Act::MoveDown => "move-down",
             Act::Pane(n) => return format!("pane{n}"),
             Act::Waiting => "waiting",
             Act::Close => "close",
@@ -358,11 +365,14 @@ pub struct Keymap {
 impl Default for Keymap {
     fn default() -> Keymap {
         let arrow = |code| Key::new(code, KeyModifiers::ALT);
+        let moving = |code| Key::new(code, KeyModifiers::ALT | KeyModifiers::SHIFT);
         let places = || (1..=9).map(|n| (char::from(b'0' + n), Act::Pane(n)));
         let chords = [
             (Key::alt('n'), Act::New),
             (arrow(KeyCode::Down), Act::Next),
             (arrow(KeyCode::Up), Act::Previous),
+            (moving(KeyCode::Up), Act::MoveUp),
+            (moving(KeyCode::Down), Act::MoveDown),
             (Key::alt('j'), Act::Waiting),
             (Key::alt('w'), Act::Close),
             (Key::alt('r'), Act::Restart),
@@ -386,6 +396,8 @@ impl Default for Keymap {
             (named(KeyCode::Up), Act::Previous),
             (Key::plain('h'), Act::Previous),
             (Key::plain('k'), Act::Previous),
+            (Key::plain('{'), Act::MoveUp),
+            (Key::plain('}'), Act::MoveDown),
             (Key::plain(' '), Act::Waiting),
             (Key::plain('a'), Act::Waiting),
             (Key::plain('x'), Act::Close),
@@ -516,11 +528,12 @@ mod tests {
         assert_eq!(keys.chord(&held(KeyCode::Char('n'), alt)), Some(Act::New));
         assert_eq!(keys.chord(&held(KeyCode::Char('R'), alt | shift)), Some(Act::Resume));
         assert_eq!(keys.chord(&held(KeyCode::Up, alt)), Some(Act::Previous));
+        assert_eq!(keys.chord(&held(KeyCode::Up, alt | shift)), Some(Act::MoveUp));
         // These are the program's: AltGr can arrive as Ctrl with Alt.
         for key in [
             held(KeyCode::Char('n'), alt | KeyModifiers::CONTROL),
             held(KeyCode::Char('n'), KeyModifiers::NONE),
-            held(KeyCode::Up, alt | shift),
+            held(KeyCode::Left, alt),
         ] {
             assert_eq!(keys.chord(&key), None, "{key:?}");
         }

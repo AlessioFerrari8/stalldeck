@@ -874,9 +874,15 @@ fn chord_rows(deck: &Deck) -> Vec<HelpRow> {
         true => Some("Alt+1..9".to_string()),
         false => (!places.is_empty()).then(|| places.join(" ")),
     };
+    // Said in the same row, since a row of its own would push another off a small screen.
+    let moves = [Act::MoveUp, Act::MoveDown].map(|act| deck.keys.chords.label(act));
+    let switching = match moves {
+        [Some("Alt+⇧↑"), Some("Alt+⇧↓")] => "previous / next pane; with ⇧, move it",
+        _ => "previous / next pane",
+    };
     [
         (keys(&[Act::New]), "new agent (c g x a o), shell (s), command (r)", true),
-        (keys(&[Act::Previous, Act::Next]), "previous / next pane", true),
+        (keys(&[Act::Previous, Act::Next]), switching, true),
         (places, "go to that place of the list", true),
         (keys(&[Act::Waiting]), "jump to whoever waits", true),
         (

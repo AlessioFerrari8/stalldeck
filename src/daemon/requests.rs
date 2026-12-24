@@ -258,6 +258,10 @@ impl Shared {
                 })?;
                 Ok(ReplyBody::Done)
             }
+            Request::Move { pane, up } => {
+                self.with_hub(|hub, _| hub.move_pane(pane, up))?;
+                Ok(ReplyBody::Done)
+            }
             Request::SaveLayout { name } => self.save_layout(client, &name),
             Request::LoadLayout {
                 name,

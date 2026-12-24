@@ -4547,3 +4547,37 @@ fn an_older_client_is_shown_a_shell_and_is_refused_a_layout_with_commands() {
     });
     assert!(first, "the commands come first");
 }
+
+#[test]
+fn a_pane_that_is_moved_keeps_its_new_place_in_the_list_and_in_a_layout() {
+    let dir = TempDir::new("move");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut client = TestClient::attach(&daemon);
+    let mut open = |name: &str| {
+        let pane = client.shell();
+        client.ask(rename(pane, name)).unwrap();
+        pane
+    };
+    let (first, second, third) = (open("one"), open("two"), open("three"));
+    let moved = |pane, up| Request::Move { pane, up };
+
+    assert_eq!(client.ask(moved(third, true)), Ok(ReplyBody::Done));
+    client.panes_until("the third second", |panes| ids(panes) == [first, third, second]);
+    assert_eq!(client.ask(moved(first, false)), Ok(ReplyBody::Done));
+    client.panes_until("the first second", |panes| ids(panes) == [third, first, second]);
+    // At either end it stays where it is.
+    for (pane, up) in [(third, true), (second, false)] {
+        assert_eq!(client.ask(moved(pane, up)), Ok(ReplyBody::Done));
+    }
+    assert_eq!(client.ask(moved(0, true)), Err(GONE.into()));
+
+    let saved = client.ask(Request::SaveLayout { name: "order".into() });
+    assert!(matches!(saved, Ok(ReplyBody::Saved(_))), "{saved:?}");
+    let names: Vec<_> = layout::load(dir.path(), "order")
+        .unwrap()
+        .panes
+        .into_iter()
+        .map(|p| p.name.unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["three", "one", "two"]);
+}

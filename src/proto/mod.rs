@@ -30,8 +30,8 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    COMMAND_MINOR, Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR,
-    TermCaps, UNMARKED_MINOR, WHEEL_MINOR, check_hello, decode_hello_prefix,
+    COMMAND_MINOR, Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, MOVE_MINOR, PROTO_MAJOR, PROTO_MINOR,
+    REPORT_MINOR, TermCaps, UNMARKED_MINOR, WHEEL_MINOR, check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -236,6 +236,12 @@ pub enum Request {
         env: Vec<(String, String)>,
         size: (u16, u16),
         commands: Vec<LayoutCommandView>,
+    },
+    /// Changes places with the pane above it in the list, or with `up` false the one below. Nothing happens at
+    /// the end of the list. Since [`MOVE_MINOR`].
+    Move {
+        pane: PaneId,
+        up: bool,
     },
 }
 
@@ -1061,6 +1067,7 @@ pub(crate) mod tests {
                 size: (30, 100),
                 commands: vec![layout_command()],
             },
+            Request::Move { pane: 7, up: true },
         ]
     }
 
