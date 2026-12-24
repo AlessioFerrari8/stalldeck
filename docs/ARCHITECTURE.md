@@ -658,7 +658,10 @@ If the connection is lost, the client does not quit: the footer shows `daemon go
 · q quit` with the reason. `r` connects again (and, for a client that may, starts a daemon, with the program
 file the deck was started from: `Way.exe`, asked for once, since after an update the system names the old file).
 Meanwhile the terminal is read: `q`, a signal and a hang-up end the deck, and all else that is typed is dropped,
-so that none of it reaches a pane that nobody has seen yet.
+so that none of it reaches a pane that nobody has seen yet. After a connection that ended without a goodbye
+(`Deck::cut_off`) the deck says what became of the panes: on leaving, that they were hung up and that
+`stalldeck --last --resume` opens them again, or that the daemon still runs, by whether it still listens
+(`Way::what_became`); after an `r` that started a new daemon, that they are gone and how to have them back.
 
 `ratatui::try_init` installs a panic hook that restores only raw mode and the alternate screen;
 `main` adds one that first switches off bracketed paste and mouse capture. Signals are

@@ -1,6 +1,6 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
-use crate::client::{self, AHEAD, Effect, Incoming, Link, Remote};
+use crate::client::{self, AHEAD, Effect, End, Incoming, Link, Remote};
 use crate::hub::{self, LogEntry, LogLevel, View, plain};
 use crate::kept::COMMAND_MAX;
 use crate::layout;
@@ -227,6 +227,8 @@ pub struct Deck {
     pub pending_detach: bool,
     /// The daemon is gone, and why. What it had last stays on the screen.
     pub lost: Option<String>,
+    /// It went without a goodbye: whether it lives, and its panes with it, is not known.
+    pub cut_off: bool,
     /// Whether the daemon has said which panes there are.
     listed: bool,
     /// What the daemon was last told of the view.
@@ -266,6 +268,7 @@ impl Deck {
             pending_bell: false,
             pending_detach: false,
             lost: None,
+            cut_off: false,
             listed: false,
             reported: None,
             outgoing: Vec::new(),
@@ -282,7 +285,7 @@ impl Deck {
     /// that daemon, its alerts so far are news: they were raised before anybody could see them. What was
     /// there before stays when this fails.
     pub fn attach(&mut self, link: &mut Link, limit: Duration, news: bool) -> Result<()> {
-        let before = (std::mem::take(&mut self.remote), self.focus);
+        let before = (std::mem::take(&mut self.remote), self.focus, self.cut_off);
         (self.mode, self.unread) = (Mode::Normal, 0);
         (self.lost, self.flash, self.refusal) = (None, None, None);
         (self.awaited, self.renaming) = (None, None);
@@ -292,9 +295,10 @@ impl Deck {
         self.asked.clear();
         self.held.clear();
         if let Err(e) = self.take_first(link, limit) {
-            (self.remote, self.focus) = before;
+            (self.remote, self.focus, self.cut_off) = before;
             return Err(e);
         }
+        self.cut_off = false;
         if news && let Some(entry) = self.remote.log.back().cloned() {
             self.flash_alert(&entry);
             self.unread = self.remote.log.len();
@@ -390,6 +394,11 @@ impl Deck {
     /// The messages for the daemon since the last call, in their order.
     pub fn take_outgoing(&mut self) -> Vec<ClientMsg> {
         std::mem::take(&mut self.outgoing)
+    }
+
+    /// How many panes have a program that has not ended, as far as this client was told.
+    pub fn running(&self) -> usize {
+        self.remote.panes.iter().filter(|p| !p.state.exited).count()
     }
 
     /// Whether a request has no answer yet.
@@ -488,7 +497,10 @@ impl Deck {
                 }
             }
             Some(Effect::Resync(pane)) => self.outgoing.push(ClientMsg::Resync { pane }),
-            Some(Effect::End(end)) => self.lose(&end.to_string()),
+            Some(Effect::End(end)) => {
+                self.cut_off = !matches!(end, End::Bye(_));
+                self.lose(&end.to_string());
+            }
         }
     }
 
@@ -1913,6 +1925,28 @@ mod tests {
         assert!(d.take_outgoing().is_empty());
         assert_eq!(d.on_key(key('r')), Action::Reconnect);
         assert_eq!(d.on_key(key('q')), Action::Detach);
+    }
+
+    /// One that says goodbye has ended its panes itself. A try to get to another one that fails changes nothing.
+    #[test]
+    fn only_a_daemon_that_goes_without_a_word_leaves_its_panes_unknown() {
+        let mut d = deck_with(&[1]);
+        assert_eq!((d.cut_off, d.running()), (false, 1));
+        for (end, cut_off) in [
+            (End::Bye("told to end".into()), false),
+            (End::Closed, true),
+            (End::Broken, true),
+        ] {
+            d.take(Incoming::End(end.clone()));
+            let mut gone = link_to_a_daemon_that_says(vec![DaemonMsg::Bye {
+                reason: "me too".into(),
+            }]);
+            d.attach(&mut gone, Duration::from_secs(10), false).unwrap_err();
+            assert_eq!((d.cut_off, d.running()), (cut_off, 1), "{end:?}");
+        }
+        let mut link = link_to_a_daemon_that_says(vec![DaemonMsg::Limits(LimitsView { agents: vec![] })]);
+        d.attach(&mut link, Duration::from_secs(10), false).unwrap();
+        assert!(!d.cut_off);
     }
 
     /// A daemon that is on its way out is not an error: the client waits until it is gone and starts again,

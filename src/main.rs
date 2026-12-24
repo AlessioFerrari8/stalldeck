@@ -322,7 +322,15 @@ impl Way {
                 Err(RecvTimeoutError::Disconnected) => bail!("cannot attach to the daemon"),
             }
         };
+        let died = deck.cut_off && deck.running() > 0;
         deck.attach(&mut link, ANSWER, started)?;
+        if died && started {
+            // The log has room for little more than the command.
+            deck.note(
+                "the daemon died",
+                "leave and run stalldeck --last --resume to have its panes back; a new pane here replaces what that opens",
+            );
+        }
         let said = self.unheeded(deck, started);
         if let Some(said) = &said {
             deck.note("start-up flags", said);
@@ -338,6 +346,23 @@ impl Way {
             format!("quit and start stalldeck again: its program was moved ({e:#})")
         } else {
             format!("{e:#}")
+        }
+    }
+
+    /// What became of a daemon that went without a goodbye, and of its panes, as far as can be told. One that
+    /// only dropped this client still listens at the socket that `link` was made to.
+    fn what_became(&self, deck: &Deck, link: &Link) -> Option<&'static str> {
+        if !deck.cut_off {
+            return None;
+        }
+        match self.place.connect() {
+            Ok(None) if deck.running() > 0 => {
+                Some("the programs in its panes were hung up: stalldeck --last --resume opens them again")
+            }
+            Ok(Some(_)) if link.socket == platform::socket_id(self.place.socket()) => {
+                Some("it still runs: stalldeck attaches again")
+            }
+            _ => None,
         }
     }
 
@@ -566,10 +591,12 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         let _ = ctl::write_summary(out, &deck.remote.summary());
     }
     match &deck.lost {
-        Some(why) => drop(writeln!(std::io::stderr(), "stalldeck: {why}")),
+        Some(why) => {
+            let after = way.what_became(&deck, &link).map(|what| format!("; {what}"));
+            let _ = writeln!(std::io::stderr(), "stalldeck: {why}{}", after.unwrap_or_default());
+        }
         None => {
-            let running = deck.remote.panes.iter().filter(|p| !p.state.exited).count();
-            let said = detached(running, deck.holds_typing());
+            let said = detached(deck.running(), deck.holds_typing());
             deck.detach(link, GOODBYE);
             let _ = writeln!(out, "{said}");
         }

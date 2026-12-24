@@ -8,9 +8,10 @@ use chrono::DateTime;
 use common::{OnTerminal, SOON, Scene, cpu_time, has, is_alive, wait_for, write_program};
 use stalldeck::proto::{
     ClientMsg, DaemonMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, LogEntryView, PRE_WELCOME_MAX,
-    PROTO_MAJOR, PROTO_MINOR, Request, StatsView, UiState, WireKind, WireLevel, decode, read_frame, write_frame,
+    PROTO_MAJOR, PROTO_MINOR, PaneMeta, Request, StatsView, UiState, WireKind, WireLevel, decode, read_frame,
+    write_frame,
 };
-use stalldeck::transport::Listener;
+use stalldeck::transport::{Conn, Listener};
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
@@ -452,38 +453,43 @@ fn leaving_tells_the_daemon_the_last_view() {
     assert_eq!((ui.grid, ui.sidebar), (true, false));
 }
 
+/// Welcomes a client that comes, and tells it what a daemon with `panes` tells first.
+fn welcomed(listener: &Listener, panes: Vec<PaneMeta>) -> Conn {
+    let conn = listener.accept().unwrap();
+    read_frame(&conn, PRE_WELCOME_MAX).unwrap();
+    let welcome = HandshakeAnswer::Welcome {
+        proto: PROTO_MAJOR,
+        minor: PROTO_MINOR,
+        daemon: "0".into(),
+        pid: std::process::id(),
+    };
+    write_frame(&conn, &welcome).unwrap();
+    let ui = UiState {
+        focus: None,
+        grid: false,
+        sidebar: true,
+    };
+    let attached = DaemonMsg::Attached {
+        ui,
+        log: vec![],
+        process_data: true,
+        layouts_dir: None,
+    };
+    let limits = DaemonMsg::Limits(LimitsView { agents: vec![] });
+    for msg in [attached, DaemonMsg::Panes(panes), limits] {
+        write_frame(&conn, &msg).unwrap();
+    }
+    conn
+}
+
 /// A daemon that welcomes one client, tells it what a real one tells first and then `news`, and says nothing
 /// more. Hands on what the client sends.
 fn scripted_daemon(scene: &Scene, news: Vec<DaemonMsg>) -> Receiver<ClientMsg> {
     let listener = Listener::bind(scene.socket()).unwrap();
     let (tell, sent) = channel();
     std::thread::spawn(move || {
-        let conn = listener.accept().unwrap();
-        read_frame(&conn, PRE_WELCOME_MAX).unwrap();
-        let welcome = HandshakeAnswer::Welcome {
-            proto: PROTO_MAJOR,
-            minor: PROTO_MINOR,
-            daemon: "0".into(),
-            pid: std::process::id(),
-        };
-        write_frame(&conn, &welcome).unwrap();
-        let ui = UiState {
-            focus: None,
-            grid: false,
-            sidebar: true,
-        };
-        let attached = DaemonMsg::Attached {
-            ui,
-            log: vec![],
-            process_data: true,
-            layouts_dir: None,
-        };
-        let first = [
-            attached,
-            DaemonMsg::Panes(vec![]),
-            DaemonMsg::Limits(LimitsView { agents: vec![] }),
-        ];
-        for msg in first.iter().chain(&news) {
+        let conn = welcomed(&listener, vec![]);
+        for msg in &news {
             write_frame(&conn, msg).unwrap();
         }
         while let Ok(body) = read_frame(&conn, FRAME_MAX) {
@@ -627,6 +633,10 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
     wait_for("a new daemon", || scene.socket().exists());
     // An empty deck says how to start.
     wait_for("the empty deck", || deck.shows("Several"));
+    assert!(
+        !deck.shows("the daemon died"),
+        "it was told to end, and its panes with it"
+    );
     // The daemon goes again, and this time so does the deck: its last word is why.
     assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
     wait_for("the second loss", || {
@@ -640,6 +650,104 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
         after.contains("stalldeck: ") && after.contains("told to end"),
         "{after:?}"
     );
+}
+
+const BACK: &str = "stalldeck --last --resume";
+
+/// A deck with one shell whose daemon is killed.
+fn deck_of_a_dead_daemon(scene: &Scene) -> OnTerminal {
+    let deck = deck_with_a_shell(scene, "lives");
+    let last = scene.path("config").join("stalldeck/layouts/last.json");
+    wait_for("the last layout", || last.is_file());
+    let daemon = scene.attach().pid;
+    send_signal("KILL", daemon);
+    wait_for("the footer", || deck.on_screen("r reconnect"));
+    deck
+}
+
+/// The way back that the deck names, and that it leads there.
+fn the_panes_come_back(scene: &Scene) {
+    let deck = scene.on_a_terminal(scene.deck(&["--last", "--resume"]));
+    wait_for("the pane", || deck.on_screen("1 shell"));
+    let panes = scene.attach().until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => Some(panes.len()),
+        _ => None,
+    });
+    assert_eq!(panes, 1);
+}
+
+#[test]
+fn leaving_after_the_daemon_died_says_how_to_have_the_panes_back() {
+    let scene = Scene::new("sig-died");
+    let mut deck = deck_of_a_dead_daemon(&scene);
+    deck.types("q");
+    assert_eq!(deck.ends(), 0);
+    let after = after_the_screen(&deck);
+    let said = format!("closed the connection; the programs in its panes were hung up: {BACK} opens them again");
+    assert!(after.contains(&said), "{after:?}");
+    the_panes_come_back(&scene);
+}
+
+/// The new daemon has none of them, and the first pane that is opened in it is all that `--last` has then.
+#[test]
+fn a_new_daemon_after_one_that_died_says_how_to_have_the_panes_back() {
+    let scene = Scene::new("sig-died-again");
+    let mut deck = deck_of_a_dead_daemon(&scene);
+    deck.types("r");
+    let hint = format!("leave and run {BACK} to have its panes back");
+    wait_for("the hint", || deck.on_screen(&format!("the daemon died: {hint}")));
+    deck.types(&format!("{PREFIX}!"));
+    wait_for("the log", || {
+        deck.on_screen(&format!("the daemon died  leave and run {BACK}"))
+    });
+    deck.types(&format!("q{PREFIX}q"));
+    assert_eq!(deck.ends(), 0);
+    wait_for("the new daemon to go", || !scene.socket().exists());
+    the_panes_come_back(&scene);
+}
+
+/// Its panes are where they were.
+#[test]
+fn a_deck_that_a_living_daemon_drops_does_not_take_the_panes_for_gone() {
+    let scene = Scene::new("sig-dropped");
+    let listener = Listener::bind(scene.socket()).unwrap();
+    let (drop_it, told) = channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let conn = welcomed(&listener, vec![a_pane()]);
+        let _ = told.recv();
+        drop(conn);
+        listener
+    });
+    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+    drop(drop_it);
+    let _listens = daemon.join().unwrap();
+    wait_for("the footer", || deck.on_screen("r reconnect"));
+    deck.types("q");
+    assert_eq!(deck.ends(), 0);
+    let after = after_the_screen(&deck);
+    assert!(
+        after.contains("closed the connection; it still runs: stalldeck attaches again"),
+        "{after:?}"
+    );
+}
+
+fn a_pane() -> PaneMeta {
+    PaneMeta {
+        id: 1,
+        kind: WireKind::Shell,
+        cwd: "/".into(),
+        name: None,
+        title: String::new(),
+        pid: None,
+        exited: false,
+        exit_code: None,
+        rows: 24,
+        cols: 80,
+        history: 0,
+        last_session: None,
+        spawned_at: DateTime::UNIX_EPOCH,
+        workspace: None,
+    }
 }
 
 /// Leaving does not wait for the daemon, which may not have read what was typed just before.

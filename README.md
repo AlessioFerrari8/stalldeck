@@ -109,7 +109,7 @@ the pointer.
 | `Ctrl-] q` or `d`, or the terminal window closes | go on. The next `stalldeck` shows their screens and history, the alert log (with what was raised meanwhile) and the costs |
 | `Ctrl-] x` | that pane's program is hung up, and killed if it is still there 2 s later |
 | `stalldeck kill-server`, or `SIGTERM` to the daemon | the same, for every pane |
-| the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. A pane's program that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it |
+| the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. A pane's program that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it. `stalldeck --last --resume` opens the panes again |
 | reboot | everything ends; `stalldeck --last` opens new programs in the same directories |
 
 A program that ends leaves its pane there, with its exit code, until you close or restart it.
