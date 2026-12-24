@@ -141,8 +141,19 @@ Checked in the crate source and in the spike (§11):
   needed either way.
 - **Kitty keyboard**: `Config::kitty_keyboard` gates it; when on, `CSI > flags u` sets
   `TermMode::DISAMBIGUATE_ESC_CODES` and friends **[spike]**. When off, the query gets no
-  reply **[src: `report_keyboard_mode` returns early]**, so programs fall back. It stays
-  off until `keys.rs` has a kitty encoder.
+  reply **[src: `report_keyboard_mode` returns early]**, so programs fall back. It is on, with
+  an encoder in `keys.rs`. `emu.rs` keeps the stacks of flags itself, 16 to a screen: in 0.26.0 a
+  push onto `Term`'s full stack panics, and `CSI = flags u` reaches neither the reply to the query
+  nor the other side of a screen switch **[src, tests]**. Flag 2 (repeats and releases) is not
+  granted, since no client sends releases.
+- **Shift+Enter** (`keys::to_program`): a program that set flag 1 or 8 gets `CSI 13;2u`. Without,
+  legacy bytes have no such key: an agent's pane gets a line feed (`Ctrl+J`, which Claude Code,
+  Codex, Gemini CLI, opencode and agy take for a new line), and so does a shell pane on the normal
+  screen, where it is Enter to the shell and a new line to an agent started in it; a full-screen
+  program of a shell pane gets `\r`. The client asks its own terminal for flags 1 and 4 (Q12).
+  VTE 0.80 (Ptyxis, GNOME Terminal) sends `\r` for Shift+Enter whatever it is asked, measured by
+  synthetic key events on a headless display: there the key cannot be told apart, and `Alt+Enter`
+  and `Ctrl+J` do the same.
 - **Scrollback**: `Config::scrolling_history` (default 10 000 **[src]**); rows grow lazily
   (`Storage::initialize` grows by at least 1 000 rows **[src]**). A cell is 24 bytes
   (`EXPECTED_CELL_SIZE` test **[src]**): a full 5 000-line history at 200 columns is ~24 MB per
@@ -1855,7 +1866,7 @@ checks what.
 | Q9 | Mouse forwarding to programs (now possible: the daemon knows the mouse mode)? | Off; `Ctrl-] M` toggles per pane; the deck keeps the wheel when the program has no mouse mode |
 | Q10 | ntfy over `curl` or an HTTP crate? | `curl`; revisit if `curl` is missing on a target system |
 | Q11 | Where does the end-of-day summary go? | Dialog and stdout only; no file unless `--out` |
-| Q12 | Kitty keyboard to the outer terminal (client) when it supports it? | Yes, with crossterm 0.29's `PushKeyboardEnhancementFlags` when `terminal::supports_keyboard_enhancement()` says so (both exist **[src]**); otherwise legacy keys (the protocol to the panes still works from what legacy keys can express) |
+| Q12 | Kitty keyboard to the outer terminal (client) when it supports it? | Yes, with crossterm 0.29's `PushKeyboardEnhancementFlags`, asked for without asking first: a terminal that does not know it ignores the request, and asking whether it does waits on one that never answers. Otherwise legacy keys (the protocol to the panes still works from what legacy keys can express) |
 | Q13 | Keep `vt100` behind a flag during the transition? | No; one emulator, merged after the manual checklist |
 | Q15 | When the user has their own Claude `statusLine`, skip the tap or chain it (run the user's command too and show its output)? | Skip and say so once (§6.5.5) |
 | Q16 | Dock or cards when the sidebar is short? | Cards first; the dock takes what is left, in three steps (§6.5.9) |
@@ -1881,7 +1892,8 @@ checks what.
 | Usage, estimates, budgets | §6.1 to §6.4 | the reader and the arithmetic exist (`src/usage/`); nothing calls them |
 | Command palette | §9.2 | the ranking exists (`src/palette.rs`); nothing calls it |
 | OSC 52 clipboard | §3.3 | built |
-| Kitty keyboard, pane colours by depth | §3.2 | not built; of the mouse, the wheel is forwarded |
+| Kitty keyboard | §3.1 | built, to the panes and from the client's terminal; checked with stand-ins, not the real agents |
+| Pane colours by depth | §3.2 | not built; of the mouse, the wheel is forwarded |
 | Configuration file, workspaces | §9.1 | not built; layouts are |
 | Git per pane, worktrees | §7 | not built |
 | Broadcast and search | §8 | not built |

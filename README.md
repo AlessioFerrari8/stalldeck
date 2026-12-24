@@ -207,8 +207,9 @@ one could read another pane or type into it. tmux has the same model.
   Japanese and Korean.
 - **If the daemon dies, so do the panes.** You can reopen them and resume their sessions, but screens and history
   are gone. The same goes for a reboot.
-- **`Shift+Enter` arrives as `Enter`.** The kitty keyboard protocol is not supported yet. In Claude Code, type `\`
-  and then `Enter` for a new line.
+- **`Shift+Enter` is a new line where your terminal can tell it from `Enter`.** It can in the window and in kitty,
+  foot, WezTerm, Ghostty and Alacritty. GNOME's terminals (Ptyxis, GNOME Terminal) send a plain `Enter` for it: use
+  `Alt+Enter` or `Ctrl+J` there.
 - **No images.** Programs in a pane get the mouse wheel, but no clicks.
 - **Programs cannot set your clipboard** unless you let them: `--osc52 ask` asks for each request and `--osc52 on`
   takes them all (`OSC 52`).

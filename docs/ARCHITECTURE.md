@@ -685,7 +685,10 @@ The default prefix is `Ctrl-]` (byte `0x1d`). crossterm reports the bytes `0x1c`
 `Ctrl+4` to `Ctrl+7`, which `Prefix::matches` knows. `--prefix` accepts `ctrl-b`, `C-a`,
 `^a`.
 
-`keys::encode` follows xterm: the modifier parameter is `1 + shift + 2·alt + 4·ctrl`, arrows
+`keys::to_program` is what a pane's program gets for a key: the kitty protocol's codes where it asked for them
+(without flag 2, repeats and releases), a line feed for `Shift+Enter` where it did not (a plain `\r` for a
+full-screen program of a shell pane), and `encode` for the rest. The client asks its own terminal for the protocol
+(disambiguate and shifted keys) and gives it back on leaving. `keys::encode` follows xterm: the modifier parameter is `1 + shift + 2·alt + 4·ctrl`, arrows
 use `SS3` while the program has application cursor mode on, Alt prefixes `ESC`, and F1–F4 are
 `SS3`. A paste turns newlines into `\r` and, when the program asked for bracketed paste,
 wraps the text after removing any `ESC [ 2 0 1 ~` inside it, so pasted text cannot end the
@@ -761,9 +764,8 @@ less than tmux has: no windows, no splits of the user's choosing, no copy mode.
 The daemon keeps its own PTYs and threads and only feeds bytes to it. It re-wraps the normal
 screen on resize, keeps the history as rows that can be read by index, answers the terminal
 queries through events and handles synchronized updates, with the flush the daemon adds.
-`src/emu.rs` is the only module that names its types. Not handled yet: the kitty keyboard
-protocol (turned off, so programs fall back to legacy keys), inline images and the clipboard
-escape (OSC 52).
+`src/emu.rs` is the only module that names its types. It keeps the stacks of the kitty keyboard flags
+itself (alacritty's panics on a full one). Not handled: inline images.
 
 ## Testing
 

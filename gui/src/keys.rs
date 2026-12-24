@@ -125,7 +125,8 @@ fn code(named: NamedKey) -> Option<KeyCode> {
 mod tests {
     use super::*;
     use stalldeck::app::Prefix;
-    use stalldeck::keys::encode;
+    use stalldeck::emu::Modes;
+    use stalldeck::keys::{encode, to_program};
 
     const NONE: ModifiersState = ModifiersState::empty();
     const CTRL: ModifiersState = ModifiersState::CONTROL;
@@ -209,6 +210,20 @@ mod tests {
         assert_eq!(named(NamedKey::F1, NONE), b"\x1bOP");
         assert_eq!(named(NamedKey::F12, NONE), b"\x1b[24~");
         assert!(named(NamedKey::Shift, SHIFT).is_empty());
+    }
+
+    /// A window knows that Shift is down, which Enter from most terminals does not say.
+    #[test]
+    fn shift_enter_is_a_new_line_for_an_agent() {
+        let Press::Deck(keys) = press(&Key::Named(NamedKey::Enter), Some("\r"), SHIFT) else {
+            panic!("it is for the deck");
+        };
+        assert_eq!(to_program(keys[0], Modes::default(), true), b"\n");
+        let asked = Modes {
+            kitty_flags: 1,
+            ..Modes::default()
+        };
+        assert_eq!(to_program(keys[0], asked, true), b"\x1b[13;2u");
     }
 
     #[test]

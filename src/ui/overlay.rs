@@ -783,7 +783,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         theme::muted(),
     )));
     lines.push(Line::from(Span::styled(
-        "Everything else goes to the focused pane.",
+        "Everything else goes to the pane. New line: Shift+Enter or Alt+Enter.",
         theme::muted(),
     )));
     // On a short screen the blank spacer lines go first, then the keys of the scroll mode,

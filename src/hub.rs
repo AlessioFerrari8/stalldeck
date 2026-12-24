@@ -819,7 +819,7 @@ impl Hub {
     /// Types `key` in pane `id`, as the modes its program has set want it (spec §4.4 `Key`). Returns
     /// whether there is a running program to type to.
     pub fn key(&mut self, id: u64, key: KeyEvent) -> bool {
-        self.input(id, |pane| keys::encode(key, pane.application_cursor()))
+        self.input(id, |pane| keys::to_program(key, pane.modes(), pane.kind != Kind::Shell))
     }
 
     /// Pastes `text` in pane `id`, in brackets when its program asked for them (spec §4.4 `Paste`).

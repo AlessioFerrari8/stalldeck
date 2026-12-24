@@ -5,7 +5,8 @@ use clap::parser::ValueSource;
 use clap::{ArgGroup, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-    EnableMouseCapture, Event, KeyEventKind,
+    EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use ratatui::layout::Rect;
@@ -446,9 +447,10 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         std::io::stdout(),
         EnableMouseCapture,
         EnableBracketedPaste,
-        EnableFocusChange
+        EnableFocusChange,
+        PushKeyboardEnhancementFlags(keyboard_flags())
     );
-    // That hook restores raw mode and the screen, but not the three modes switched on above:
+    // That hook restores raw mode and the screen, but not the modes switched on above:
     // without this a panic would leave the shell printing mouse reports.
     // The hook runs on the thread that panics. Only the main thread's panic ends the deck: a
     // pane's reader that panics ends that pane alone, and restoring the terminal under a deck
@@ -504,10 +506,19 @@ fn copy_to_terminal(text: &str) {
     let _ = write!(out, "\x1b]52;c;{coded}\x07").and_then(|()| out.flush());
 }
 
+/// What the terminal is asked for of the kitty keyboard protocol, so that keys such as Shift+Enter arrive as
+/// themselves: codes that cannot be mistaken, and with them the shifted key, from which crossterm has the
+/// capital or the sign that a chord names. A terminal that does not know the protocol ignores the request
+/// (GNOME's VTE, which sends Enter for Shift+Enter whatever it is asked).
+fn keyboard_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+}
+
 /// Switches off what the deck asked of the terminal beyond raw mode and its own screen.
 fn restore_modes() {
     let _ = execute!(
         std::io::stdout(),
+        PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableFocusChange,
         DisableMouseCapture

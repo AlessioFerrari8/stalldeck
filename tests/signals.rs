@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
 const MOUSE_OFF: &[u8] = b"\x1b[?1000l";
 const FOCUS_REPORTS_OFF: &[u8] = b"\x1b[?1004l";
+/// The kitty keyboard flags the deck asks of its terminal (disambiguate, shifted keys), and their end.
+const KEYBOARD_ASKED: &[u8] = b"\x1b[>5u";
+const KEYBOARD_GIVEN_BACK: &[u8] = b"\x1b[<1u";
 const ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
 const MAIN_SCREEN: &[u8] = b"\x1b[?1049l";
 /// Ctrl-], the prefix.
@@ -69,6 +72,7 @@ fn assert_restored(out: &[u8], after: &str) {
         ("bracketed paste", BRACKETED_PASTE_OFF),
         ("mouse reporting", MOUSE_OFF),
         ("focus reporting", FOCUS_REPORTS_OFF),
+        ("the keyboard protocol", KEYBOARD_GIVEN_BACK),
         ("alternate screen", MAIN_SCREEN),
     ] {
         assert!(has(out, code), "{what} left on after {after}: {text:?}");
@@ -111,6 +115,22 @@ fn deck_with_a_shell(scene: &Scene, word: &str) -> OnTerminal {
     deck.types(&format!("echo {word}$((6*7))\r"));
     wait_for("the shell's answer", || deck.shows(&format!("{word}42")));
     deck
+}
+
+/// A terminal that knows the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty, Alacritty) then tells
+/// Shift+Enter from Enter, and the deck types it as a new line; so is a chord that comes in that form.
+#[test]
+fn shift_enter_of_a_terminal_that_tells_it_is_a_new_line_in_the_pane() {
+    let scene = Scene::new("sig-kitty");
+    let mut deck = deck_with_a_shell(&scene, "ask");
+    assert!(has(&deck.printed(), KEYBOARD_ASKED), "the deck did not ask");
+    deck.types("stty raw -echo; echo go$((6*7)); head -c 1 | od -An -tx1; stty sane\r");
+    wait_for("the program to read", || deck.shows("go42"));
+    deck.types("\x1b[13;2u");
+    wait_for("a line feed", || deck.shows("0a"));
+    // Alt+H as such a terminal sends it.
+    deck.types("\x1b[104;3u");
+    wait_for("the help", || deck.shows("One chord"));
 }
 
 /// The terminal goes away under the deck (a closed window, `tmux kill-server`): the deck must

@@ -96,6 +96,16 @@ and `Esc` returns to the live screen. So does typing in the pane.
 
 `--prefix` changes the prefix. It accepts forms such as `ctrl-b`, `C-a` and `^a`.
 
+## A new line in an agent
+
+`Shift+Enter` starts a new line in the message you are writing, where the key arrives as itself: in `stalldeck-app`,
+and in terminals that have the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty, Alacritty), which
+`stalldeck` asks for it. `Alt+Enter` and `Ctrl+J` do the same everywhere.
+
+A program in a pane that asked for the kitty keyboard protocol gets the key as that protocol writes it
+(`ESC [ 13 ; 2 u`). One that did not gets a line feed, which is `Ctrl+J`; a full-screen program in a shell pane gets
+a plain `Enter`, since to some (`nano`) `Ctrl+J` is a command of its own.
+
 ## The mouse
 
 - Click a pane or its entry in the list to focus it.
@@ -481,7 +491,9 @@ their tabs. Change that in its settings, or use the prefix.
 **`Esc` followed by a letter runs a command.** A terminal sends `Alt+J` as `Esc` and `j`, so over a slow connection
 the two look the same. In tmux, `set -sg escape-time 10` helps.
 
-**`Shift+Enter` sends the message.** It arrives as a plain `Enter`. In Claude Code, type `\` and then `Enter`.
+**`Shift+Enter` sends the message.** Your terminal sends a plain `Enter` for it, which nothing behind it can tell
+apart: GNOME's terminals (Ptyxis, GNOME Terminal and other VTE ones) do, whatever a program asks of them. Use
+`Alt+Enter` or `Ctrl+J`, which every agent takes for a new line, or `stalldeck-app`.
 
 **I cannot select text.** In a terminal, hold `Shift` while you drag. The window needs no `Shift`.
 

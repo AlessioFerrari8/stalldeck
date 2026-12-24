@@ -7,6 +7,9 @@ All notable changes to this project are written down here. The format follows
 
 ### Added
 
+- `Shift+Enter` starts a new line in the agents: in the window, and in terminals with the kitty keyboard
+  protocol, which the deck now asks them for. Programs in a pane that ask for that protocol get it. GNOME's
+  terminals send a plain `Enter` for `Shift+Enter`: `Alt+Enter` and `Ctrl+J` do the same there.
 - Claude Code, Codex, Gemini CLI, opencode, agy and plain shells side by side, each in its own pane.
 - A daemon that owns the agents, so they keep running when the terminal or the window closes, and
   clients that attach to it.

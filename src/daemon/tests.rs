@@ -2445,6 +2445,35 @@ fn the_wheel_moves_through_the_history_of_any_other_program() {
 }
 
 #[test]
+fn a_pane_that_asked_for_the_kitty_protocol_is_typed_to_in_it() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    // What Codex asks for: disambiguated codes, releases, shifted keys. The releases are not granted.
+    let script = "stty raw -echo; printf '\\033[>7u\\033[?uready '; exec cat -v";
+    let Some(pane) = client.run(script) else { return };
+    daemon.prints(pane, "ready ^[[?5u");
+    client.key(
+        pane,
+        KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::SHIFT),
+    );
+    daemon.prints(pane, "ready ^[[?5u^[[13;2u");
+}
+
+#[test]
+fn shift_enter_types_a_line_feed_where_nothing_was_asked_for() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let script = "stty raw -echo; printf 'ready '; head -c 1 | od -An -tx1; exec cat";
+    let Some(pane) = client.run(script) else { return };
+    daemon.prints(pane, "ready");
+    client.key(
+        pane,
+        KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::SHIFT),
+    );
+    daemon.prints(pane, "ready  0a");
+}
+
+#[test]
 fn a_paste_is_bracketed_by_the_panes_mode() {
     let script = "stty raw -echo; printf 'ready '; head -c 3 | cat -v; printf ' \\033[?2004hset '; exec cat -v";
     let daemon = daemon();

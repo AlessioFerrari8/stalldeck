@@ -39,6 +39,10 @@ pub(crate) const MAX_MARKS: usize = 8;
 /// leave them all without that list. The border shows far fewer.
 pub const TITLE_MAX: usize = 256;
 
+/// Entries kept of a screen's stack of kitty keyboard flags, more than programs inside one another
+/// push. A push onto a full one drops the oldest.
+const KEY_STACK_MAX: usize = 16;
+
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xe6,
     g: 0xe6,
@@ -96,9 +100,20 @@ impl EventListener for Listener {
     }
 }
 
+/// The stacks of kitty keyboard flags, the normal screen's and then the alternate one's.
+///
+/// `Term` has stacks of its own, which decide what is in effect and what a query is told, but it
+/// cannot be left to fill them: a push onto a full one takes from the title stack instead, and
+/// panics when that is empty, and `CSI = flags u` changes only what is in effect, which a query is
+/// never told and the next switch of screen loses. So the stacks are kept here, and the one of the
+/// screen on display is written into the `Term` after each change, without the flag that asks for
+/// repeats and releases: no client sends them (see [`crate::keys`]).
+#[derive(Default)]
+struct KeyStacks([Vec<KeyboardModes>; 2]);
+
 /// The `Term` as the parser drives it, with the few changes stalldeck makes to what alacritty
 /// does. Every other call goes to the `Term` unchanged.
-struct Host<'a>(&'a mut Term<Listener>);
+struct Host<'a>(&'a mut Term<Listener>, &'a mut KeyStacks);
 
 impl Host<'_> {
     /// Whether the cell a zero-width character would join already holds [`MAX_MARKS`] of
@@ -118,6 +133,18 @@ impl Host<'_> {
             x = x.saturating_sub(1);
         }
         row[Column(x)].zerowidth().map_or(0, <[char]>::len) >= MAX_MARKS
+    }
+
+    /// Changes the keyboard stack of the screen on display, and makes the `Term`'s the same.
+    fn change_keyboard(&mut self, change: impl FnOnce(&mut Vec<KeyboardModes>)) {
+        let alt = self.0.mode().contains(TermMode::ALT_SCREEN);
+        let stack = &mut self.1.0[usize::from(alt)];
+        change(stack);
+        stack.drain(..stack.len().saturating_sub(KEY_STACK_MAX));
+        Handler::pop_keyboard_modes(&mut *self.0, u16::MAX);
+        for &flags in stack.iter() {
+            Handler::push_keyboard_mode(&mut *self.0, flags - KeyboardModes::REPORT_EVENT_TYPES);
+        }
     }
 
     /// `U+FE0F` asks for the emoji form of the character before it, which is two cells wide
@@ -209,6 +236,31 @@ impl Handler for Host<'_> {
         }
     }
 
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.change_keyboard(|stack| stack.push(mode));
+    }
+
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.change_keyboard(|stack| stack.truncate(stack.len().saturating_sub(to_pop.into())));
+    }
+
+    /// A set changes the entry on top, and makes one where there is none.
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, apply: KeyboardModesApplyBehavior) {
+        self.change_keyboard(|stack| {
+            let top = stack.pop().unwrap_or(KeyboardModes::NO_MODE);
+            stack.push(match apply {
+                KeyboardModesApplyBehavior::Replace => mode,
+                KeyboardModesApplyBehavior::Union => top.union(mode),
+                KeyboardModesApplyBehavior::Difference => top.difference(mode),
+            });
+        });
+    }
+
+    fn reset_state(&mut self) {
+        *self.1 = KeyStacks::default();
+        Handler::reset_state(&mut *self.0);
+    }
+
     pass! {
         set_title(a0: Option<String>);
         set_cursor_style(a0: Option<CursorStyle>);
@@ -247,7 +299,6 @@ impl Handler for Host<'_> {
         clear_screen(a0: ClearMode);
         clear_tabs(a0: TabulationClearMode);
         set_tabs(a0: u16);
-        reset_state();
         reverse_index();
         terminal_attribute(a0: Attr);
         set_mode(a0: Mode);
@@ -272,9 +323,6 @@ impl Handler for Host<'_> {
         set_hyperlink(a0: Option<Hyperlink>);
         set_mouse_cursor_icon(a0: CursorIcon);
         report_keyboard_mode();
-        push_keyboard_mode(a0: KeyboardModes);
-        pop_keyboard_modes(a0: u16);
-        set_keyboard_mode(a0: KeyboardModes, a1: KeyboardModesApplyBehavior);
         set_modify_other_keys(a0: ModifyOtherKeys);
         report_modify_other_keys();
         set_scp(a0: ScpCharPath, a1: ScpUpdateMode);
@@ -324,6 +372,8 @@ pub struct Modes {
     pub alternate_scroll: bool,
     /// The kitty keyboard flags in effect (bit 1 disambiguate … bit 16 associated text).
     pub kitty_flags: u8,
+    /// The alternate screen is up.
+    pub alternate_screen: bool,
 }
 
 /// How much of what a program has said waits to be taken: changes of state, then notifications.
@@ -380,6 +430,7 @@ impl News {
 /// title, bell) is kept here until the host takes it.
 pub struct Emulator {
     term: Term<Listener>,
+    keyboard: KeyStacks,
     proc: Processor,
     events: Receiver<Event>,
     replies: Vec<Vec<u8>>,
@@ -406,14 +457,14 @@ impl Emulator {
         let (tx, events) = channel();
         let config = Config {
             scrolling_history: history,
-            // Off until keys.rs can encode the protocol; the query then gets no reply and
-            // programs fall back to legacy keys.
-            kitty_keyboard: false,
+            // `keys` honours every flag that `KeyStacks` lets through.
+            kitty_keyboard: true,
             osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         Emulator {
             term: Term::new(config, &Size::new(rows, cols), Listener(tx)),
+            keyboard: KeyStacks::default(),
             proc: Processor::new(),
             events,
             replies: Vec::new(),
@@ -452,7 +503,7 @@ impl Emulator {
     }
 
     fn advance(&mut self, bytes: &[u8]) {
-        self.proc.advance(&mut Host(&mut self.term), bytes);
+        self.proc.advance(&mut Host(&mut self.term, &mut self.keyboard), bytes);
     }
 
     fn found(&mut self, found: Found) {
@@ -569,7 +620,7 @@ impl Emulator {
 
     /// Applies the bytes held by an unfinished synchronized update.
     pub fn flush_sync(&mut self) {
-        self.count_pushed(|e| e.proc.stop_sync(&mut Host(&mut e.term)));
+        self.count_pushed(|e| e.proc.stop_sync(&mut Host(&mut e.term, &mut e.keyboard)));
         self.drain_events();
     }
 
@@ -676,6 +727,7 @@ impl Emulator {
             mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
             mouse_utf8: mode.contains(TermMode::UTF8_MOUSE),
             alternate_scroll: mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
+            alternate_screen: mode.contains(TermMode::ALT_SCREEN),
             kitty_flags: ((mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
                 >> TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros()) as u8,
         }
@@ -1003,6 +1055,116 @@ mod tests {
             replies(&mut emu, b"\x1b[6n\x1b]11;?\x07"),
             ["\x1b[1;1R", "\x1b]11;rgb:0000/0000/0000\x07"]
         );
+    }
+
+    #[test]
+    fn kitty_query_is_answered() {
+        let mut emu = Emulator::new(5, 20, 100);
+        assert_eq!(replies(&mut emu, b"\x1b[?u"), ["\x1b[?0u"]);
+        assert_eq!(replies(&mut emu, b"\x1b[>1u\x1b[?u"), ["\x1b[?1u"]);
+        assert_eq!(emu.modes().kitty_flags, 1);
+    }
+
+    /// The four that `keys` honours are granted. Repeats and releases (2) are not, as no client sends them,
+    /// so a program that reads the answer does not wait for one.
+    #[test]
+    fn only_the_kitty_flags_that_are_honoured_are_granted() {
+        for (asked, granted) in [(1, 1), (2, 0), (4, 4), (7, 5), (8, 8), (16, 16), (31, 29), (32, 0)] {
+            let mut emu = Emulator::new(5, 20, 100);
+            let reply = replies(&mut emu, format!("\x1b[>{asked}u\x1b[?u").as_bytes());
+            assert_eq!(reply, [format!("\x1b[?{granted}u")], "asked {asked}");
+            assert_eq!(emu.modes().kitty_flags, granted, "asked {asked}");
+        }
+    }
+
+    /// Feeds `bytes` and returns the kitty flags in effect, which the query has to agree with.
+    fn flags_after(emu: &mut Emulator, bytes: &str) -> u8 {
+        emu.feed(bytes.as_bytes());
+        let flags = emu.modes().kitty_flags;
+        assert_eq!(replies(emu, b"\x1b[?u"), [format!("\x1b[?{flags}u")], "after {bytes:?}");
+        flags
+    }
+
+    #[test]
+    fn kitty_flags_are_pushed_popped_and_set() {
+        let mut emu = Emulator::new(5, 20, 100);
+        assert_eq!(flags_after(&mut emu, "\x1b[>1u"), 1);
+        assert_eq!(flags_after(&mut emu, "\x1b[>13u"), 13);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 1);
+        // A set changes the entry on top: all bits, then these on, then these off.
+        assert_eq!(flags_after(&mut emu, "\x1b[=12u"), 12);
+        assert_eq!(flags_after(&mut emu, "\x1b[=16;2u"), 28);
+        assert_eq!(flags_after(&mut emu, "\x1b[=4;3u"), 24);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 0);
+        // With nothing pushed it makes an entry, which a pop takes away again.
+        assert_eq!(flags_after(&mut emu, "\x1b[=5u"), 5);
+        assert_eq!(flags_after(&mut emu, "\x1b[>8u"), 8);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 5);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 0);
+        // A push without flags pushes none, and a pop of more than there is empties the stack.
+        assert_eq!(flags_after(&mut emu, "\x1b[>1u\x1b[>u"), 0);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 1);
+        assert_eq!(flags_after(&mut emu, "\x1b[>8u\x1b[<9u"), 0);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 0);
+    }
+
+    #[test]
+    fn each_screen_has_its_own_kitty_flags() {
+        for (enter, leave) in [("\x1b[?1049h", "\x1b[?1049l"), ("\x1b[?47h", "\x1b[?47l")] {
+            let mut emu = Emulator::new(5, 20, 100);
+            assert_eq!(flags_after(&mut emu, "\x1b[>1u"), 1);
+            assert_eq!(flags_after(&mut emu, enter), 0, "{enter:?}");
+            assert_eq!(flags_after(&mut emu, "\x1b[>8u\x1b[>4u"), 4);
+            assert_eq!(flags_after(&mut emu, leave), 1, "{leave:?}");
+            // Nothing that was pushed on the other screen is under a push and a pop here.
+            assert_eq!(flags_after(&mut emu, "\x1b[>5u\x1b[<u"), 1);
+            assert_eq!(flags_after(&mut emu, enter), 4, "{enter:?}");
+            assert_eq!(flags_after(&mut emu, "\x1b[<u"), 8);
+            assert_eq!(flags_after(&mut emu, leave), 1, "{leave:?}");
+            // What was set, not pushed, stays with its screen too.
+            assert_eq!(flags_after(&mut emu, "\x1b[<u\x1b[=4u"), 4);
+            assert_eq!(flags_after(&mut emu, enter), 8, "{enter:?}");
+            assert_eq!(flags_after(&mut emu, leave), 4, "{leave:?}");
+        }
+    }
+
+    #[test]
+    fn a_reset_clears_the_kitty_flags_of_both_screens() {
+        for reset_on_alt in [false, true] {
+            let mut emu = Emulator::new(5, 20, 100);
+            emu.feed(b"\x1b[>1u\x1b[?1049h\x1b[>8u");
+            if !reset_on_alt {
+                emu.feed(b"\x1b[?1049l");
+            }
+            assert_eq!(flags_after(&mut emu, "\x1bc"), 0);
+            // Nothing comes back from a stack of before.
+            assert_eq!(flags_after(&mut emu, "\x1b[>4u\x1b[<u"), 0);
+            assert_eq!(flags_after(&mut emu, "\x1b[?1049h"), 0);
+            assert_eq!(flags_after(&mut emu, "\x1b[>4u\x1b[<u"), 0);
+        }
+    }
+
+    /// Anything a pane prints can push: the stack stays bounded and the pane stays alive.
+    #[test]
+    fn a_full_kitty_stack_forgets_its_oldest_entry() {
+        let mut emu = Emulator::new(5, 20, 100);
+        let fill = "\x1b[>4u".repeat(KEY_STACK_MAX - 1);
+        assert_eq!(flags_after(&mut emu, &format!("\x1b[>1u{fill}")), 4);
+        assert_eq!(flags_after(&mut emu, &format!("\x1b[<{}u", KEY_STACK_MAX - 1)), 1);
+        assert_eq!(flags_after(&mut emu, &format!("{fill}\x1b[>5u")), 5);
+        // The entry of 1 was the oldest and made room for the last one.
+        assert_eq!(flags_after(&mut emu, &format!("\x1b[<{}u", KEY_STACK_MAX - 1)), 4);
+        assert_eq!(flags_after(&mut emu, "\x1b[<u"), 0);
+        assert_eq!(flags_after(&mut emu, &"\x1b[>8u".repeat(10_000)), 8);
+    }
+
+    #[test]
+    fn a_flushed_sync_update_keeps_its_kitty_flags() {
+        let mut emu = Emulator::new(5, 20, 100);
+        emu.feed(b"\x1b[?2026h\x1b[>5u");
+        assert_eq!(emu.modes().kitty_flags, 0);
+        emu.flush_sync();
+        assert_eq!(emu.modes().kitty_flags, 5);
     }
 
     #[test]
