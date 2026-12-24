@@ -2813,6 +2813,16 @@ mod tests {
         chrono::FixedOffset::east_opt(3600).unwrap()
     }
 
+    /// Has the one pane that is due be scanned. A round misses it while the reader holds its screen, so it is asked
+    /// again until it is, at the same moment: a second later it could be due for another reason.
+    fn scanned(h: &mut Hub, now: Instant, utc: DateTime<Utc>) {
+        let before = h.scans_done;
+        wait_until("a scan", || {
+            h.scan_screens(now, utc, rome());
+            h.scans_done > before
+        });
+    }
+
     const GEMINI_HIT: &str = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 3:42 PM PST.\\n'";
 
     fn reading(
@@ -2834,22 +2844,14 @@ mod tests {
             return;
         };
         shows(&h, i, "one");
-        // A scan can miss a round while the reader holds the screen: retry until one is made.
         let (t0, utc) = (Instant::now(), Utc::now());
-        wait_until("a first scan", || {
-            h.scan_screens(t0, utc, rome());
-            h.scans_done == 1
-        });
+        scanned(&mut h, t0, utc);
         h.panes[i].write(b"\r");
         shows(&h, i, "two");
         h.scan_screens(t0 + Duration::from_millis(500), utc, rome());
         h.scan_screens(t0 + Duration::from_millis(999), utc, rome());
         assert_eq!(h.scans_done, 1, "changed, but within the second");
-        // This one can miss a round as well.
-        wait_until("a second scan", || {
-            h.scan_screens(t0 + Duration::from_secs(1), utc, rome());
-            h.scans_done == 2
-        });
+        scanned(&mut h, t0 + Duration::from_secs(1), utc);
         stop(&mut h);
     }
 
@@ -2868,8 +2870,7 @@ mod tests {
         assert!(h.scans.is_empty(), "nothing recorded for a missed round");
         drop(guard);
         // At once, not a second later: the missed round did not start the throttle.
-        h.scan_screens(t0, Utc::now(), rome());
-        assert_eq!(h.scans_done, 1);
+        scanned(&mut h, t0, Utc::now());
         stop(&mut h);
     }
 
@@ -2903,7 +2904,7 @@ mod tests {
         };
         shows(&h, i, "Access resets");
         let id = h.panes[i].id;
-        h.scan_screens(Instant::now(), at("2026-12-10T10:00:00Z"), rome());
+        scanned(&mut h, Instant::now(), at("2026-12-10T10:00:00Z"));
         assert!(h.scans.contains_key(&id) && h.seen.contains_key(&id));
         stop(&mut h);
         h.panes.clear();
@@ -2920,19 +2921,17 @@ mod tests {
         };
         shows(&h, i, "Access resets");
         let t0 = Instant::now();
-        h.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        scanned(&mut h, t0, at("2026-12-10T10:00:00Z"));
         assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
         assert_eq!(h.screen[0].resets_at, Some(at("2026-12-10T14:42:00Z")));
         // After the reset the dialog is still in the scanned rows: read again, its time now
         // means tomorrow's 3:42 PM, which is the same message, not a new hit.
         shows(&h, i, "more");
-        h.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
-        assert_eq!(h.scans_done, 2);
+        scanned(&mut h, t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"));
         assert!(h.screen.is_empty(), "no new reading: {:?}", h.screen);
         // Days later still not.
         shows(&h, i, "again");
-        h.scan_screens(t0 + Duration::from_secs(4), at("2026-12-12T15:00:00Z"), rome());
-        assert_eq!(h.scans_done, 3);
+        scanned(&mut h, t0 + Duration::from_secs(4), at("2026-12-12T15:00:00Z"));
         assert!(h.screen.is_empty(), "no new reading: {:?}", h.screen);
         stop(&mut h);
     }
@@ -2947,10 +2946,10 @@ mod tests {
         };
         shows(&h, i, "3:42 PM");
         let t0 = Instant::now();
-        h.scan_screens(t0, at("2026-12-10T10:00:00Z"), rome());
+        scanned(&mut h, t0, at("2026-12-10T10:00:00Z"));
         assert_eq!(h.screen.len(), 1);
         shows(&h, i, "5:10 PM");
-        h.scan_screens(t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"), rome());
+        scanned(&mut h, t0 + Duration::from_secs(2), at("2026-12-10T15:00:00Z"));
         assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
         assert_eq!(h.screen[0].resets_at, Some(at("2026-12-10T16:10:00Z")));
         assert_eq!(h.screen[0].observed_at, at("2026-12-10T15:00:00Z"));
@@ -2987,8 +2986,7 @@ mod tests {
         // The program prints nothing more: let its output settle.
         std::thread::sleep(Duration::from_millis(200));
         let t0 = Instant::now();
-        h.scan_screens(t0, Utc::now(), rome());
-        assert_eq!(h.scans_done, 1);
+        scanned(&mut h, t0, Utc::now());
         h.scan_screens(t0 + Duration::from_secs(2), Utc::now(), rome());
         h.scan_screens(t0 + Duration::from_secs(4), Utc::now(), rome());
         assert_eq!(h.scans_done, 1, "nothing new on the pane");
@@ -3008,10 +3006,7 @@ mod tests {
         shows(&h, shell, "plain");
         let (t0, utc) = (Instant::now(), Utc::now());
         assert_eq!(h.scan_due(t0), Some(t0), "never scanned");
-        wait_until("a first scan", || {
-            h.scan_screens(t0, utc, rome());
-            h.scans_done == 1
-        });
+        scanned(&mut h, t0, utc);
         assert_eq!(
             h.scan_due(t0),
             None,
@@ -3034,7 +3029,7 @@ mod tests {
         };
         shows(&h, i, "Access resets");
         let utc = at("2026-12-10T10:00:00Z");
-        h.scan_screens(Instant::now(), utc, rome());
+        scanned(&mut h, Instant::now(), utc);
         assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
         let r = h.screen[0];
         assert_eq!(
@@ -3059,14 +3054,13 @@ mod tests {
         };
         shows(&h, i, "Access resets");
         let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
-        h.scan_screens(t0, first, rome());
+        scanned(&mut h, t0, first);
         shows(&h, i, "more");
-        h.scan_screens(
+        scanned(
+            &mut h,
             t0 + Duration::from_secs(2),
             first + chrono::TimeDelta::minutes(1),
-            rome(),
         );
-        assert_eq!(h.scans_done, 2);
         assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
         assert_eq!(h.screen[0].observed_at, first);
         stop(&mut h);

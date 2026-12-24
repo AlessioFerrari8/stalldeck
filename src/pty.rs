@@ -1524,7 +1524,8 @@ mod tests {
         let guard = emu.lock().unwrap();
         assert_eq!(pane.try_scan_text(0), None);
         drop(guard);
-        assert!(pane.try_scan_text(0).is_some());
+        // The reader may have been waiting for it, and has it for a moment now.
+        wait_until("the screen to be free", || pane.try_scan_text(0).is_some());
         pane.kill();
     }
 
@@ -1547,8 +1548,12 @@ mod tests {
             return;
         };
         wait_for(&mut pane, "scan-me");
-        let text = pane.try_scan_text(0).expect("lock free");
-        assert!(text.contains("scan-me"), "text: {text:?}");
+        let mut text = None;
+        wait_until("the screen to be free", || {
+            text = pane.try_scan_text(0);
+            text.is_some()
+        });
+        assert!(text.as_ref().is_some_and(|text| text.contains("scan-me")), "{text:?}");
         pane.kill();
     }
 }

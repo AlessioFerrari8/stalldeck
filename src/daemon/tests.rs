@@ -3801,7 +3801,7 @@ fn a_client_that_does_not_read_its_bye_does_not_hold_up_the_end() {
 
 #[test]
 fn kill_server_says_bye_and_ends_the_daemon() {
-    let daemon = daemon();
+    let daemon = start_within(patient(), quiet(), |_| {});
     let mut clients = [(); 2].map(|()| TestClient::attach(&daemon));
     let pid = clients[0].shell();
     let program = daemon.panes()[0].pid;
@@ -3864,7 +3864,17 @@ fn shutdown_during_a_flood_ends_every_thread() {
     for pane in [one, two] {
         wait_until("the small size", || daemon.sizes(pane) == [SIZE; 2]);
         let before = reading.picture(pane).seq;
-        reading.picture_until(pane, "small frames", |p| p.size() == SIZE && p.seq > before + 3);
+        // This has failed for a reason that is not known: whether the pane, its sender or the client stood still.
+        let state = || (daemon.rev(pane), daemon.sizes(pane), served(&daemon, 0).turns());
+        let from = state();
+        let small = |p: &Picture| p.size() == SIZE && p.seq > before + 3;
+        let seen = catch_unwind(AssertUnwindSafe(|| reading.picture_until(pane, "small frames", small)));
+        assert!(
+            seen.is_ok(),
+            "pane {pane}: rev, sizes and turns were {from:?} and are {:?}, seq was {before} and is {}",
+            state(),
+            reading.picture(pane).seq
+        );
     }
     let from = Instant::now();
     daemon.daemon.shutdown();
