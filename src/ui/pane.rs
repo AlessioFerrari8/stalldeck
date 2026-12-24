@@ -112,16 +112,16 @@ fn context_badge(frac: Option<f64>) -> Option<Line<'static>> {
     )))
 }
 
-/// ` exited (code N) · r restart · R resume · x close `: what happened, then the keys (after
-/// the prefix) that deal with it. A shell has nothing to resume.
+/// ` exited (code N) · Alt+R restart · Alt+⇧R resume · Alt+W close `: what happened, then the
+/// chords that deal with it. A shell has nothing to resume.
 fn exit_note(code: Option<u32>, shell: bool) -> Line<'static> {
     let t = theme::t();
     let code = code.map(|c| format!(" (code {c})")).unwrap_or_default();
     let mut spans = vec![Span::styled(format!(" exited{code}"), Style::new().fg(t.bad).bold())];
     let keys: &[(&str, &str)] = if shell {
-        &[("r", "restart"), ("x", "close")]
+        &[("Alt+R", "restart"), ("Alt+W", "close")]
     } else {
-        &[("r", "restart"), ("R", "resume"), ("x", "close")]
+        &[("Alt+R", "restart"), ("Alt+⇧R", "resume"), ("Alt+W", "close")]
     };
     for (k, what) in keys {
         spans.push(Span::styled(" · ", theme::faint()));
@@ -425,7 +425,7 @@ mod tests {
 
         let exited = border(60, 0, true, 0);
         assert!(
-            exited.contains("R resume · x close") && !exited.contains("size"),
+            exited.contains("Alt+⇧R resume · Alt+W close") && !exited.contains("size"),
             "{exited}"
         );
 
@@ -493,9 +493,9 @@ mod tests {
         let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
         assert_eq!(
             text(exit_note(Some(3), false)),
-            " exited (code 3) · r restart · R resume · x close "
+            " exited (code 3) · Alt+R restart · Alt+⇧R resume · Alt+W close "
         );
-        assert_eq!(text(exit_note(None, true)), " exited · r restart · x close ");
+        assert_eq!(text(exit_note(None, true)), " exited · Alt+R restart · Alt+W close ");
     }
 
     #[test]

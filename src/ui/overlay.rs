@@ -718,73 +718,59 @@ type HelpRow<'a> = (&'a str, &'a str, bool);
 
 fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
-    // The scroll keys can go on a short screen: the footer shows them while scrolling.
-    // The help row can go too.
-    let sections: [(&str, &[HelpRow]); 4] = [
-        (
-            "Panes",
-            &[
-                ("n", "new pane (c g x a o, s shell)", true),
-                ("1-9", "go to pane", true),
-                ("Tab / ⇧Tab", "next / previous pane", true),
-                ("␣ / a", "jump to whoever waits", true),
-                ("r / R", "restart an exited pane / resume its session", true),
-                (",", "rename the pane", true),
-                ("x / K", "close the pane / end programs left running", true),
-            ],
-        ),
-        (
-            "Layout",
-            &[
-                ("z / ⏎", "tile all panes / zoom the focused tile", true),
-                ("s", "hide or show the sidebar", true),
-                ("w", "save the layout (stalldeck -l NAME)", true),
-            ],
-        ),
-        (
-            "History",
-            &[
-                ("[", "scroll the pane's history", true),
-                ("↑↓ PgUp PgDn", "then move through it", false),
-                ("g G", "top / bottom", false),
-                ("Esc", "back to the live screen", false),
-            ],
-        ),
-        (
-            "Deck",
-            &[
-                ("$", "cost of every session so far", true),
-                ("!", "alert log; Enter goes to the pane", true),
-                ("i", "inspect the focused pane", true),
-                // Whoever reads this already knows the key.
-                ("?", "this help", false),
-                ("q / d", "detach: every pane goes on running", true),
-                (&p, "(twice) send the prefix key itself", true),
-            ],
-        ),
+    // The chords come first, then what still needs the prefix. The scroll keys can go on a short screen, as
+    // the footer shows them while scrolling. The help row can go too.
+    let sections: [&[HelpRow]; 2] = [
+        &[
+            ("Alt+N", "new pane (c g x a o, s shell)", true),
+            ("Alt+↑ / Alt+↓", "previous / next pane", true),
+            ("Alt+1..9", "go to pane", true),
+            ("Alt+J", "jump to whoever waits", true),
+            ("Alt+R / Alt+⇧R", "restart an exited pane / resume its session", true),
+            ("Alt+W", "close the pane", true),
+            ("Alt+Z / Alt+S", "one pane or all / hide or show the sidebar", true),
+            // Whoever reads this already knows the key.
+            ("Alt+H", "this help", false),
+            ("Alt+Q", "detach: every pane goes on running", true),
+        ],
+        &[
+            ("⏎", "zoom the focused tile", true),
+            (",", "rename the pane", true),
+            ("[", "scroll the pane's history", true),
+            ("↑↓ PgUp PgDn", "then move through it", false),
+            ("g G", "top / bottom", false),
+            ("Esc", "back to the live screen", false),
+            ("w", "save the layout (stalldeck -l NAME)", true),
+            ("$", "cost of every session so far", true),
+            ("!", "alert log; Enter goes to the pane", true),
+            ("i", "inspect the focused pane", true),
+            ("K", "end programs left running", true),
+            (&p, "(twice) send the prefix key itself", true),
+        ],
     ];
     // Every chip gets the width of the widest, so the descriptions form one column.
     let chip = sections
         .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(k, _, _)| k.chars().count()))
+        .flat_map(|rows| rows.iter().map(|(k, _, _)| k.chars().count()))
         .max()
         .unwrap_or(1);
     let t = theme::t();
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Press ", theme::muted()),
-            key(&p),
-            Span::styled(" first, then the key:", theme::muted()),
-        ]),
-        Line::raw(""),
-    ];
+    let heading = theme::muted().add_modifier(Modifier::BOLD);
+    let mut lines = Vec::new();
     // Rows that go, after the blank lines, when the screen is too short for them.
     let mut optional = Vec::new();
-    for (title, rows) in sections {
-        lines.push(Line::from(Span::styled(
-            title,
-            theme::muted().add_modifier(Modifier::BOLD),
-        )));
+    let titles = [
+        Line::from(Span::styled("One chord", heading)),
+        Line::from(vec![
+            key(&p),
+            Span::styled(" still works: press it first, then the key:", theme::muted()),
+        ]),
+    ];
+    for (i, (title, rows)) in titles.into_iter().zip(sections).enumerate() {
+        if i > 0 {
+            lines.push(Line::raw(""));
+        }
+        lines.push(title);
         for (k, what, keep) in rows {
             if !keep {
                 optional.push(lines.len());
@@ -800,7 +786,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     lines.push(Line::raw(""));
     optional.push(lines.len());
     lines.push(Line::from(Span::styled(
-        "Mouse: click to focus, wheel to scroll",
+        "Mouse: click to focus or a footer key, wheel to scroll",
         theme::muted(),
     )));
     lines.push(Line::from(Span::styled(
@@ -826,7 +812,6 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
 
 /// Shown while no pane exists: what the deck is, which agents it found, and how to start.
 pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
-    let p = deck.prefix.label();
     let t = theme::t();
     let home = platform::home_dir(&platform::process_env);
     let place = super::tilde(&deck.launch_cwd, home.as_deref());
@@ -851,15 +836,11 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
     lines.push(Line::from(Span::styled(format!("started in {place}"), theme::faint())));
     lines.push(Line::raw(""));
     lines.push(Line::from(vec![
-        key(&p),
-        Span::styled(" then ", theme::muted()),
-        key("n"),
+        key("Alt+N"),
         Span::styled("  start the first pane", theme::muted()),
     ]));
     lines.push(Line::from(vec![
-        key(&p),
-        Span::styled(" then ", theme::muted()),
-        key("?"),
+        key("Alt+H"),
         Span::styled("  every key", theme::muted()),
     ]));
     let r = centered(area, 52, lines.len() as u16);
@@ -924,7 +905,7 @@ mod tests {
         deck.mode = Mode::Help;
         let rows = rows(&deck, 100, 40);
         let col = column(&rows, "new pane (");
-        assert_eq!(col, column(&rows, "next / previous pane"));
+        assert_eq!(col, column(&rows, "previous / next pane"));
         assert_eq!(col, column(&rows, "back to the live screen"));
         assert!(rows.iter().any(|r| r.contains("Mouse: click to focus")));
     }
@@ -938,6 +919,7 @@ mod tests {
         for needle in [
             "new pane (",
             "jump to whoever waits",
+            "Alt+Q",
             "restart an exited pane",
             "rename the pane",
             "zoom the focused",

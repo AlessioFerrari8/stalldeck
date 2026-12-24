@@ -369,7 +369,7 @@ fn what_is_typed_while_the_deck_reconnects_goes_to_no_pane() {
     let pane = client.open(&[]);
     client.show(pane);
     deck.types("rr\recho LEAK$((6*7))\r\x1b[200~echo PASTE$((6*7))\r\x1b[201~");
-    wait_for("the pane", || deck.on_screen("NORMAL"));
+    wait_for("the pane", || deck.on_screen("Alt+Q"));
     deck.types("echo then$((6*7))\r");
     client.picture_until(pane, "what is typed after that", |rows| {
         assert!(
@@ -405,7 +405,7 @@ fn r_starts_a_daemon_with_the_program_that_is_there_now() {
     std::fs::rename(&new, &program).unwrap();
     loses_its_daemon(&scene, &deck);
     deck.types("r");
-    wait_for("the new daemon's deck", || deck.on_screen("NORMAL"));
+    wait_for("the new daemon's deck", || deck.on_screen("Alt+Q"));
 
     std::fs::remove_file(&program).unwrap();
     loses_its_daemon(&scene, &deck);

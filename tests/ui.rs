@@ -634,7 +634,7 @@ fn an_exited_pane_says_how_to_restart_it() {
     d.hub.with(|h| h.panes[0].write(b"exit 3\r"));
     exits(&mut d, 0);
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("exited (code 3) · r restart · x close"), "{text}");
+    assert!(text.contains("exited (code 3) · Alt+R restart · Alt+W close"), "{text}");
     let footer = text.lines().last().unwrap_or_default();
     assert!(footer.contains("EXITED") && footer.contains("restart"), "{footer}");
 }
@@ -899,7 +899,7 @@ fn the_footer_and_the_help_say_how_to_leave() {
     assert!(footer.contains(" q  detach"), "{footer}");
     d.on_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
     let help = draw(&mut d, 120, 40);
-    let row = help.lines().find(|row| row.contains("q / d"));
+    let row = help.lines().find(|row| row.contains("Alt+Q"));
     assert!(
         row.is_some_and(|row| row.contains("detach: every pane goes on running")),
         "{help}"

@@ -45,7 +45,7 @@ impl Shared {
             if hub.poll_stats() {
                 audience.refresh_stats(hub);
             }
-            hub.hear_rings();
+            hub.hear_rings(Instant::now());
             hub.due_scans(now)
         });
         let scanned = scans.into_iter().filter_map(|scan| scan.read(utc, local)).collect();

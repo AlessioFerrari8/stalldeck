@@ -528,9 +528,8 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     };
     if way.place.is_around(&platform::process_env) {
         bail!(
-            "this is a pane of the running deck: press {} for its commands, use --socket for another daemon, \
+            "this is a pane of the running deck: press Alt+H for its commands, use --socket for another daemon, \
              or unset {} if this is not a pane",
-            prefix.label(),
             runtime::PANE_OF
         );
     }
@@ -698,36 +697,40 @@ fn run(
         typed = Some(Instant::now());
         // Drain what is waiting so a burst of keys or paste draws once.
         loop {
-            match crossterm::event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => match deck.on_key(k) {
-                    Action::None => {}
-                    Action::Detach => return Ok(()),
-                    Action::Reconnect => {
-                        let lost = deck.lost.take();
-                        deck.lose("reconnecting…");
-                        terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
-                        let mut left = false;
-                        let mut leave = || {
-                            // The key that leaves is read once.
-                            left = left || stop.load(Ordering::Relaxed) || is_left(tty);
-                            left
-                        };
-                        let attached = way.attach(deck, &mut leave);
-                        // What was typed since it last asked is not for the panes either.
-                        let leaves = leave();
-                        match attached {
-                            Ok((new, _)) => *link = new,
-                            Err(_) if leaves => deck.lost = lost,
-                            Err(e) => deck.lose(&way.not_attached(&e)),
-                        }
-                        if leaves {
-                            return Ok(());
-                        }
-                    }
-                },
-                Event::Paste(text) => deck.on_paste(&text),
+            let action = match crossterm::event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => deck.on_key(k),
                 Event::Mouse(m) => on_mouse(terminal.size()?.into(), deck, m),
-                _ => {}
+                Event::Paste(text) => {
+                    deck.on_paste(&text);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+            match action {
+                Action::None => {}
+                Action::Detach => return Ok(()),
+                Action::Reconnect => {
+                    let lost = deck.lost.take();
+                    deck.lose("reconnecting…");
+                    terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
+                    let mut left = false;
+                    let mut leave = || {
+                        // The key that leaves is read once.
+                        left = left || stop.load(Ordering::Relaxed) || is_left(tty);
+                        left
+                    };
+                    let attached = way.attach(deck, &mut leave);
+                    // What was typed since it last asked is not for the panes either.
+                    let leaves = leave();
+                    match attached {
+                        Ok((new, _)) => *link = new,
+                        Err(_) if leaves => deck.lost = lost,
+                        Err(e) => deck.lose(&way.not_attached(&e)),
+                    }
+                    if leaves {
+                        return Ok(());
+                    }
+                }
             }
             way.wake.raise();
             if gone() || !crossterm::event::poll(Duration::ZERO)? {
@@ -760,8 +763,8 @@ fn is_left(tty: Option<&TtyWatch>) -> bool {
     false
 }
 
-/// What the mouse does on a terminal of size `area`.
-fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) {
+/// What the mouse does on a terminal of size `area`: a click on a hint of the footer is its key.
+fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
     let frames = ui::layout(area, deck);
     let at = Position::new(m.column, m.row);
     let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
@@ -769,6 +772,10 @@ fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some(i) = frames.focus_at(at) {
                 deck.click(i);
+            } else if frames.footer.contains(at)
+                && let Some(key) = ui::footer_key(deck, frames.footer.width, at.x - frames.footer.x)
+            {
+                return deck.on_key(key);
             }
         }
         MouseEventKind::ScrollUp => {
@@ -783,14 +790,41 @@ fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) {
         }
         _ => {}
     }
+    Action::None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
+    use stalldeck::app::Mode;
     use stalldeck::client::Incoming;
     use stalldeck::proto::{DaemonMsg, DaemonOpts, PaneMeta, WireKind};
+
+    #[test]
+    fn a_click_on_a_footer_hint_does_what_it_names() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        let area = Rect::new(0, 0, 100, 30);
+        let footer = ui::layout(area, &deck).footer;
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let at = |deck: &mut Deck, column| {
+            let event = MouseEvent {
+                kind: click,
+                column,
+                row: footer.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            on_mouse(area, deck, event)
+        };
+        assert!(matches!(at(&mut deck, 1), Action::None));
+        assert_eq!(deck.mode, Mode::NewKind, "the first hint is new");
+        deck.mode = Mode::Normal;
+        let left = (0..100).any(|x| {
+            deck.mode = Mode::Normal;
+            matches!(at(&mut deck, x), Action::Detach)
+        });
+        assert!(left, "quit is among them");
+    }
 
     #[test]
     fn late_panics_are_capped_and_counted() {

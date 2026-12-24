@@ -9,7 +9,7 @@ minutes you go round them to see who is waiting for you, whose context is nearly
 it has all cost. `stalldeck` runs them **in one terminal**, one at a time or tiled, and keeps a
 card next to them: status, model, project, a context gauge, tokens, cost and a sparkline of
 activity. **When an agent asks for a permission its card and its tab turn amber, the header
-counts it and the footer names it, whichever pane you are looking at; `Ctrl-]` then `Space`
+counts it and the footer names it, whichever pane you are looking at; `Alt+J`
 takes you to it.**
 
 The panes belong to a daemon that stalldeck starts for you, not to your terminal. Close the
@@ -53,13 +53,13 @@ A daemon that is already running stays the old program after an install: end it 
 ## First minute
 
 ```sh
-stalldeck                                  # an empty deck: Ctrl-] then n opens a pane
+stalldeck                                  # an empty deck: Alt+N opens a pane
 stalldeck claude gemini                    # two panes in the current directory
 stalldeck claude:~/api claude:~/web shell  # a directory per pane
 stalldeck claude:~/api=review shell=logs   # and a name
 ```
 
-Press `Ctrl-]` then `q` to leave. The panes go on running; `stalldeck` brings them back.
+Press `Alt+Q` to leave. The panes go on running; `stalldeck` brings them back.
 
 ```sh
 stalldeck               # start the daemon if none runs, and attach
@@ -72,42 +72,52 @@ With a daemon already running, `stalldeck claude:~/api` opens that pane in it an
 
 ## Keys
 
-Everything you type goes to the focused pane. Deck commands start with the **prefix**,
-`Ctrl-]`, then one key:
+The common commands are one chord:
+
+| Chord | Action |
+|---|---|
+| `Alt+N` | new pane: `c` Claude, `g` Gemini, `x` Codex, `a` agy, `o` opencode, `s` shell, then the directory (Enter starts it; `Tab` completes, `↑` `↓` recent directories, `Ctrl-U` clears, `Ctrl-W` drops the last folder) |
+| `Alt+↑` `Alt+↓` | previous / next pane |
+| `Alt+1`-`9` | focus that pane (many terminals keep these for their own tabs) |
+| `Alt+J` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones |
+| `Alt+W` | close the focused pane (ends its program) |
+| `Alt+Z` | one pane ↔ all panes tiled |
+| `Alt+R` | restart an exited pane: same slot, kind and directory |
+| `Alt+Shift+R` | the same, resuming the agent's last session |
+| `Alt+S` | sidebar on / off |
+| `Alt+H` | help |
+| `Alt+Q` | detach: leave the deck, every pane goes on running |
+
+Everything else you type goes to the focused pane, every other Alt chord included. The chords are
+not taken while a dialog is open.
+
+`Ctrl-]`, the **prefix**, still works: press it, then one key. The commands without a chord need it.
 
 | Key after the prefix | Action |
 |---|---|
-| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `a` agy, `o` opencode, `s` shell, then the directory (Enter starts it; `Tab` completes, `↑` `↓` recent directories, `Ctrl-U` clears, `Ctrl-W` drops the last folder) |
-| `1`-`9` | focus that pane |
-| `Space` / `a` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones |
+| `n` / `c`, `1`-`9`, `x`, `z`, `r`, `R`, `s`, `?`, `q` / `d` | as the chords above (`x` closes, `?` is the help) |
+| `Space` / `a` | focus the pane that waits |
 | `Tab` `→` `↓` `l` `j` | next pane |
 | `⇧Tab` `←` `↑` `h` `k` | previous pane |
-| `z` | one pane ↔ all panes tiled |
 | `Enter` | in the grid: zoom the focused pane, and back to the tiles |
-| `s` | sidebar on / off |
 | `w` | save the layout under a name |
 | `[` or `PgUp` | scroll mode: `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `g` top, `G` bottom, `Esc` back |
-| `x` | close the focused pane (ends its program) |
-| `r` | restart an exited pane: same slot, kind and directory |
-| `R` | the same, resuming the agent's last session |
 | `,` | rename the focused pane (empty brings the project back) |
 | `$` | cost of every session since the daemon started |
 | `!` | alert log, newest first; `Enter` focuses the pane |
 | `i` | inspect the focused pane: session, tokens by kind, tools, files written, recent events |
 | `K` | list the programs a daemon that died left running; `y` ends them |
-| `?` | help |
-| `q` / `d` | detach: leave the deck, every pane goes on running |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
 
-A click on a tab, a pane or a card focuses it; the wheel scrolls the history of the pane under
-the pointer.
+A click on a tab, a pane or a card focuses it; a click on a chord in the footer does it; the
+wheel scrolls the history of the pane under the pointer.
 
 ## What survives what
 
 | What happens | The programs in the panes |
 |---|---|
-| `Ctrl-] q` or `d`, or the terminal window closes | go on. The next `stalldeck` shows their screens and history, the alert log (with what was raised meanwhile) and the costs |
-| `Ctrl-] x` | that pane's program is hung up, and killed if it is still there 2 s later |
+| `Alt+Q`, or the terminal window closes | go on. The next `stalldeck` shows their screens and history, the alert log (with what was raised meanwhile) and the costs |
+| `Alt+W` | that pane's program is hung up, and killed if it is still there 2 s later |
 | `stalldeck kill-server`, or `SIGTERM` to the daemon | the same, for every pane |
 | the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. A pane's program that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it. `stalldeck --last --resume` opens the panes again |
 | reboot | everything ends; `stalldeck --last` opens new programs in the same directories |
@@ -118,7 +128,7 @@ alert log end with it.
 
 **A shell's background jobs can outlive their pane, `kill-server` and a daemon that dies, and
 nothing lists them.** What is ended is the pane's program and its process group. Tried with
-bash 5.2 in a shell pane, both for `Ctrl-] x` and for `kill-server`: a plain `sleep &` ended,
+bash 5.2 in a shell pane, both for `Alt+W` and for `kill-server`: a plain `sleep &` ended,
 one started with `nohup` or followed by `disown` went on. A closed tmux 3.5a pane left the
 same two. One started with `setsid` also outlived `kill-server`, and a `nohup`'d one a
 `kill -9` of the daemon. The terminal closes with the pane: what such a job prints after that fails,
@@ -158,10 +168,10 @@ stalldeck -l work shell:~/logs      # the layout, plus one more pane
 
 `-l` and `--last` are refused while the daemon has panes. Without `--resume` every agent starts
 a new session; with it, `claude --resume <id>`, `codex resume <id>` or
-`gemini --resume latest`; `agy` and `opencode` have no id to keep, so `R` on their pane runs
+`gemini --resume latest`; `agy` and `opencode` have no id to keep, so `Alt+Shift+R` on their pane runs
 `--continue` and `-l` starts them fresh. A pane whose directory is gone is skipped with an entry in the alert
 log, **and `last` is then written without it**, session id included; a layout saved with `w`
-is not rewritten. For the same reason `Ctrl-]` `r` is refused when the pane's directory no
+is not rewritten. For the same reason `Alt+R` is refused when the pane's directory no
 longer exists.
 
 ## Flags
@@ -308,8 +318,8 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 ```
 
 starts the deck on three stand-in agents and a shell, in a throwaway home with a daemon of its
-own. Press `Ctrl-]` then `2` and wait a few seconds: the first agent asks for a permission and
-its card turns amber. `Ctrl-]` `q` leaves and ends the demo's daemon. It builds with
+own. Press `Alt+↓` and wait a few seconds: the first agent asks for a permission and
+its card turns amber. `Alt+Q` leaves and ends the demo's daemon. It builds with
 `cargo build --release` and runs `target/release/stalldeck`, so leave `CARGO_TARGET_DIR` unset.
 
 ## Roadmap

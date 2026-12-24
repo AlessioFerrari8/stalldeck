@@ -403,12 +403,13 @@ the mouse handler calls the same code to find what was clicked.
   placeholder mark and get the same widths `render` draws with; that is how a click finds its
   tab. With no pane the header says `0 panes`. While alerts are unread it shows `! N` in
   amber, before the rest of its right end; opening the log clears it.
-- **The footer** starts with the mode as a label (`NORMAL`, `PREFIX` in amber, `SCROLL` in
-  green, `ZOOM` in the focused agent's colour, `EXITED` in red with the restart keys while
-  the focused program has ended) and lists the keys of that mode as chips. Each
-  hint carries a priority; `fit_hints` drops the lowest (the rightmost first) until the rest
-  fit, keeping their order. An alert or error replaces the row for eight seconds as an amber
-  bar, with a `Ctrl-] ␣ jump` chip while some pane waits; in the prefix and scroll modes the
+- **The footer** lists the chords as chips, with no label; `ZOOM` in the focused agent's colour or
+  `EXITED` in red (with the restart chords) comes first when that holds. A left click on one does it
+  (`footer_key`). After the prefix and while scrolling it starts with `PREFIX` in amber or `SCROLL`
+  in green and lists the keys of that mode. Each hint carries a priority; `fit_hints` drops the
+  lowest (the rightmost first) until the rest fit, keeping their order. An alert or error replaces
+  the row for eight seconds as an amber
+  bar, with a `Alt+J jump` chip while some pane waits; in the prefix and scroll modes the
   keys win over the alert.
 - **Cards** have a column of padding inside each side. An agent's card is seven rows (a border
   around five lines: status, project, doing now, context gauge, cost and sparkline; the model
@@ -448,7 +449,8 @@ the mouse handler calls the same code to find what was clicked.
 - **agy and opencode** have no `Agent`: none of their files is read, so they have no session,
   gauge, cost, limits or ledger row, and their card is a shell's. `PaneState::busy` says
   `working` until `pty::BUSY_FOR` after the last output (`Hub::quiet_due` wakes the keeper for
-  the change), and `Hub::hear_rings` turns their bell into an alert.
+  the change), and `Hub::hear_rings` turns their bell into an alert, at most one per pane in ten
+seconds.
 - **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
   input side (fresh input plus cache reads and writes) of the latest billed message. Total
   tokens cannot give this, because they keep growing after the context is compacted. For
@@ -600,6 +602,10 @@ open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close
 `Inspect` when there is a pane. In `Normal` every key goes to the focused pane, except
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
+
+A few commands also are one chord (`app::chord`), which in `Normal` and `Prefix` is handled before
+the key is looked at: `Alt` with `n`, `↑`, `↓`, `w`, `z`, `j`, `r`, `⇧R`, `s`, `h`, `q` or a digit.
+Every other key, Ctrl with Alt included, still reaches the program, and a dialog keeps them all.
 
 A command that changes the panes (new, restart, load, close) is a request, and the answer takes
 a moment. What is typed meanwhile is held, and goes to the panes as they are after it: a key

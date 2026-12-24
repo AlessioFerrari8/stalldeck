@@ -58,6 +58,8 @@ pub const LOG_CAP: usize = 100;
 pub const RECENT_MAX: usize = 8;
 /// A pane's screen is scanned for limit messages at most this often (spec §6.5.7).
 const SCAN_EVERY: Duration = Duration::from_secs(1);
+/// How long after the alert of a ring another ring of the same pane says nothing.
+const RING_EVERY: Duration = Duration::from_secs(10);
 /// The history rows a scan reads besides the screen.
 const SCAN_ROWS: usize = 200;
 /// The screen readings kept per agent kind.
@@ -392,6 +394,8 @@ pub struct Hub {
     /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
     /// the reset passes, at most `SEEN_CAP`: a message still on screen read again later.
     seen: HashMap<u64, Vec<(Agent, Window, DateTime<Utc>)>>,
+    /// The panes whose ring was an alert less than `RING_EVERY` ago, and when.
+    rung: HashMap<u64, Instant>,
     /// How many times a pane's text was scanned.
     #[cfg(test)]
     scans_done: usize,
@@ -444,6 +448,7 @@ impl Hub {
             screen: Vec::new(),
             scans: HashMap::new(),
             seen: HashMap::new(),
+            rung: HashMap::new(),
             #[cfg(test)]
             scans_done: 0,
             #[cfg(test)]
@@ -941,18 +946,23 @@ impl Hub {
 
     /// Raises an alert, with its bell, for each agent without data that has rung its own since the last call:
     /// it has no other way to say that it waits.
-    pub fn hear_rings(&mut self) {
+    /// One that keeps ringing adds no more than an alert in `RING_EVERY`.
+    pub fn hear_rings(&mut self, now: Instant) {
+        self.rung
+            .retain(|_, at| now.saturating_duration_since(*at) < RING_EVERY);
         let rang: Vec<(u64, String)> = self
             .panes
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.kind.judged_by_output() && p.take_ring())
+            // The ring is taken also when it is too soon, or it would be an alert later.
+            .filter(|(_, p)| p.kind.judged_by_output() && p.take_ring() && !self.rung.contains_key(&p.id))
             .map(|(i, p)| {
                 let name = p.name.clone().unwrap_or_else(|| project_name(&p.cwd));
                 (p.id, format!("{} {} · {name}", i + 1, p.kind.label()))
             })
             .collect();
         for (pane, title) in rang {
+            self.rung.insert(pane, now);
             self.alert(Some(pane), LogLevel::Warn, title, "rang the bell".into());
             self.events.push(HubEvent::Bell);
         }
@@ -2905,7 +2915,7 @@ mod tests {
             return;
         };
         wait_until("the bell to be heard", || {
-            h.hear_rings();
+            h.hear_rings(Instant::now());
             !h.log.is_empty()
         });
         let entry = h.log.back().unwrap();
@@ -2915,9 +2925,34 @@ mod tests {
         );
         assert!(entry.title.starts_with("1 agy"), "{}", entry.title);
         assert!(h.take_events().contains(&HubEvent::Bell));
-        h.hear_rings();
+        h.hear_rings(Instant::now());
         assert_eq!(h.log.len(), 1, "once");
         assert!(h.limits_view(Utc::now()).agents.is_empty(), "no row in the dock");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_pane_that_rings_again_within_ten_seconds_adds_no_alert() {
+        let mut h = hub();
+        let script = "printf '\\a'; read x; printf '\\asecond'; read x; printf '\\athird'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Opencode, script) else {
+            return;
+        };
+        let t0 = Instant::now();
+        wait_until("the bell to be heard", || {
+            h.hear_rings(t0);
+            !h.log.is_empty()
+        });
+        h.take_events();
+        h.panes[i].write(b"\r");
+        shows(&h, i, "second");
+        h.hear_rings(t0 + Duration::from_secs(9));
+        assert_eq!(h.log.len(), 1, "too soon");
+        assert!(!h.take_events().contains(&HubEvent::Bell));
+        h.panes[i].write(b"\r");
+        shows(&h, i, "third");
+        h.hear_rings(t0 + Duration::from_secs(10));
+        assert_eq!(h.log.len(), 2);
         stop(&mut h);
     }
 

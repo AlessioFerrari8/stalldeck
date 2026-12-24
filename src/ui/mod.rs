@@ -11,6 +11,7 @@ use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
 use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -606,27 +607,33 @@ const HINTS_PREFIX: &[Hint] = &[
     ("?", "help", 9),
     ("q", "detach", 7),
 ];
-const HINTS_NORMAL: &[Hint] = &[("n", "new", 9), ("␣", "waiting", 7), ("?", "help", 9)];
-/// Normal mode while the focused pane's program has ended: what can be done with it.
+/// The chords, which need no prefix. A click on one does it.
+const HINTS_NORMAL: &[Hint] = &[
+    ("Alt+N", "new", 8),
+    ("Alt+↑↓", "switch", 6),
+    ("Alt+W", "close", 5),
+    ("Alt+Z", "zoom", 4),
+    ("Alt+H", "help", 9),
+    ("Alt+Q", "quit", 7),
+];
+/// The same while the focused pane's program has ended: what can be done with it comes first.
 const HINTS_EXITED: &[Hint] = &[
-    ("r", "restart", 9),
-    ("R", "resume", 8),
-    ("x", "close", 8),
-    ("n", "new", 6),
-    ("?", "help", 7),
+    ("Alt+R", "restart", 9),
+    ("Alt+⇧R", "resume", 8),
+    ("Alt+W", "close", 8),
+    ("Alt+N", "new", 6),
+    ("Alt+↑↓", "switch", 5),
+    ("Alt+H", "help", 7),
+    ("Alt+Q", "quit", 4),
 ];
 /// The same for a shell, which has no session to resume.
 const HINTS_EXITED_SHELL: &[Hint] = &[
-    ("r", "restart", 9),
-    ("x", "close", 8),
-    ("n", "new", 6),
-    ("?", "help", 7),
-];
-const HINTS_ZOOM: &[Hint] = &[
-    ("n", "new", 9),
-    ("⏎", "tile again", 8),
-    ("␣", "waiting", 7),
-    ("?", "help", 9),
+    ("Alt+R", "restart", 9),
+    ("Alt+W", "close", 8),
+    ("Alt+N", "new", 6),
+    ("Alt+↑↓", "switch", 5),
+    ("Alt+H", "help", 7),
+    ("Alt+Q", "quit", 4),
 ];
 const HINTS_SCROLL: &[Hint] = &[
     ("↑↓", "line", 9),
@@ -718,7 +725,6 @@ fn hint_spans(h: &[&Hint]) -> Vec<Span<'static>> {
 
 fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
-    let p = deck.prefix.label();
     let width = area.width as usize;
     if let Some(why) = &deck.lost {
         let style = theme::label(t.bad);
@@ -731,12 +737,12 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let in_command = matches!(deck.mode, Mode::Prefix | Mode::Scroll);
     if let Some(text) = deck.current_flash().filter(|_| !in_command) {
         let style = theme::label(t.warn);
-        let chip = (!deck.remote.waiting().is_empty()).then(|| format!("{p} ␣"));
-        let chip_w = chip.as_ref().map_or(0, |c| cells(c) + 2 + cells(" jump "));
+        let chip = (!deck.remote.waiting().is_empty()).then_some("Alt+J");
+        let chip_w = chip.map_or(0, |c| cells(c) + 2 + cells(" jump "));
         let room = width.saturating_sub(chip_w + 4);
         let mut spans = vec![Span::styled(format!(" ▲ {} ", clip(text, room)), style)];
         if let Some(c) = chip {
-            spans.push(overlay::key(&c));
+            spans.push(overlay::key(c));
             spans.push(Span::styled(" jump ", style));
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
@@ -749,29 +755,81 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
-    let (label, label_style, hints): (&str, Style, &[Hint]) = match deck.mode {
-        Mode::Prefix => (" PREFIX ", theme::label(t.warn), HINTS_PREFIX),
-        Mode::Scroll => (" SCROLL ", theme::label(t.good), HINTS_SCROLL),
-        _ if deck.zoom && deck.grid => {
-            let accent = deck.focused_pane().map_or(t.brand, |p| theme::accent(p.kind));
-            (" ZOOM ", theme::label(accent), HINTS_ZOOM)
-        }
-        _ if deck.focused_pane().is_some_and(|p| p.exited) => {
-            let shell = deck.focused_pane().is_some_and(|p| p.kind == Kind::Shell);
-            let hints = if shell { HINTS_EXITED_SHELL } else { HINTS_EXITED };
-            (" EXITED ", theme::label(t.bad), hints)
-        }
-        _ => (" NORMAL ", theme::faint().bg(t.surface), HINTS_NORMAL),
-    };
-    let mut spans = vec![Span::styled(label, label_style), Span::raw(" ")];
-    if !in_command {
-        // Outside a command the keys only work after the prefix.
-        spans.push(overlay::key(&p));
-        spans.push(Span::styled(" then  ", theme::faint()));
+    let (label, hints) = chord_row(deck, width).unwrap_or_else(|| {
+        let (label, hints) = match deck.mode {
+            Mode::Prefix => ((" PREFIX ", theme::label(t.warn)), HINTS_PREFIX),
+            _ => ((" SCROLL ", theme::label(t.good)), HINTS_SCROLL),
+        };
+        let room = width.saturating_sub(label_width(Some(label)));
+        (Some(label), fit_hints(hints, room))
+    });
+    let mut spans = Vec::new();
+    if let Some((label, style)) = label {
+        spans.extend([Span::styled(label, style), Span::raw(" ")]);
     }
-    let used = spans_width(&spans);
-    spans.extend(hint_spans(&fit_hints(hints, width.saturating_sub(used))));
+    spans.extend(hint_spans(&hints));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// What the footer says first about the mode, and in which colour.
+type Label = (&'static str, Style);
+
+/// Cells `label` and the space after it take.
+fn label_width(label: Option<Label>) -> usize {
+    label.map_or(0, |(text, _)| cells(text) + 1)
+}
+
+/// The footer while no command, dialog, alert or lost daemon has the row: the label of what is special about
+/// the focused pane, and the chords, as many as fit in `width` cells.
+fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static Hint>)> {
+    if deck.lost.is_some() || deck.mode != Mode::Normal || deck.current_flash().is_some() {
+        return None;
+    }
+    let t = theme::t();
+    let (label, hints) = if deck.zoom && deck.grid {
+        let accent = deck.focused_pane().map_or(t.brand, |p| theme::accent(p.kind));
+        (Some((" ZOOM ", theme::label(accent))), HINTS_NORMAL)
+    } else if let Some(pane) = deck.focused_pane().filter(|p| p.exited) {
+        let hints = if pane.kind == Kind::Shell {
+            HINTS_EXITED_SHELL
+        } else {
+            HINTS_EXITED
+        };
+        (Some((" EXITED ", theme::label(t.bad))), hints)
+    } else {
+        (None, HINTS_NORMAL)
+    };
+    Some((label, fit_hints(hints, width.saturating_sub(label_width(label)))))
+}
+
+/// The chord that a left click at column `x` of a footer `width` cells wide stands for.
+pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
+    let (label, hints) = chord_row(deck, width.into())?;
+    let (x, mut at) = (usize::from(x), label_width(label));
+    for hint in hints {
+        // Without the three spaces before the next.
+        if (at..at + hint_width(hint) - 3).contains(&x) {
+            return Some(clicked(hint.0, x - at));
+        }
+        at += hint_width(hint);
+    }
+    None
+}
+
+/// The chord that `chip` names, clicked `column` cells into it. The two arrows share a hint: a click on `↑`
+/// goes back, anywhere else on it goes on.
+fn clicked(chip: &str, column: usize) -> KeyEvent {
+    let (code, shift) = match chip {
+        // After the space the chip starts with and `Alt+`.
+        "Alt+↑↓" if column == 5 => (KeyCode::Up, KeyModifiers::NONE),
+        "Alt+↑↓" => (KeyCode::Down, KeyModifiers::NONE),
+        "Alt+⇧R" => (KeyCode::Char('R'), KeyModifiers::SHIFT),
+        _ => {
+            let c = chip.chars().next_back().map_or(' ', |c| c.to_ascii_lowercase());
+            (KeyCode::Char(c), KeyModifiers::NONE)
+        }
+    };
+    KeyEvent::new(code, KeyModifiers::ALT | shift)
 }
 
 /// A sidebar card: rounded, with a column of space inside each side.
@@ -908,16 +966,64 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_lists_the_chords_and_the_least_needed_go_first() {
+        let deck = Deck::new(crate::app::Prefix(']'), "/tmp".into());
+        let wide = footer_text(&deck, 120);
+        let words: Vec<_> = wide.split_whitespace().collect();
+        assert_eq!(
+            words.join(" "),
+            "Alt+N new Alt+↑↓ switch Alt+W close Alt+Z zoom Alt+H help Alt+Q quit"
+        );
+        let narrow = footer_text(&deck, 50);
+        assert!(
+            narrow.contains("Alt+N") && narrow.contains("Alt+H") && narrow.contains("Alt+Q"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("zoom") && !narrow.contains("close"), "{narrow}");
+    }
+
+    /// Where `needle` is drawn in the footer of `deck`.
+    fn column(deck: &Deck, needle: &str) -> u16 {
+        let text = footer_text(deck, 120);
+        let at = text.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {text}"));
+        text[..at].chars().count() as u16
+    }
+
+    #[test]
+    fn a_column_of_a_footer_hint_stands_for_its_chord() {
+        let mut deck = Deck::new(crate::app::Prefix(']'), "/tmp".into());
+        let key = |deck: &Deck, x| footer_key(deck, 120, x).map(|k| (k.code, k.modifiers));
+        let alt = |c| Some((KeyCode::Char(c), KeyModifiers::ALT));
+        for (needle, c) in [
+            ("new", 'n'),
+            ("Alt+W", 'w'),
+            ("zoom", 'z'),
+            ("help", 'h'),
+            ("Alt+Q", 'q'),
+        ] {
+            assert_eq!(key(&deck, column(&deck, needle)), alt(c), "{needle}");
+        }
+        let arrows = column(&deck, "↑↓");
+        assert_eq!(key(&deck, arrows), Some((KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(key(&deck, arrows + 1), Some((KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!(
+            key(&deck, column(&deck, "switch")),
+            Some((KeyCode::Down, KeyModifiers::ALT))
+        );
+        assert_eq!(key(&deck, column(&deck, "Alt+↑") - 3), None, "between two hints");
+        assert_eq!(key(&deck, 119), None);
+        deck.mode = Mode::Help;
+        assert_eq!(key(&deck, 2), None, "a dialog's footer");
+    }
+
+    #[test]
     fn a_dialog_puts_its_own_keys_in_the_footer() {
         let mut deck = Deck::new(crate::app::Prefix(']'), "/tmp".into());
-        assert!(footer_text(&deck, 80).contains("NORMAL"));
+        assert!(footer_text(&deck, 80).contains("Alt+N"));
         deck.mode = Mode::Log { sel: 0 };
         let log = footer_text(&deck, 80);
         assert!(log.contains("LOG") && log.contains("go to pane"), "{log}");
-        assert!(
-            !log.contains("NORMAL") && !log.contains("then"),
-            "no prefix keys: {log}"
-        );
+        assert!(!log.contains("Alt+") && !log.contains("then"), "no prefix keys: {log}");
         deck.mode = Mode::Rename { input: String::new() };
         assert!(footer_text(&deck, 80).contains("RENAME"));
         for mode in [Mode::Normal, Mode::Prefix, Mode::Scroll] {

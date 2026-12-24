@@ -172,6 +172,23 @@ fn is_detach(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('d' | 'q'))
 }
 
+/// What the chord `key` does, as the key that follows the prefix for it. These are all the deck takes from the
+/// pane's program, which gets every other key: Ctrl with Alt too, which is how AltGr can arrive.
+fn chord(key: &KeyEvent) -> Option<KeyCode> {
+    let alt = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::ALT => Some(key.code),
+        KeyCode::Char(c) if alt => match c {
+            'n' | 'z' | 'r' | 'R' | 's' | 'q' | '1'..='9' => Some(key.code),
+            'w' => Some(KeyCode::Char('x')),
+            'j' => Some(KeyCode::Char(' ')),
+            'h' => Some(KeyCode::Char('?')),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]) before the user is
 /// told so.
 const HOLD_QUIETLY: Duration = Duration::from_secs(2);
@@ -422,19 +439,19 @@ impl Deck {
 
     /// Keeps `typed` until the panes have changed. Only leaving does not wait for that.
     fn hold(&mut self, typed: Typed) -> Action {
-        let leaves = matches!(typed, Typed::Key(key) if self.held_prefix() && is_detach(&key));
-        if leaves {
-            // The prefix was part of leaving, and is not typing that is lost.
-            self.held.pop();
+        let prefixed = self.held_prefix();
+        let leaves = |key: &KeyEvent| chord(key) == Some(KeyCode::Char('q')) || prefixed && is_detach(key);
+        if matches!(&typed, Typed::Key(key) if leaves(key)) {
+            // A prefix that waits was part of leaving, and is not typing that is lost.
+            if prefixed {
+                self.held.pop();
+            }
             return Action::Detach;
         }
         self.held.push(typed);
         let late = |(asked, at): &(Asked, Instant)| asked.holds_input() && at.elapsed() >= HOLD_QUIETLY;
         if self.asked.values().any(late) {
-            let prefix = self.prefix.label();
-            self.flash(format!(
-                "what you type waits until the daemon answers · {prefix} q leaves"
-            ));
+            self.flash("what you type waits until the daemon answers · Alt+Q leaves");
         }
         Action::None
     }
@@ -730,7 +747,7 @@ impl Deck {
             return;
         };
         if !pane.exited {
-            self.flash(format!("still running · {} x closes it", self.prefix.label()));
+            self.flash("still running · Alt+W closes it");
             return;
         }
         let req = Request::Restart {
@@ -828,6 +845,13 @@ impl Deck {
         }
         if self.holds_input() {
             return self.hold(Typed::Key(key));
+        }
+        // A chord acts where the prefix would, and after it: not where a dialog takes the keys.
+        if matches!(self.mode, Mode::Normal | Mode::Prefix)
+            && let Some(command) = chord(&key)
+        {
+            self.mode = Mode::Normal;
+            return self.on_chord(command);
         }
         match self.mode.clone() {
             Mode::Normal => {
@@ -1080,6 +1104,15 @@ impl Deck {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('!') => self.mode = Mode::Normal,
             _ => {}
         }
+    }
+
+    fn on_chord(&mut self, command: KeyCode) -> Action {
+        // One pane or all: from a pane zoomed out of the grid, `z` is for all of them again.
+        if command == KeyCode::Char('z') && self.zoom {
+            self.zoom = false;
+            return Action::None;
+        }
+        self.on_command(KeyEvent::new(command, KeyModifiers::NONE))
     }
 
     fn on_command(&mut self, key: KeyEvent) -> Action {
@@ -2056,6 +2089,108 @@ mod tests {
             ledger: vec![],
             levels: vec![],
         })
+    }
+
+    fn alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    fn alt_key(c: char) -> KeyEvent {
+        alt(KeyCode::Char(c))
+    }
+
+    #[test]
+    fn each_chord_does_what_its_command_does() {
+        let mut d = deck_with(&[1, 2, 3]);
+        d.on_key(alt(KeyCode::Down));
+        assert_eq!(d.focus, 1);
+        d.on_key(alt(KeyCode::Up));
+        assert_eq!(d.focus, 0);
+        d.on_key(alt_key('3'));
+        assert_eq!(d.focus, 2);
+        d.hears(needs_you(2));
+        d.on_key(alt_key('j'));
+        assert_eq!(d.focus, 1);
+        d.on_key(alt_key('s'));
+        assert!(!d.sidebar);
+        d.on_key(alt_key('z'));
+        assert!(d.grid);
+        d.on_key(alt_key('z'));
+        assert!(!d.grid);
+        d.on_key(alt_key('n'));
+        assert_eq!(d.mode, Mode::NewKind);
+        d.mode = Mode::Normal;
+        d.on_key(alt_key('h'));
+        assert_eq!(d.mode, Mode::Help);
+        d.mode = Mode::Normal;
+        assert!(d.take_outgoing().is_empty(), "none of them reaches the program");
+        assert_eq!(d.on_key(alt_key('q')), Action::Detach);
+        d.on_key(alt_key('w'));
+        assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Close { pane: 2 });
+    }
+
+    #[test]
+    fn alt_z_shows_all_panes_again_from_a_zoomed_one() {
+        let mut d = deck_with(&[1, 2]);
+        (d.grid, d.zoom) = (true, true);
+        d.on_key(alt_key('z'));
+        assert_eq!((d.grid, d.zoom), (true, false));
+    }
+
+    #[test]
+    fn alt_r_restarts_and_alt_shift_r_resumes() {
+        for (c, resume) in [('r', false), ('R', true)] {
+            let mut d = deck_with_an_exited_pane();
+            let mods = if resume {
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::ALT
+            };
+            d.on_key(KeyEvent::new(KeyCode::Char(c), mods));
+            assert!(matches!(d.request().1, Request::Restart { resume: r, .. } if r == resume));
+        }
+    }
+
+    #[test]
+    fn every_other_alt_chord_reaches_the_program() {
+        let mut d = deck_with(&[1]);
+        let mut typed: Vec<KeyEvent> = "bfdptomNW0".chars().map(alt_key).collect();
+        typed.extend([KeyCode::Enter, KeyCode::Left, KeyCode::Right, KeyCode::Backspace].map(alt));
+        // AltGr comes as Ctrl with Alt, and a modified arrow is another key.
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        typed.push(KeyEvent::new(KeyCode::Char('n'), ctrl_alt));
+        typed.push(KeyEvent::new(KeyCode::Up, ctrl_alt));
+        typed.push(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT | KeyModifiers::ALT));
+        for key in typed {
+            d.on_key(key);
+            let sent = d.take_outgoing();
+            assert!(
+                matches!(sent.as_slice(), [ClientMsg::Key { pane: 1, .. }]),
+                "{key:?}: {sent:?}"
+            );
+        }
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_dialog_that_takes_text_keeps_the_chords() {
+        let mut d = deck_with(&[1]);
+        d.mode = Mode::Rename { input: String::new() };
+        assert_eq!(d.on_key(alt_key('q')), Action::None);
+        assert!(matches!(d.mode, Mode::Rename { .. }));
+        // After the prefix they are the commands they always are.
+        d.mode = Mode::Prefix;
+        d.on_key(alt_key('n'));
+        assert_eq!(d.mode, Mode::NewKind);
+    }
+
+    #[test]
+    fn alt_q_does_not_wait_for_a_pane() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        types(&mut d, "a");
+        assert_eq!(d.on_key(alt_key('q')), Action::Detach);
+        assert!(d.holds_typing(), "what was typed is known to be lost");
     }
 
     #[test]

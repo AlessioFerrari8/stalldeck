@@ -214,7 +214,7 @@ fn a_deck_does_not_attach_to_the_daemon_whose_pane_it_is_in() {
             rows = now.to_vec();
             now.iter().any(|row| row.ends_with(&format!("done{n}")))
         });
-        for part in ["a pane of the running deck", "Ctrl-]", "--socket", "STALLDECK_PANE_OF"] {
+        for part in ["a pane of the running deck", "Alt+H", "--socket", "STALLDECK_PANE_OF"] {
             assert!(
                 rows.iter().any(|row| row.contains(part)),
                 "`{args}` says {part}: {rows:?}"
@@ -247,7 +247,7 @@ fn a_deck_with_another_daemon_starts_in_a_pane() {
             home.display()
         ),
     );
-    client.picture_until(pane, "the deck", |rows| rows.iter().any(|row| row.contains("NORMAL")));
+    client.picture_until(pane, "the deck", |rows| rows.iter().any(|row| row.contains("Alt+Q")));
     // Its panes are told of their own daemon, and by a path that is good in every folder.
     let mut inner = Client::over(stalldeck::transport::Conn::connect(&other).unwrap());
     let echo = ["-c", "cd /; echo \"$STALLDECK_PANE_OF\"; ls -d \"$STALLDECK_PANE_OF\""];
