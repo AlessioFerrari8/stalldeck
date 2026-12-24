@@ -644,6 +644,27 @@ fn a_daemon_that_does_not_come_up_is_an_error() {
     assert!(started.started);
 }
 
+/// Nobody reads the log of a daemon that works, so its absence would be found out when it is needed.
+#[cfg(unix)]
+#[test]
+fn a_daemon_without_a_log_says_so() {
+    let scene = Scene::new("d-no-log");
+    let (dir, theirs) = (scene.path("state/stalldeck"), scene.path("theirs"));
+    std::fs::create_dir(&theirs).unwrap();
+    std::os::unix::fs::symlink(&theirs, &dir).unwrap();
+    let _daemon = scene.start(&[]);
+    let alerts = scene.attach().until("the alerts", |msg| match msg {
+        DaemonMsg::Attached { log, .. } => Some(log.clone()),
+        _ => None,
+    });
+    let [alert] = &alerts[..] else { panic!("{alerts:?}") };
+    assert_eq!(alert.title, "no daemon.log");
+    assert!(
+        alert.body.contains(&format!("{}: it is a symlink", dir.display())),
+        "{alert:?}"
+    );
+}
+
 #[test]
 fn the_daemon_log_is_private_and_holds_no_pane_bytes() {
     let scene = Scene::new("d-log");

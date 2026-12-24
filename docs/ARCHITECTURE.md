@@ -241,8 +241,10 @@ ended nor listed.
 
 ### Private state and environment
 
-The state directory is created `0700`; `daemon.log`, `panes.json`, `last`, layouts and the
-tap's files are written `0600` through `platform::write_private` or `create_private_file`
+The state directory is created `0700`, and one of the user's own that others could enter is closed
+to them when a daemon starts (`platform::close_own_dir`). Where it cannot be used, a symlink or
+another user's, there is no `daemon.log`, and an alert says why. `daemon.log`, `panes.json`,
+`last`, layouts and the tap's files are written `0600` through `platform::write_private` or `create_private_file`
 (no symlink following, temporary file, rename). `daemon.log` records ids, kinds, error kinds and
 times, never a pane's bytes; the panic hook logs the thread and the place in the source, not the
 message, which can hold pane text.

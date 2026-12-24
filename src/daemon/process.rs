@@ -18,7 +18,7 @@
 use super::log::{Event, Log};
 use super::report::Report;
 use super::{Config, Daemon, Deadlines};
-use crate::hub::Hub;
+use crate::hub::{Hub, LogLevel};
 use crate::kept;
 use crate::layout;
 use crate::limits::launch::TapSetup;
@@ -133,7 +133,7 @@ fn serve(flags: &Flags, log: &Arc<Log>) -> Result<()> {
         }
     })
     .context("cannot wait for signals")?;
-    let daemon = Arc::new(Daemon::start(config(flags, &place, reports))?);
+    let daemon = Arc::new(Daemon::start(config(flags, &place, log.refused(), reports))?);
     let _ = running.send(daemon.clone());
     log.note(Event::Started);
     // What the log makes of a panic can be seen only with a real one.
@@ -191,7 +191,8 @@ fn home_read(flags: &Flags, env: platform::Env) -> Option<PathBuf> {
     })
 }
 
-fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
+/// `no_log` says why there is no log, when that is to be told.
+fn config(flags: &Flags, place: &Place, no_log: Option<String>, reports: Sender<Report>) -> Config {
     let wake = Arc::new(Wake::default());
     let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
     let mut hub = Hub::new(stats::start(stats_options(flags, &tap), wake.clone()), wake);
@@ -207,6 +208,10 @@ fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
     hub.socket = std::path::absolute(place.socket()).ok();
     for note in notes {
         hub.limits_note(note);
+    }
+    if let Some(why) = no_log {
+        let body = format!("{why}; the daemon keeps none until it is started again with a directory of yours there");
+        hub.alert(None, LogLevel::Warn, "no daemon.log".into(), body);
     }
     Config {
         socket: place.socket().to_path_buf(),

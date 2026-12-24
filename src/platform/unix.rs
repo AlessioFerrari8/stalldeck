@@ -158,6 +158,22 @@ pub fn create_private_dirs(path: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// Closes the directory at `path` to everybody else (`0700`), when there is one and it is this user's own. A
+/// symlink is not followed. What it could not do, [`is_private_dir`] will find.
+pub fn close_own_dir(path: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // By a handle, so that what is looked at is what is changed.
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path);
+    if let Ok(dir) = dir
+        && dir.metadata().is_ok_and(|meta| meta.uid() == my_euid())
+    {
+        let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// The checks of [`ensure_private_dir`], without creating anything: `NotFound` when nothing is there.
 pub fn is_private_dir(path: &Path) -> io::Result<()> {
     check_private_dir(path, my_euid())

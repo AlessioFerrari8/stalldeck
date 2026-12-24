@@ -89,6 +89,8 @@ pub struct Log(Mutex<Inner>);
 struct Inner {
     /// `None` when there is no place for it.
     path: Option<PathBuf>,
+    /// Why there is none.
+    refused: Option<String>,
     file: Option<File>,
     /// What has a line already, by [`Event::kind`].
     told: HashMap<Event, Told>,
@@ -104,14 +106,21 @@ struct Told {
 }
 
 impl Log {
-    /// The log in the state directory `dir`, which is made private when it is absent.
+    /// The log in the state directory `dir`, which is made when it is absent, and made private.
     pub fn open(dir: Option<&Path>) -> Log {
-        let path = dir.filter(|dir| make_state_dir(dir).is_ok()).map(|dir| dir.join(FILE));
+        let made = dir.map(make_state_dir).transpose();
+        let path = dir.filter(|_| made.is_ok()).map(|dir| dir.join(FILE));
         Log(Mutex::new(Inner {
             path,
+            refused: made.err().map(|e| e.to_string()),
             file: None,
             told: HashMap::new(),
         }))
+    }
+
+    /// What is wrong with the directory it was given, when there is no log for that.
+    pub fn refused(&self) -> Option<String> {
+        lock(&self.0).refused.clone()
     }
 
     /// Writes `event` down, or counts it when one of its kind was just written.
@@ -147,6 +156,8 @@ fn make_state_dir(dir: &Path) -> io::Result<()> {
     if let Some(above) = dir.parent() {
         std::fs::create_dir_all(above)?;
     }
+    // Made by hand or out of a backup it may be open, and without a log nobody would ever learn why.
+    platform::close_own_dir(dir);
     platform::ensure_private_dir(dir)
 }
 
@@ -230,7 +241,7 @@ fn fits(file: Option<&File>, line: &[u8]) -> bool {
 mod tests {
     use super::super::report::Why;
     use super::*;
-    use crate::platform::testing::{TempDir, mode_of, set_mode};
+    use crate::platform::testing::{TempDir, mode_of, set_mode, symlink};
     use std::sync::mpsc::channel;
 
     fn dropped(client: u64, why: Why) -> Event {
@@ -273,17 +284,51 @@ mod tests {
         for dir in [file.clone(), file.join("state")] {
             Log::open(Some(&dir)).note(Event::Started);
         }
-        // One that others can read is not written to.
-        let open = base.path().join("open");
-        std::fs::create_dir(&open).unwrap();
-        set_mode(&open, 0o755).unwrap();
-        Log::open(Some(&open)).note(Event::Started);
-        assert!(mode_of(&open).is_none() || !open.join(FILE).exists());
         // It went away meanwhile.
         let gone = base.path().join("gone");
         let log = Log::open(Some(&gone));
         std::fs::remove_dir(&gone).unwrap();
         log.note(Event::Started);
+    }
+
+    /// Made by hand, by an older tool or out of a backup: what lies in it is as private as in a new one.
+    #[test]
+    fn a_state_directory_that_others_can_enter_is_closed_to_them() {
+        let base = TempDir::new("log-open");
+        for mode in [0o755, 0o750, 0o1777] {
+            let dir = base.path().join(format!("{mode:o}"));
+            std::fs::create_dir(&dir).unwrap();
+            set_mode(&dir, mode).unwrap();
+            Log::open(Some(&dir)).note(Event::Started);
+            assert_eq!(mode_of(&dir).unwrap_or(0o700), 0o700);
+            assert_eq!(lines(&dir), ["the daemon listens"], "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_log_without_a_place_says_why() {
+        assert_eq!(
+            Log::open(None).refused(),
+            None,
+            "there is no home, which is no fault of a directory"
+        );
+        let base = TempDir::new("log-link");
+        let [theirs, link] = ["theirs", "link"].map(|name| base.path().join(name));
+        std::fs::create_dir(&theirs).unwrap();
+        set_mode(&theirs, 0o755).unwrap();
+        assert_eq!(Log::open(Some(&base.path().join("new"))).refused(), None);
+        if symlink(&theirs, &link).is_err() {
+            return;
+        }
+        let log = Log::open(Some(&link));
+        log.note(Event::Started);
+        let refused = log.refused().expect("a symlink is not followed");
+        assert!(
+            refused.contains(&link.display().to_string()) && refused.contains("symlink"),
+            "{refused}"
+        );
+        assert_eq!(mode_of(&theirs).unwrap_or(0o755), 0o755, "it is left as it is");
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
     }
 
     #[test]
