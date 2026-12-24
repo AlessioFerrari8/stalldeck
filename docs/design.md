@@ -241,7 +241,9 @@ the short answer is the query itself, and a tty that echoes input raw (`stty -ec
 it answered without end. `src/reported.rs` keeps a record per id, 64 at most (the protocol's minimum), and shows one state of a
 pane: whoever is blocked, else whoever works, else the root record. The protocol's limits hold, and a report that
 breaks one is dropped whole. A new prompt (`OSC 133 ; A`) and the end of the program drop what was under way, a
-full reset drops all.
+full reset drops all. `done` and `error` stay until they are seen: in a shell pane they go with the next command
+(`OSC 133 ; C`), or with the next key typed once the finish has been looked at, so that an old result is not shown
+as the pane's state.
 
 A reported state beats every other source: the files of the session and the output. Two exceptions: a session that
 is idle by its program's word but has hit a limit by its files stays limited, which the protocol has no state for;

@@ -457,12 +457,13 @@ impl Emulator {
                 self.replies.push(format!("{}{end}", reported::ANSWER).into_bytes());
             }
             Found::Osc { code: 7501, body, .. } => self.records.report(&body),
-            // Of the marks a shell puts around its prompt and commands, `A` is where a prompt begins.
-            Found::Osc { code: 133, body, .. } => {
-                if body == b"A" || body.starts_with(b"A;") {
-                    self.records.at_prompt();
-                }
-            }
+            // Of the marks a shell puts around its prompt and commands, `A` is where a prompt begins and `C` where a
+            // command does.
+            Found::Osc { code: 133, body, .. } => match body.split(|&b| b == b';').next() {
+                Some(b"A") => self.records.at_prompt(),
+                Some(b"C") => self.records.forget_ended(),
+                _ => {}
+            },
             Found::Osc { code, body, .. } => {
                 if let Some(note) = self.notices.take(code, &body) {
                     self.news.add(News {
@@ -472,6 +473,17 @@ impl Emulator {
                 }
             }
         }
+        self.tell();
+    }
+
+    /// Takes what was done or had failed out of what the program says: it has been seen.
+    pub fn forget_ended(&mut self) {
+        self.records.forget_ended();
+        self.tell();
+    }
+
+    /// Makes news of what the records amount to, when that has changed.
+    fn tell(&mut self) {
         let told = self.records.told();
         if told != self.told {
             self.told.clone_from(&told);
@@ -1174,6 +1186,21 @@ mod tests {
 
     fn state(news: &News) -> Vec<Option<crate::reported::State>> {
         news.told.iter().map(|told| told.as_ref().map(|t| t.state)).collect()
+    }
+
+    #[test]
+    fn a_new_command_of_the_shell_ends_what_was_done_and_nothing_else() {
+        use crate::reported::State::{Done, Error, Working};
+        for (report, ended) in [("done", Done), ("error", Error)] {
+            let mut emu = Emulator::new(2, 10, 0);
+            emu.feed(format!("\x1b]7501;state={report}\x07\x1b]133;A\x07").as_bytes());
+            assert_eq!(state(&emu.take_news()), [Some(ended)], "the prompt after it keeps it");
+            emu.feed(b"\x1b]133;C\x07");
+            assert_eq!(state(&emu.take_news()), [None], "{report}");
+        }
+        let mut emu = Emulator::new(2, 10, 0);
+        emu.feed(b"\x1b]7501;state=working\x07\x1b]133;C;cmd=make\x07");
+        assert_eq!(state(&emu.take_news()), [Some(Working)]);
     }
 
     #[test]

@@ -849,6 +849,11 @@ impl Hub {
         let Some(pane) = self.panes.iter_mut().find(|p| p.id == id && !p.exited()) else {
             return false;
         };
+        // In a shell, the program that said it was done or had failed is gone or about to be left behind: once
+        // that has been seen, what is typed next ends it. An agent's pane still has the one that said it.
+        if pane.kind == Kind::Shell && !self.watches.get(&id).is_some_and(|w| w.finished().is_some()) {
+            pane.forget_ended();
+        }
         let bytes = encode(pane);
         pane.write(&bytes);
         true
@@ -3442,6 +3447,40 @@ mod tests {
         assert_eq!(h.reports(), [report]);
         h.looked_at(HashSet::from([id]));
         assert_eq!(h.reports(), [], "seen");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn what_a_shell_pane_says_is_over_goes_with_a_key_typed_after_it_was_seen() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=error\\007'; read a; echo one; read b; echo two; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        let hear = |h: &mut Hub| h.hear_programs(Instant::now(), Utc::now());
+        wait_until("it to fail", || {
+            hear(&mut h);
+            !h.log.is_empty()
+        });
+        // Nobody has seen it: a key that reaches the pane, from a script say, takes nothing away.
+        assert!(h.paste(id, "\r"));
+        shows(&h, i, "one");
+        hear(&mut h);
+        assert!(
+            matches!(&h.reports()[..], [r] if r.failed && r.status.is_some()),
+            "{:?}",
+            h.reports()
+        );
+        h.looked_at(HashSet::from([id]));
+        assert!(
+            h.reports().iter().all(|r| r.failed),
+            "looking alone only takes the mark"
+        );
+        assert!(h.paste(id, "\r"));
+        shows(&h, i, "two");
+        hear(&mut h);
+        assert_eq!(h.reports(), []);
         stop(&mut h);
     }
 

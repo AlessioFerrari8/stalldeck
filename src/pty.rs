@@ -217,6 +217,8 @@ struct Changes {
     rang: AtomicBool,
     /// What it has said of itself since that was last asked. Held only to add to it or to take it.
     news: Mutex<News>,
+    /// Set when what it has reported as over has been seen: the reader takes that out before what comes next.
+    forget: AtomicBool,
     /// The one all panes share.
     wake: Arc<Wake>,
     /// Those who watch this pane, each under a number of its own.
@@ -233,6 +235,7 @@ impl Changes {
             output_at: Mutex::default(),
             rang: AtomicBool::new(false),
             news: Mutex::default(),
+            forget: AtomicBool::new(false),
             wake,
             watchers: Mutex::default(),
             over: AtomicBool::new(false),
@@ -648,6 +651,12 @@ impl Pane {
         std::mem::take(&mut lock(&self.changes.news))
     }
 
+    /// Has what the program reported as done or failed dropped, with what it prints next: a key that is typed
+    /// is printed back, and a command that says nothing prints something.
+    pub fn forget_ended(&self) {
+        self.changes.forget.store(true, Ordering::Release);
+    }
+
     /// Whether the program has rung its bell since the last call.
     pub fn take_ring(&self) -> bool {
         self.changes.rang.swap(false, Ordering::AcqRel)
@@ -829,6 +838,10 @@ fn read_output(
                 screen.give_a_turn();
                 *lock(&changes.output_at) = Some(Instant::now());
                 screen.change(|emu| {
+                    // Before the chunk, which may report anew.
+                    if changes.forget.swap(false, Ordering::AcqRel) {
+                        emu.forget_ended();
+                    }
                     emu.feed(&chunk);
                     if emu.take_bell() {
                         changes.rang.store(true, Ordering::Release);

@@ -177,6 +177,12 @@ impl Records {
             .retain(|(_, told)| matches!(told.state, State::Done | State::Error));
     }
 
+    /// What was done or had failed is over too: another command has begun, or the user has seen it and gone on.
+    pub fn forget_ended(&mut self) {
+        self.records
+            .retain(|(_, told)| !matches!(told.state, State::Done | State::Error));
+    }
+
     /// A full reset of the terminal.
     pub fn clear(&mut self) {
         self.records.clear();
