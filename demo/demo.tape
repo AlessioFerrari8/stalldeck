@@ -19,7 +19,7 @@ Show
 # Three agents at work; the sidebar fills with context, cost and status.
 Sleep 4s
 
-# Look at "web" while "api" stops to ask for a permission: its card turns amber.
+# Look at "web" while "api" stops to ask for a permission: its entry turns amber.
 Ctrl+]
 Type "2"
 Sleep 8.5s

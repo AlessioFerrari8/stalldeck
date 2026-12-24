@@ -246,7 +246,7 @@ impl Scene {
     pub fn on_a_terminal(&self, cmd: CommandBuilder) -> OnTerminal {
         let deck = OnTerminal::start(cmd);
         // The last row, which a frame ends with: the focused pane may have ended by then.
-        wait_for("the first frame", || deck.shows("Alt+Q") || deck.shows("EXITED"));
+        wait_for("the first frame", || deck.shows("Alt+Q") || deck.shows("Exited"));
         deck
     }
 

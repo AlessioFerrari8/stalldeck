@@ -13,112 +13,79 @@ use crate::pty::Kind;
 use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::Paragraph;
 use std::time::Duration;
 
-pub const SIDEBAR_W: u16 = 32;
-/// Below this width the sidebar would crowd the panes out.
-const MIN_WIDTH_FOR_SIDEBAR: u16 = 84;
-/// Rows of an agent's card: a border around status, project, what it is doing, context and
-/// cost.
-const CARD_FULL: u16 = 7;
-/// Rows of the card of a pane without session data: a border around its state and where it runs.
-const CARD_SHELL: u16 = 4;
-/// Rows of any card when they do not all fit: a border around one line.
-const CARD_COMPACT: u16 = 3;
+/// Below this width the list would crowd the panes out.
+const MIN_WIDTH_FOR_LIST: u16 = 72;
+/// From this height on a rule sets the footer apart.
+const MIN_HEIGHT_FOR_RULE: u16 = 16;
+/// From this height on a pane has a blank row under its title, and the list one around its entries.
+const AIRY: u16 = 12;
 
-fn card_height(kind: Kind, compact: bool) -> u16 {
-    match (compact, kind) {
-        (true, _) => CARD_COMPACT,
-        (false, _) if kind.agent().is_none() => CARD_SHELL,
-        (false, _) => CARD_FULL,
-    }
+/// Cells of the list on a screen `width` wide, without the rule on its right.
+pub fn list_width(width: u16) -> u16 {
+    (width * 3 / 10).clamp(26, 32) - 1
 }
 
-/// The cards of the sidebar `s`, one per pane kind, stacked from the top: (pane index, rect,
-/// compact). Full height while they all fit, compact otherwise. When even the compact ones
-/// do not fit, the last row is kept for the "+N more" line.
-fn cards(s: Rect, kinds: &[Kind]) -> Vec<(usize, Rect, bool)> {
-    let total = |compact: bool| kinds.iter().map(|&k| card_height(k, compact) as u32).sum::<u32>();
-    let compact = total(false) > s.height as u32;
-    let rows = if total(compact) <= s.height as u32 {
-        s.height
-    } else {
-        s.height.saturating_sub(1)
-    };
-    let mut out = Vec::new();
-    let mut y = 0;
-    for (i, &kind) in kinds.iter().enumerate() {
-        let h = card_height(kind, compact);
-        if y + h > rows {
-            break;
-        }
-        out.push((
-            i,
-            Rect {
-                x: s.x,
-                y: s.y + y,
-                width: s.width,
-                height: h,
-            },
-            compact,
-        ));
-        y += h;
+/// The entries of the list, in the rows `room`: (pane index, rect), and the last row when it is to say how many
+/// panes are not among them. Two rows each with a blank one between them, two rows, or one, whichever still has
+/// them all. When not even that does, those around the pane `focus`.
+fn entries(room: Rect, n: usize, focus: usize) -> (Vec<(usize, Rect)>, Option<Rect>) {
+    let rows = usize::from(room.height);
+    if n == 0 || rows == 0 {
+        return (Vec::new(), None);
     }
-    out
+    let row = |y: usize, height: u16| Rect {
+        y: room.y + y as u16,
+        height,
+        ..room
+    };
+    for (height, pitch) in [(2, 3), (2, 2), (1, 1)] {
+        if (n - 1) * pitch + usize::from(height) <= rows {
+            return ((0..n).map(|i| (i, row(i * pitch, height))).collect(), None);
+        }
+    }
+    let shown = rows - 1;
+    let first = (focus + 1).saturating_sub(shown);
+    let seen = (first..first + shown).enumerate();
+    (seen.map(|(y, i)| (i, row(y, 1))).collect(), Some(row(shown, 1)))
 }
 
 /// Where everything is on screen.
 #[derive(Debug, Default, Clone)]
 pub struct Frames {
-    pub header: Rect,
     pub footer: Rect,
+    /// The list of the panes, without the rule beside it.
     pub sidebar: Option<Rect>,
-    /// The last row of the sidebar, kept for `no process data on this system` when the stats
-    /// source has none.
+    /// Its last row, kept for `no process data on this system` when the stats source has none.
     pub note: Option<Rect>,
-    /// Sidebar cards: (pane index, rect, compact).
-    pub cards: Vec<(usize, Rect, bool)>,
-    /// The limits dock: the rows its form takes at the bottom of the sidebar, above the note,
-    /// out of those the cards leave free (spec §6.5.9). None when nothing fits, when the cards
-    /// overflow, without a sidebar or without an agent pane.
+    /// Its entries: (pane index, rect of one or two rows).
+    pub entries: Vec<(usize, Rect)>,
+    /// The row that says how many panes are not among the entries.
+    pub more: Option<Rect>,
+    /// `+ New agent`.
+    pub new: Option<Rect>,
+    /// What is left under it, for the limits (spec §6.5.9).
     pub dock: Option<Rect>,
-    /// Visible panes: (pane index, rect including the border).
+    /// Visible panes: (pane index, rect with its title line).
     pub panes: Vec<(usize, Rect)>,
-    /// Header tabs that are shown: (pane index, rect).
-    pub tabs: Vec<(usize, Rect)>,
+    /// The thin rules between all of these, one cell wide or high.
+    pub rules: Vec<Rect>,
     pub body: Rect,
 }
 
 impl Frames {
-    /// The pane a left click at `at` focuses: its tab, its card or the pane itself. The dock
-    /// and the other rows take no click.
+    /// The pane a left click at `at` focuses: that of its entry or the pane itself.
     pub fn focus_at(&self, at: Position) -> Option<usize> {
-        let tab = self.tabs.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
-        let card = || self.cards.iter().find(|(_, r, _)| r.contains(at)).map(|(i, _, _)| *i);
-        let pane = || self.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
-        tab.or_else(card).or_else(pane)
+        let mut all = self.entries.iter().chain(&self.panes);
+        all.find(|(_, r)| r.contains(at)).map(|(i, _)| *i)
     }
 }
-
-/// What a header tab needs to know about its pane.
-#[derive(Debug, Clone)]
-pub struct TabInfo {
-    pub number: usize,
-    /// One cell: the status mark, `●` while there is no session, `○` once the program ended.
-    pub mark: String,
-    /// The project, which `tab_labels` clips.
-    pub name: String,
-    pub focused: bool,
-}
-
-/// The left end of the header.
-const BRAND: &str = " ◆ stalldeck ";
-/// The longest project name a tab shows.
-const TAB_NAME_MAX: usize = 12;
 
 /// Cells `s` takes on screen.
 fn cells(s: &str) -> usize {
@@ -135,227 +102,165 @@ fn clip(s: &str, max: usize) -> String {
     out
 }
 
-/// The tab labels that fit in `width` cells, one per tab ("" for a hidden one), and how many
-/// are hidden. Tabs are separated by a space. When the full labels (` 1 ● api `) do not fit
-/// the names go, then the marks (` 1 `); after that tabs are hidden from the end, leaving room
-/// for a ` +K` that counts them. The focused tab is always shown.
-pub fn tab_labels(tabs: &[TabInfo], width: usize) -> (Vec<String>, usize) {
-    let fits =
-        |labels: &[String]| labels.iter().map(|l| cells(l)).sum::<usize>() + labels.len().saturating_sub(1) <= width;
-    let full: Vec<String> = tabs
-        .iter()
-        .map(|t| format!(" {} {} {} ", t.number, t.mark, clip(&t.name, TAB_NAME_MAX)))
-        .collect();
-    if fits(&full) {
-        return (full, 0);
-    }
-    let marked: Vec<String> = tabs.iter().map(|t| format!(" {} {} ", t.number, t.mark)).collect();
-    if fits(&marked) {
-        return (marked, 0);
-    }
-    let bare: Vec<String> = tabs.iter().map(|t| format!(" {} ", t.number)).collect();
-    if fits(&bare) {
-        return (bare, 0);
-    }
-    // Every shown tab costs its label and the space after it; the space before `+K` is the
-    // last of those, so the counter itself needs its own width only.
-    let mut budget = width.saturating_sub(cells(&format!("+{}", tabs.len())));
-    let mut shown = vec![false; tabs.len()];
-    if let Some(f) = tabs.iter().position(|t| t.focused) {
-        shown[f] = true;
-        budget = budget.saturating_sub(cells(&bare[f]) + 1);
-    }
-    for (i, label) in bare.iter().enumerate() {
-        if shown[i] {
-            continue;
-        }
-        let cost = cells(label) + 1;
-        if cost > budget {
-            break;
-        }
-        shown[i] = true;
-        budget -= cost;
-    }
-    let hidden = shown.iter().filter(|s| !**s).count();
-    let labels = bare
-        .into_iter()
-        .zip(shown)
-        .map(|(l, s)| if s { l } else { String::new() })
-        .collect();
-    (labels, hidden)
-}
-
-/// A piece of the header: where it goes and its text.
-type Placed = (Rect, String);
-
-/// Where the tabs go in the header row `area`, with `right` cells kept for the totals: the
-/// shown tabs as (pane index, rect, label), and the `+K` counter of the hidden ones.
-fn tab_strip(area: Rect, right: usize, tabs: &[TabInfo]) -> (Vec<(usize, Placed)>, Option<Placed>) {
-    let start = area.x as usize + cells(BRAND);
-    let room = (area.width as usize).saturating_sub(cells(BRAND) + right + 1);
-    let (labels, hidden) = tab_labels(tabs, room);
-    let mut x = start;
-    let mut out = Vec::new();
-    for (i, label) in labels.into_iter().enumerate() {
-        if label.is_empty() {
-            continue;
-        }
-        let w = cells(&label);
-        out.push((i, (Rect::new(x as u16, area.y, w as u16, 1), label)));
-        x += w + 1;
-    }
-    let more = (hidden > 0).then(|| {
-        let text = format!("+{hidden}");
-        (Rect::new(x as u16, area.y, cells(&text) as u16, 1), text)
-    });
-    (out, more)
-}
-
-/// The right end of the header: `! N` while some alerts are unread, `▲ N` while some agents
-/// need you, then cost, tokens and the time.
-fn header_right(deck: &Deck, clock: &str) -> Vec<Span<'static>> {
-    let (cost, tokens) = deck.remote.totals();
-    let needs = deck.remote.needs_you();
-    let mut spans = Vec::new();
-    if deck.unread > 0 {
-        spans.push(Span::styled(
-            format!("! {}  ", deck.unread),
-            Style::new().fg(theme::t().warn).bold(),
-        ));
-    }
-    if needs > 0 {
-        spans.push(Span::styled(
-            format!("▲ {needs}  "),
-            Style::new().fg(theme::t().warn).bold(),
-        ));
-    }
-    spans.push(Span::styled(
-        format!("{} · {} tok · {clock} ", fmt::cost(Some(cost)), fmt::tokens(tokens)),
-        theme::muted(),
-    ));
-    spans
-}
-
 fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
-/// Rect inside a bordered block.
-pub fn inner(r: Rect) -> Rect {
+/// Where the program of a pane is drawn: under the title, with a column free on either side.
+pub fn inside(pane: Rect) -> Rect {
+    let above = if pane.height >= AIRY { 2 } else { 1 };
     Rect {
-        x: r.x + 1,
-        y: r.y + 1,
-        width: r.width.saturating_sub(2),
-        height: r.height.saturating_sub(2),
+        x: pane.x + 1,
+        y: pane.y + above,
+        width: pane.width.saturating_sub(2),
+        height: pane.height.saturating_sub(above),
     }
 }
 
 pub fn layout(area: Rect, deck: &Deck) -> Frames {
-    let [header, middle, footer] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(area);
-    let show_sidebar = deck.sidebar && area.width >= MIN_WIDTH_FOR_SIDEBAR;
-    let (sidebar, body) = if show_sidebar {
-        let [s, b] = Layout::horizontal([Constraint::Length(SIDEBAR_W), Constraint::Min(20)]).areas(middle);
-        (Some(s), b)
-    } else {
-        (None, middle)
+    let mut frames = Frames::default();
+    let mut above = area.height.saturating_sub(1);
+    frames.footer = Rect {
+        y: area.y + above,
+        height: area.height.min(1),
+        ..area
     };
+    if area.height >= MIN_HEIGHT_FOR_RULE {
+        above -= 1;
+        frames.rules.push(Rect {
+            y: area.y + above,
+            height: 1,
+            ..area
+        });
+    }
+    frames.body = Rect { height: above, ..area };
 
     let n = deck.remote.panes.len();
-    let (stack, note) = match sidebar {
-        Some(s) if !deck.remote.process_data && s.height > 1 => {
-            let stack = Rect {
-                height: s.height - 1,
-                ..s
-            };
-            let note = Rect {
-                y: s.y + s.height - 1,
-                height: 1,
-                ..s
-            };
-            (Some(stack), Some(note))
-        }
-        other => (other, None),
-    };
-    let cards = match stack {
-        Some(s) => cards(s, &deck.remote.panes.iter().map(|p| p.state.kind).collect::<Vec<_>>()),
-        None => Vec::new(),
-    };
-    // The cards are laid out first; the dock gets the rows under the last one, and none at all
-    // when some cards did not fit and the `+N more` line is drawn.
-    let dock = stack.and_then(|s| {
-        let agents: Vec<_> = deck.remote.panes.iter().filter_map(|p| p.state.kind.agent()).collect();
-        let end = cards.last().map_or(s.y, |(_, r, _)| r.y + r.height);
-        let free = if cards.len() < n { 0 } else { s.y + s.height - end };
-        sidebar::dock_rect(s, free, &agents)
-    });
-
-    let panes = if n == 0 {
-        Vec::new()
-    } else if deck.grid && n > 1 && !deck.zoom {
-        tile(body, n)
-    } else {
-        vec![(deck.focus.min(n - 1), body)]
-    };
-    // Every mark is one cell, so placeholders give the same widths as the real ones.
-    let states = deck.remote.panes.iter().map(|p| &p.state);
-    let tab_infos: Vec<TabInfo> = states
-        .enumerate()
-        .map(|(i, p)| TabInfo {
-            number: i + 1,
-            mark: "●".into(),
-            name: p.name.clone().unwrap_or_else(|| crate::model::project_name(&p.cwd)),
-            focused: i == deck.focus,
-        })
-        .collect();
-    let right = spans_width(&header_right(deck, "00:00"));
-    let tabs = tab_strip(header, right, &tab_infos)
-        .0
-        .into_iter()
-        .map(|(i, (r, _))| (i, r))
-        .collect();
-    Frames {
-        header,
-        footer,
-        sidebar,
-        note,
-        cards,
-        dock,
-        panes,
-        tabs,
-        body,
+    if deck.sidebar && area.width >= MIN_WIDTH_FOR_LIST {
+        let width = list_width(area.width);
+        let list = Rect { width, ..frames.body };
+        frames.rules.push(Rect {
+            x: list.right(),
+            width: 1,
+            ..list
+        });
+        frames.body.x += width + 1;
+        frames.body.width -= width + 1;
+        lay_out_list(&mut frames, list, deck);
     }
+    if n > 0 {
+        if deck.grid && n > 1 && !deck.zoom {
+            let (panes, rules) = tile(frames.body, n);
+            frames.panes = panes;
+            frames.rules.extend(rules);
+        } else {
+            frames.panes = vec![(deck.focus.min(n - 1), frames.body)];
+        }
+    }
+    frames
 }
 
-/// `n` panes tiled in rows and columns that fill `area`.
-fn tile(area: Rect, n: usize) -> Vec<(usize, Rect)> {
+/// The list from the top: the name and the cost, the entries, `+ New agent`, and what is left for the limits.
+fn lay_out_list(frames: &mut Frames, list: Rect, deck: &Deck) {
+    let air = u16::from(list.height >= AIRY);
+    let mut bottom = list.bottom();
+    if !deck.remote.process_data && list.height > 4 {
+        bottom -= 1;
+        frames.note = Some(Rect {
+            y: bottom,
+            height: 1,
+            ..list
+        });
+    }
+    let top = (list.y + 1 + air).min(bottom);
+    // One row less for `+ New agent`, and the blank one above it.
+    let room = Rect {
+        y: top,
+        height: (bottom - top).saturating_sub(1 + air),
+        ..list
+    };
+    (frames.entries, frames.more) = entries(room, deck.remote.panes.len(), deck.focus);
+    let last = frames
+        .entries
+        .iter()
+        .map(|(_, r)| r.bottom())
+        .chain(frames.more.map(|r| r.bottom()));
+    let new = last.max().map_or(top, |end| end + air);
+    if new < bottom {
+        frames.new = Some(Rect {
+            y: new,
+            height: 1,
+            ..list
+        });
+        frames.dock = Some(Rect {
+            y: new + 1,
+            height: bottom - new - 1,
+            ..list
+        });
+    }
+    frames.sidebar = Some(list);
+}
+
+/// `n` panes tiled in rows and columns that fill `area`, but for the rules between them.
+fn tile(area: Rect, n: usize) -> (Vec<(usize, Rect)>, Vec<Rect>) {
     let cols = (n as f64).sqrt().ceil() as usize;
     let rows = n.div_ceil(cols);
-    let mut out = Vec::new();
-    let mut index = 0;
+    // The first cell of part `i` of `parts`, and how many it has, with a cell for a rule after each but the last.
+    let part = |first: u16, size: u16, parts: usize, i: usize| {
+        let edge = |i: usize| (usize::from(size) + 1) * i / parts;
+        (first + edge(i) as u16, (edge(i + 1) - edge(i)).saturating_sub(1) as u16)
+    };
+    let (mut panes, mut rules) = (Vec::new(), Vec::new());
     for r in 0..rows {
         let in_row = if r == rows - 1 { n - cols * (rows - 1) } else { cols };
-        let y0 = area.y + (area.height as usize * r / rows) as u16;
-        let y1 = area.y + (area.height as usize * (r + 1) / rows) as u16;
+        let (y, height) = part(area.y, area.height, rows, r);
+        if r > 0 {
+            rules.push(Rect {
+                y: y.saturating_sub(1),
+                height: 1,
+                ..area
+            });
+        }
         for c in 0..in_row {
-            let x0 = area.x + (area.width as usize * c / in_row) as u16;
-            let x1 = area.x + (area.width as usize * (c + 1) / in_row) as u16;
-            out.push((
-                index,
-                Rect {
-                    x: x0,
-                    y: y0,
-                    width: x1 - x0,
-                    height: y1 - y0,
-                },
-            ));
-            index += 1;
+            let (x, width) = part(area.x, area.width, in_row, c);
+            if c > 0 {
+                rules.push(Rect::new(x.saturating_sub(1), y, 1, height));
+            }
+            panes.push((panes.len(), Rect::new(x, y, width, height)));
         }
     }
-    out
+    (panes, rules)
 }
 
-/// What the sidebar and pane titles show about one pane.
+/// Draws the rules, joined where they meet.
+fn draw_rules(buf: &mut Buffer, rules: &[Rect]) {
+    let on = |x: Option<u16>, y: Option<u16>| {
+        let at = x.zip(y).map(Position::from);
+        at.is_some_and(|at| rules.iter().any(|r| r.contains(at)))
+    };
+    for rule in rules {
+        let upright = rule.width == 1;
+        for at in rule.intersection(buf.area).positions() {
+            let (x, y) = (Some(at.x), Some(at.y));
+            let up = upright || on(x, at.y.checked_sub(1));
+            let down = upright || on(x, at.y.checked_add(1));
+            let left = !upright || on(at.x.checked_sub(1), y);
+            let right = !upright || on(at.x.checked_add(1), y);
+            let joined = match (up, down, left, right) {
+                (true, true, false, false) => "│",
+                (true, true, true, false) => "┤",
+                (true, true, false, true) => "├",
+                (true, true, true, true) => "┼",
+                (true, false, ..) => "┴",
+                (false, true, ..) => "┬",
+                _ => "─",
+            };
+            buf[at].set_symbol(joined).set_style(theme::faint());
+        }
+    }
+}
+
+/// What the list and the title lines show about one pane.
 #[derive(Debug, Clone)]
 pub struct Info {
     pub number: usize,
@@ -410,11 +315,46 @@ impl Info {
         crate::context::fraction(self.kind, self.session.as_ref()?)
     }
 
-    /// How loud the context is: the deck's level, or what the fraction alone says when the
-    /// deck has not seen it yet.
-    pub fn context_alarm(&self) -> u8 {
-        let now = self.context_fraction().map_or(0, |f| crate::context::level(0, f));
-        self.ctx_level.max(now)
+    /// `52%` in the colour of how full the context is, bold once the deck has warned about it.
+    pub fn context(&self) -> Option<(String, Style)> {
+        let used = self.context_fraction()?;
+        let color = theme::fill(used);
+        let warned = self.ctx_level.max(crate::context::level(0, used)) > 0;
+        let style = if warned {
+            theme::loud(theme::t().bad)
+        } else {
+            Style::new().fg(color)
+        };
+        Some((format!("{:.0}%", used * 100.0), style))
+    }
+
+    /// The mark of the state it is in, and its colour.
+    pub fn mark(&self) -> (&'static str, Style) {
+        match self.status() {
+            _ if self.exited && self.exit_code.is_some_and(|code| code != 0) => ("×", Style::new().fg(theme::t().bad)),
+            _ if self.exited => ("×", theme::muted()),
+            Some(status) => theme::status_mark(status),
+            None => ("•", theme::muted()),
+        }
+    }
+
+    /// The state in a word or two, with times of day in `zone`.
+    pub fn state(&self, now: DateTime<Utc>, zone: FixedOffset) -> String {
+        match self.status() {
+            _ if self.exited => match self.exit_code {
+                Some(code) => format!("exited ({code})"),
+                None => "exited".into(),
+            },
+            Some(Status::RateLimited { reset_at: Some(at), .. }) if *at > now => {
+                format!("limited until {}", at.with_timezone(&zone).format("%H:%M"))
+            }
+            Some(status @ Status::Working { quiet_secs }) if status.is_quiet() => {
+                format!("quiet for {}", fmt::age(*quiet_secs as i64))
+            }
+            Some(status) => status.label().into(),
+            // A shell, or an agent that has written nothing to be read yet.
+            None => "running".into(),
+        }
     }
 }
 
@@ -463,14 +403,13 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     let frames = layout(f.area(), deck);
     // The size each pane has here. Whether its program gets that size is for the daemon to say.
     let shown = frames.panes.iter().map(|(i, r)| {
-        let inner = inner(*r);
-        (deck.remote.panes[*i].state.id, inner.height, inner.width)
+        let inside = inside(*r);
+        (deck.remote.panes[*i].state.id, inside.height, inside.width)
     });
     deck.shown = shown.collect();
-    if let Some((_, r)) = frames.panes.first() {
-        let inner = inner(*r);
-        deck.pane_size = (inner.height.max(2), inner.width.max(2));
-    }
+    // The first pane gets the size it will have here.
+    let inside = inside(frames.panes.first().map_or(frames.body, |(_, r)| *r));
+    deck.pane_size = (inside.height.max(2), inside.width.max(2));
     // What the dialog of the programs left running lists is what `y` ends: counted before it is drawn.
     if let Mode::Leftovers {
         left,
@@ -484,20 +423,26 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     if let Mode::Close { seen, .. } = &mut deck.mode {
         *seen = true;
     }
-    let tick = (now.timestamp_millis() / 100) as u64;
     let infos = infos(deck);
 
-    header(f, frames.header, deck, &infos, now, tick);
-    if let Some(s) = frames.sidebar {
-        sidebar::render(f, s, &frames, &infos, &deck.remote.limits_at(now), now, zone, tick);
+    draw_rules(f.buffer_mut(), &frames.rules);
+    if frames.sidebar.is_some() {
+        sidebar::render(f, &frames, &infos, deck, now, zone);
     }
     if deck.remote.panes.is_empty() {
         overlay::welcome(f, frames.body, deck);
     }
     let mut cursor = None;
     for (i, r) in &frames.panes {
+        let place = pane::Place {
+            tiled: frames.panes.len() > 1,
+            beside_list: frames.sidebar.is_some(),
+            panes: infos.len(),
+            waiting: infos.iter().filter(|other| other.needs_you() && !other.focused).count(),
+        };
         let showing_cursor = matches!(deck.mode, Mode::Normal | Mode::Prefix) && *i == deck.focus;
-        if let Some(c) = pane::render(f, *r, &deck.remote.panes[*i], &infos[*i], showing_cursor, tick) {
+        let pane = &deck.remote.panes[*i];
+        if let Some(c) = pane::render(f, *r, pane, &infos[*i], place, showing_cursor, now, zone) {
             cursor = Some(c);
         }
     }
@@ -509,115 +454,12 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     }
 }
 
-/// How long what [`render`] drew at `now` stays as it is when nothing new comes: a window sleeps that long,
-/// where the terminal draws again and again.
+/// How long what [`render`] drew at `now` stays as it is when nothing new comes. Nothing moves by itself, and
+/// the times are in minutes: only the inspector counts seconds.
 pub fn steady_for(deck: &Deck, now: DateTime<Utc>) -> Duration {
-    let mut every = Duration::from_secs(60);
-    if deck.mode == Mode::Inspect {
-        every = Duration::from_secs(1);
-    }
-    // Without a daemon nothing goes on.
-    if deck.lost.is_none() {
-        every = infos(deck)
-            .iter()
-            .map(|info| step(info, now))
-            .fold(every, Duration::min);
-    }
-    let every = every.as_millis() as i64;
+    let every: i64 = if deck.mode == Mode::Inspect { 1_000 } else { 60_000 };
     let next = Duration::from_millis((every - now.timestamp_millis().rem_euclid(every)) as u64);
     deck.flash_left().map_or(next, |left| next.min(left))
-}
-
-/// How often what is drawn of a pane changes by itself: with each step of its spinner, twice a second when it
-/// pulses, with each second while its times are shown in seconds, or else with each minute.
-fn step(info: &Info, now: DateTime<Utc>) -> Duration {
-    let young = |at: DateTime<Utc>| (now - at).num_seconds() < 60;
-    match info.status() {
-        Some(Status::NeedsYou { .. }) => Duration::from_millis(500),
-        Some(status @ Status::Working { .. }) if !status.is_quiet() => Duration::from_millis(100),
-        _ if info.session.as_ref().is_some_and(|s| young(s.last_activity)) => Duration::from_secs(1),
-        _ => Duration::from_secs(60),
-    }
-}
-
-fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>, tick: u64) {
-    let t = theme::t();
-    f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
-    let brand = Line::from(vec![
-        Span::styled(" ◆ ", Style::new().fg(t.brand)),
-        Span::styled("stalldeck ", theme::bold()),
-    ]);
-    f.render_widget(Paragraph::new(brand), area);
-
-    let clock = now.with_timezone(&Local).format("%H:%M").to_string();
-    let right = header_right(deck, &clock);
-    let right_w = spans_width(&right);
-    let x = area.right().saturating_sub(right_w as u16).max(area.x);
-    f.render_widget(
-        Paragraph::new(Line::from(right)),
-        Rect::new(x, area.y, area.right() - x, 1),
-    );
-
-    let left = Rect::new(
-        area.x + cells(BRAND) as u16,
-        area.y,
-        area.width.saturating_sub(cells(BRAND) as u16),
-        1,
-    )
-    .intersection(area);
-    if infos.is_empty() {
-        f.render_widget(Paragraph::new(Span::styled(" 0 panes", theme::muted())), left);
-        return;
-    }
-    let tabs: Vec<TabInfo> = infos
-        .iter()
-        .map(|i| TabInfo {
-            number: i.number,
-            mark: tab_mark(i, tick).0.into(),
-            name: i.display_name().to_string(),
-            focused: i.focused,
-        })
-        .collect();
-    let (shown, more) = tab_strip(area, right_w, &tabs);
-    for (i, (r, label)) in shown {
-        f.render_widget(Paragraph::new(tab_line(&infos[i], &label, tick)), r);
-    }
-    if let Some((r, text)) = more {
-        f.render_widget(Paragraph::new(Span::styled(text, theme::muted())), r);
-    }
-}
-
-/// A tab's mark and its colour: the status, `○` once the program ended, `●` in the agent's
-/// colour while there is no session.
-fn tab_mark(info: &Info, tick: u64) -> (&'static str, Style) {
-    if info.exited {
-        return ("○", theme::faint());
-    }
-    match info.status() {
-        Some(s) => theme::status_mark(s, tick),
-        None => ("●", Style::new().fg(theme::accent(info.kind))),
-    }
-}
-
-/// A tab as drawn: the focused one is a label in its agent's colour, one that needs you is
-/// amber and bold, the rest are muted with a coloured mark.
-fn tab_line(info: &Info, label: &str, tick: u64) -> Line<'static> {
-    if info.focused {
-        return Line::from(Span::styled(label.to_string(), theme::label(theme::accent(info.kind))));
-    }
-    if info.needs_you() {
-        return Line::from(Span::styled(label.to_string(), Style::new().fg(theme::t().warn).bold()));
-    }
-    let (mark, style) = tab_mark(info, tick);
-    let head = format!(" {} ", info.number);
-    match label.strip_prefix(&head).and_then(|rest| rest.strip_prefix(mark)) {
-        Some(rest) => Line::from(vec![
-            Span::styled(head, theme::muted()),
-            Span::styled(mark, style),
-            Span::styled(rest.to_string(), theme::muted()),
-        ]),
-        None => Line::from(Span::styled(label.to_string(), theme::muted())),
-    }
 }
 
 /// A footer hint: (key, what it does, priority). The lowest priority goes first when the row
@@ -648,7 +490,7 @@ const HINTS_NORMAL: &[Hint] = &[
     ("Alt+N", "new", 8),
     ("Alt+↑↓", "switch", 6),
     ("Alt+W", "close", 5),
-    ("Alt+Z", "zoom", 4),
+    ("Alt+Z", "grid", 4),
     ("Alt+H", "help", 9),
     ("Alt+Q", "quit", 7),
 ];
@@ -679,7 +521,7 @@ const HINTS_SCROLL: &[Hint] = &[
     ("Esc", "back", 9),
 ];
 
-const HINTS_NEW_KIND: &[Hint] = &[("c g x s", "start", 9), ("Esc", "cancel", 9)];
+const HINTS_NEW_KIND: &[Hint] = &[("c g x a o s", "start", 9), ("Esc", "cancel", 9)];
 const HINTS_NEW_DIR: &[Hint] = &[
     ("⏎", "open", 9),
     ("tab", "complete", 8),
@@ -689,7 +531,9 @@ const HINTS_NEW_DIR: &[Hint] = &[
 ];
 const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
 const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
-const HINTS_ANY_KEY: &[Hint] = &[("any key", "close", 9)];
+/// The same without a daemon.
+const HINTS_LOST: &[Hint] = &[("r", "reconnect", 9), ("q", "quit", 9)];
+const HINTS_ANY_KEY: &[Hint] = &[("any key", "closes", 9)];
 const HINTS_CLOSE: &[Hint] = &[("y", "close it", 9), ("Esc", "keep it", 9)];
 const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9)];
 
@@ -698,27 +542,29 @@ const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9
 fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
     Some(match mode {
         Mode::Normal | Mode::Prefix | Mode::Scroll => return None,
-        Mode::NewKind => (" NEW PANE ", HINTS_NEW_KIND),
-        Mode::NewDir { .. } => (" NEW PANE ", HINTS_NEW_DIR),
-        Mode::Rename { .. } => (" RENAME ", HINTS_TYPE_NAME),
-        Mode::SaveLayout { .. } => (" SAVE ", HINTS_TYPE_NAME),
-        Mode::Log { .. } => (" LOG ", HINTS_LOG),
-        Mode::Costs => (" COSTS ", HINTS_ANY_KEY),
-        Mode::Inspect => (" INSPECT ", HINTS_ANY_KEY),
-        Mode::Help => (" HELP ", HINTS_ANY_KEY),
-        Mode::Close { .. } => (" CLOSE ", HINTS_CLOSE),
+        Mode::NewKind => ("New agent", HINTS_NEW_KIND),
+        Mode::NewDir { .. } => ("New agent", HINTS_NEW_DIR),
+        Mode::Rename { .. } => ("Rename", HINTS_TYPE_NAME),
+        Mode::SaveLayout { .. } => ("Save", HINTS_TYPE_NAME),
+        Mode::Log { .. } => ("Alerts", HINTS_LOG),
+        Mode::Costs => ("Costs", HINTS_ANY_KEY),
+        Mode::Inspect => ("Inspect", HINTS_ANY_KEY),
+        Mode::Help => ("Help", HINTS_ANY_KEY),
+        Mode::Close { .. } => ("Close", HINTS_CLOSE),
         Mode::Leftovers {
             ending: Ending::Offered,
             ..
-        } => (" LEFT RUNNING ", HINTS_LEFTOVERS),
-        Mode::Leftovers { .. } => (" LEFT RUNNING ", HINTS_ANY_KEY),
+        } => ("Left running", HINTS_LEFTOVERS),
+        Mode::Leftovers { .. } => ("Left running", HINTS_ANY_KEY),
     })
 }
 
-/// Cells a hint takes: the chip (the key with a space each side), a space, the action, and
-/// three spaces before the next.
+/// Blank cells between two hints.
+const APART: usize = 3;
+
+/// Cells a hint takes: the key, a space, what it does, and the blank before the next.
 fn hint_width(h: &Hint) -> usize {
-    cells(h.0) + 2 + 1 + cells(h.1) + 3
+    cells(h.0) + 1 + cells(h.1) + APART
 }
 
 /// The hints that fit in `width` cells: the lowest priority (the rightmost of them first)
@@ -753,68 +599,84 @@ fn hint_spans(h: &[&Hint]) -> Vec<Span<'static>> {
     h.iter()
         .flat_map(|(k, what, _)| {
             [
-                overlay::key(k),
+                Span::raw(*k),
                 Span::styled(format!(" {what}"), theme::muted()),
-                Span::raw("   "),
+                Span::raw(" ".repeat(APART)),
             ]
         })
         .collect()
 }
 
+/// The column where the text of the footer starts.
+const INDENT: usize = 1;
+
 fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
-    let width = area.width as usize;
+    let width = usize::from(area.width).saturating_sub(INDENT);
+    let mut spans = vec![Span::raw(" ".repeat(INDENT))];
     if let Some(why) = &deck.lost {
-        let style = theme::label(t.bad);
-        let gone = "daemon gone — r reconnect · q quit";
-        let why = clip(why, width.saturating_sub(cells(gone) + 5));
-        let line = Line::from(Span::styled(format!(" {gone}   {why}"), style));
-        f.render_widget(Paragraph::new(line).style(style), area);
-        return;
-    }
-    if let Some((text, chip)) = alert_bar(deck, width) {
-        let style = theme::label(t.warn);
-        let mut spans = vec![Span::styled(text, style)];
+        let gone = "The daemon is gone";
+        let keys = hint_spans(&HINTS_LOST.iter().collect::<Vec<_>>());
+        let why = clip(why, width.saturating_sub(cells(gone) + spans_width(&keys) + APART));
+        spans.extend([Span::styled(gone, theme::loud(t.bad)), Span::raw(" ".repeat(APART))]);
+        spans.extend(keys);
+        spans.push(Span::styled(why, theme::muted()));
+    } else if let Some((text, chip)) = alert_bar(deck, area.width.into()) {
+        spans = vec![Span::styled(text, theme::loud(t.warn))];
         if chip.is_some() {
-            spans.push(overlay::key(JUMP));
-            spans.push(Span::styled(JUMP_WORD, style));
+            spans.extend(hint_spans(&[&JUMP]));
         }
-        f.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
-        return;
+    } else if let Some((title, hints)) = dialog_footer(&deck.mode) {
+        let label = (title, theme::loud(t.accent));
+        spans.extend(label_spans(Some(label)));
+        spans.extend(hint_spans(&fit_hints(
+            hints,
+            width.saturating_sub(label_width(Some(label))),
+        )));
+    } else {
+        let (label, hints) = chord_row(deck, area.width.into()).unwrap_or_else(|| {
+            let (label, hints) = match deck.mode {
+                Mode::Prefix => (("Prefix", theme::loud(t.accent)), HINTS_PREFIX),
+                _ => (("Scroll", theme::loud(t.accent)), HINTS_SCROLL),
+            };
+            let room = width.saturating_sub(label_width(Some(label)));
+            (Some(label), fit_hints(hints, room))
+        });
+        spans.extend(label_spans(label));
+        spans.extend(hint_spans(&hints));
+        if let Some((at, text)) = alert_count(deck, area.width.into()) {
+            spans.push(Span::raw(" ".repeat(at.saturating_sub(spans_width(&spans)))));
+            spans.push(Span::styled(text, Style::new().fg(t.warn)));
+        }
     }
-    if let Some((label, hints)) = dialog_footer(&deck.mode) {
-        let mut spans = vec![Span::styled(label, theme::label(t.brand)), Span::raw(" ")];
-        let used = spans_width(&spans);
-        spans.extend(hint_spans(&fit_hints(hints, width.saturating_sub(used))));
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-        return;
-    }
-    let (label, hints) = chord_row(deck, width).unwrap_or_else(|| {
-        let (label, hints) = match deck.mode {
-            Mode::Prefix => ((" PREFIX ", theme::label(t.warn)), HINTS_PREFIX),
-            _ => ((" SCROLL ", theme::label(t.good)), HINTS_SCROLL),
-        };
-        let room = width.saturating_sub(label_width(Some(label)));
-        (Some(label), fit_hints(hints, room))
-    });
-    let mut spans = Vec::new();
-    if let Some((label, style)) = label {
-        spans.extend([Span::styled(label, style), Span::raw(" ")]);
-    }
-    spans.extend(hint_spans(&hints));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The chip of the alert bar and the word after it.
-const JUMP: &str = "Alt+J";
-const JUMP_WORD: &str = " jump ";
-
-/// Cells the chip and its word take: a chip has a space on either side.
-fn jump_width() -> usize {
-    cells(JUMP) + 2 + cells(JUMP_WORD)
+/// How many alerts nobody has looked at, at the right end of a footer of `width` cells, and the column where that
+/// starts. Only beside the chords: a click on it opens the log.
+fn alert_count(deck: &Deck, width: usize) -> Option<(usize, String)> {
+    let free = deck.lost.is_none() && deck.mode == Mode::Normal && deck.current_flash().is_none();
+    if !free || deck.unread == 0 {
+        return None;
+    }
+    let text = match deck.unread {
+        1 => "1 alert".to_string(),
+        n => format!("{n} alerts"),
+    };
+    let at = width.checked_sub(cells(&text) + INDENT)?;
+    Some((at, text))
 }
 
-/// The alert that has the footer of `width` cells, as it is written there, and the column where the chip to
+/// Whether column `x` of a footer `width` cells wide shows how many alerts there are.
+pub fn is_alert_count(deck: &Deck, width: u16, x: u16) -> bool {
+    let count = alert_count(deck, width.into());
+    count.is_some_and(|(at, text)| (at..at + cells(&text)).contains(&usize::from(x)))
+}
+
+/// What the alert bar offers.
+const JUMP: Hint = ("Alt+J", "jump", 9);
+
+/// The alert that has the footer of `width` cells, as it is written there, and the column where the hint to
 /// jump starts: there is one while some pane waits and the chord is taken, which a dialog does not do. None
 /// while no alert has the row: the keys of the prefix and scroll modes win over it.
 fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
@@ -823,8 +685,9 @@ fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
     }
     let text = deck.current_flash()?;
     let jumps = deck.mode == Mode::Normal && !deck.remote.waiting().is_empty();
-    let chip_w = if jumps { jump_width() } else { 0 };
-    let text = format!(" ▲ {} ", clip(text, width.saturating_sub(chip_w + 4)));
+    let hint = if jumps { hint_width(&JUMP) } else { 0 };
+    let blank = " ".repeat(APART);
+    let text = format!(" {}{blank}", clip(text, width.saturating_sub(hint + INDENT + APART)));
     let chip = jumps.then(|| cells(&text));
     Some((text, chip))
 }
@@ -832,9 +695,14 @@ fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
 /// What the footer says first about the mode, and in which colour.
 type Label = (&'static str, Style);
 
-/// Cells `label` and the space after it take.
+/// Cells `label` and the blank after it take.
 fn label_width(label: Option<Label>) -> usize {
-    label.map_or(0, |(text, _)| cells(text) + 1)
+    label.map_or(0, |(text, _)| cells(text) + APART)
+}
+
+fn label_spans(label: Option<Label>) -> Vec<Span<'static>> {
+    let spans = label.map(|(text, style)| vec![Span::styled(text, style), Span::raw(" ".repeat(APART))]);
+    spans.unwrap_or_default()
 }
 
 /// The footer while no command, dialog, alert or lost daemon has the row: the label of what is special about
@@ -845,33 +713,34 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static H
     }
     let t = theme::t();
     let (label, hints) = if deck.zoom && deck.grid {
-        let accent = deck.focused_pane().map_or(t.brand, |p| theme::accent(p.kind));
-        (Some((" ZOOM ", theme::label(accent))), HINTS_NORMAL)
+        (Some(("Zoomed", theme::loud(t.accent))), HINTS_NORMAL)
     } else if let Some(pane) = deck.focused_pane().filter(|p| p.exited) {
         let hints = if pane.kind == Kind::Shell {
             HINTS_EXITED_SHELL
         } else {
             HINTS_EXITED
         };
-        (Some((" EXITED ", theme::label(t.bad))), hints)
+        (Some(("Exited", theme::loud(t.bad))), hints)
     } else {
         (None, HINTS_NORMAL)
     };
-    Some((label, fit_hints(hints, width.saturating_sub(label_width(label)))))
+    let count = alert_count(deck, width).map_or(0, |(_, text)| cells(&text) + INDENT);
+    let room = width.saturating_sub(INDENT + label_width(label) + count);
+    Some((label, fit_hints(hints, room)))
 }
 
 /// The chord that a left click at column `x` of a footer `width` cells wide stands for.
 pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
     let x = usize::from(x);
     if let Some((_, chip)) = alert_bar(deck, width.into()) {
-        let on_chip = chip.is_some_and(|at| (at..at + jump_width()).contains(&x));
-        return on_chip.then(|| clicked(JUMP, 0));
+        let on_chip = chip.is_some_and(|at| (at..at + hint_width(&JUMP) - APART).contains(&x));
+        return on_chip.then(|| clicked(JUMP.0, 0));
     }
     let (label, hints) = chord_row(deck, width.into())?;
-    let mut at = label_width(label);
+    let mut at = INDENT + label_width(label);
     for hint in hints {
-        // Without the three spaces before the next.
-        if (at..at + hint_width(hint) - 3).contains(&x) {
+        // Without the blank before the next.
+        if (at..at + hint_width(hint) - APART).contains(&x) {
             return Some(clicked(hint.0, x - at));
         }
         at += hint_width(hint);
@@ -883,8 +752,7 @@ pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
 /// goes back, anywhere else on it goes on.
 fn clicked(chip: &str, column: usize) -> KeyEvent {
     let (code, shift) = match chip {
-        // After the space the chip starts with and `Alt+`.
-        "Alt+↑↓" if column == 5 => (KeyCode::Up, KeyModifiers::NONE),
+        "Alt+↑↓" if column == cells("Alt+") => (KeyCode::Up, KeyModifiers::NONE),
         "Alt+↑↓" => (KeyCode::Down, KeyModifiers::NONE),
         "Alt+⇧R" => (KeyCode::Char('R'), KeyModifiers::SHIFT),
         _ => {
@@ -895,110 +763,104 @@ fn clicked(chip: &str, column: usize) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::ALT | shift)
 }
 
-/// A sidebar card: rounded, with a column of space inside each side.
-pub fn card_block(border: ratatui::style::Color) -> Block<'static> {
-    rounded(border).padding(Padding::horizontal(1))
-}
-
-/// Block with rounded corners in `color`.
-pub fn rounded(color: ratatui::style::Color) -> Block<'static> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(color))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tiles_cover_the_area_without_overlap() {
-        let area = Rect::new(0, 0, 100, 40);
+    fn tiles_and_the_rules_between_them_cover_the_area_without_overlap() {
+        let area = Rect::new(3, 1, 100, 40);
         for n in 2..=9 {
-            let t = tile(area, n);
-            assert_eq!(t.len(), n);
-            let covered: u32 = t.iter().map(|(_, r)| r.width as u32 * r.height as u32).sum();
+            let (panes, rules) = tile(area, n);
+            assert_eq!(panes.len(), n);
+            let all: Vec<Rect> = panes.iter().map(|(_, r)| *r).chain(rules).collect();
+            let covered: u32 = all.iter().map(|r| r.area()).sum();
             assert_eq!(covered, 100 * 40, "n={n}");
-            for (i, (_, a)) in t.iter().enumerate() {
-                for (_, b) in &t[i + 1..] {
+            for (i, a) in all.iter().enumerate() {
+                assert_eq!(a.intersection(area), *a, "n={n}");
+                for b in &all[i + 1..] {
                     assert!(!a.intersects(*b), "n={n}: {a:?} overlaps {b:?}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn cards_take_the_height_of_their_kind() {
-        let kinds = [Kind::Claude, Kind::Claude, Kind::Shell, Kind::Shell];
-        // The sidebar of a 120x30 screen: 28 rows under the header.
-        let c = cards(Rect::new(0, 1, SIDEBAR_W, 28), &kinds);
-        assert_eq!(c.iter().map(|(_, r, _)| r.height).collect::<Vec<_>>(), [7, 7, 4, 4]);
-        assert!(c.iter().all(|(_, _, compact)| !compact));
-        for pair in c.windows(2) {
-            assert_eq!(pair[0].1.y + pair[0].1.height, pair[1].1.y, "cards are contiguous");
+        // However small it is.
+        for (w, h) in [(0, 0), (1, 1), (3, 2)] {
+            tile(Rect::new(0, 0, w, h), 9);
         }
     }
 
     #[test]
-    fn cards_turn_compact_when_they_do_not_fit() {
-        // Four agent cards take 28 rows: they fit in 28 and turn compact in 27.
-        assert!(
-            cards(Rect::new(0, 0, SIDEBAR_W, 28), &[Kind::Claude; 4])
-                .iter()
-                .all(|c| !c.2)
-        );
-        let c = cards(Rect::new(0, 0, SIDEBAR_W, 27), &[Kind::Claude; 4]);
-        assert_eq!(c.len(), 4);
-        assert!(c.iter().all(|(_, r, compact)| *compact && r.height == CARD_COMPACT));
+    fn four_panes_make_a_two_by_two() {
+        let (panes, rules) = tile(Rect::new(0, 0, 81, 21), 4);
+        assert_eq!(panes[0].1, Rect::new(0, 0, 40, 10));
+        assert_eq!(panes[3].1, Rect::new(41, 11, 40, 10));
+        assert_eq!(rules.len(), 3, "one across, and one between each two");
     }
 
     #[test]
-    fn a_deck_is_drawn_again_only_as_often_as_something_moves() {
-        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let session = |status, ago| {
-            let mut s = Session::new(
-                crate::model::Agent::Claude,
-                "abc",
-                std::path::Path::new("/w"),
-                now,
-                status,
-            );
-            s.last_activity = now - chrono::TimeDelta::seconds(ago);
-            Info {
-                number: 1,
-                kind: Kind::Claude,
-                project: "w".into(),
-                name: None,
-                window_title: String::new(),
-                cwd: "/w".into(),
-                focused: true,
-                exited: false,
-                exit_code: None,
-                pid: None,
-                session: Some(s),
-                ctx_level: 0,
-                busy: None,
-            }
-        };
-        let every = |status, ago| step(&session(status, ago), now).as_millis();
-        assert_eq!(every(Status::Working { quiet_secs: 0 }, 0), 100, "the spinner");
-        let asks = Status::NeedsYou {
-            what: "a question".into(),
-            since: now,
-        };
-        assert_eq!(every(asks, 900), 500, "the pulse");
-        assert_eq!(every(Status::Idle, 5), 1000, "its age is in seconds");
-        assert_eq!(every(Status::Idle, 90), 60_000);
+    fn rules_are_joined_where_they_meet() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 7, 5));
+        // A list on the left, two tiles above one, and the footer.
+        let rules = [
+            Rect::new(0, 4, 7, 1),
+            Rect::new(2, 0, 1, 4),
+            Rect::new(3, 2, 4, 1),
+            Rect::new(4, 0, 1, 2),
+        ];
+        draw_rules(&mut buf, &rules);
+        let rows: Vec<String> = (0..5).map(|y| (0..7).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        assert_eq!(rows, ["  │ │  ", "  │ │  ", "  ├─┴──", "  │    ", "──┴────"]);
+    }
 
+    fn list_of(height: u16, n: usize, focus: usize) -> (Vec<(usize, Rect)>, Option<Rect>) {
+        entries(Rect::new(0, 2, 31, height), n, focus)
+    }
+
+    #[test]
+    fn entries_get_closer_before_any_is_left_out() {
+        let shape = |height, n| {
+            let (entries, more) = list_of(height, n, 0);
+            assert_eq!((entries.len(), more), (n, None), "{n} in {height}");
+            (entries[0].1.height, entries[1].1.y - entries[0].1.y)
+        };
+        assert_eq!(shape(11, 4), (2, 3), "with a blank row between");
+        assert_eq!(shape(10, 4), (2, 2), "without");
+        assert_eq!(shape(8, 4), (2, 2));
+        assert_eq!(shape(7, 4), (1, 1), "a row each");
+        assert_eq!(shape(4, 4), (1, 1));
+    }
+
+    #[test]
+    fn a_list_that_is_too_long_follows_the_focus() {
+        let seen = |focus| {
+            let (entries, more) = list_of(4, 9, focus);
+            assert_eq!(more, Some(Rect::new(0, 5, 31, 1)), "the last row counts the others");
+            assert!(entries.iter().all(|(_, r)| r.bottom() <= 5));
+            entries.iter().map(|(i, _)| *i).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(0), [0, 1, 2]);
+        assert_eq!(seen(2), [0, 1, 2]);
+        assert_eq!(seen(3), [1, 2, 3]);
+        assert_eq!(seen(8), [6, 7, 8]);
+        assert_eq!(list_of(0, 9, 3), (vec![], None));
+        assert_eq!(list_of(1, 9, 3).0, [], "only how many there are");
+    }
+
+    #[test]
+    fn a_deck_at_rest_is_drawn_again_only_for_its_minutes() {
         let mut deck = Deck::new(crate::app::Prefix(']'), "/".into());
-        let late = now + chrono::TimeDelta::milliseconds(59_750 - now.timestamp_millis() % 60_000);
-        assert_eq!(
-            steady_for(&deck, late).as_millis(),
-            250,
-            "until the clock's next minute"
-        );
+        let late = DateTime::from_timestamp_millis(1_000_019_750).unwrap();
+        assert_eq!(steady_for(&deck, late).as_millis(), 250, "until the next minute");
+        let early = DateTime::from_timestamp_millis(999_960_100).unwrap();
+        assert_eq!(steady_for(&deck, early).as_millis(), 59_900);
+        deck.mode = Mode::Inspect;
+        assert_eq!(steady_for(&deck, early).as_millis(), 900, "it counts seconds");
+        deck.mode = Mode::Normal;
         deck.flash("hello");
-        assert!(steady_for(&deck, now) <= Duration::from_secs(8), "until the alert goes");
+        assert!(
+            steady_for(&deck, early) <= Duration::from_secs(8),
+            "until the alert goes"
+        );
     }
 
     #[test]
@@ -1007,55 +869,6 @@ mod tests {
         assert_eq!(tilde(std::path::Path::new("/home/a/web"), Some(home)), "~/web");
         assert_eq!(tilde(home, Some(home)), "~");
         assert_eq!(tilde(std::path::Path::new("/tmp"), Some(home)), "/tmp");
-    }
-
-    fn tabs(n: usize, focus: usize) -> Vec<TabInfo> {
-        (0..n)
-            .map(|i| TabInfo {
-                number: i + 1,
-                mark: "●".into(),
-                name: format!("project-{i}"),
-                focused: i == focus,
-            })
-            .collect()
-    }
-
-    fn strip_width(labels: &[String], hidden: usize) -> usize {
-        let shown: Vec<_> = labels.iter().filter(|l| !l.is_empty()).collect();
-        let tabs = shown.iter().map(|l| cells(l)).sum::<usize>() + shown.len().saturating_sub(1);
-        if hidden > 0 {
-            tabs + 1 + cells(&format!("+{hidden}"))
-        } else {
-            tabs
-        }
-    }
-
-    #[test]
-    fn tabs_drop_names_then_marks_then_hide() {
-        let t = tabs(3, 0);
-        let (full, hidden) = tab_labels(&t, 200);
-        assert_eq!((full[0].as_str(), hidden), (" 1 ● project-0 ", 0));
-        let (marked, _) = tab_labels(&t, 20);
-        assert_eq!(marked, [" 1 ● ", " 2 ● ", " 3 ● "]);
-        let (bare, _) = tab_labels(&t, 12);
-        assert_eq!(bare, [" 1 ", " 2 ", " 3 "]);
-        let long = TabInfo {
-            name: "a-very-long-project-name".into(),
-            ..t[0].clone()
-        };
-        assert_eq!(tab_labels(&[long], 200).0[0], " 1 ● a-very-long… ");
-    }
-
-    #[test]
-    fn many_tabs_in_a_narrow_header_keep_the_focused_one() {
-        let t = tabs(9, 8);
-        // Nine bare tabs and their spaces take 35 cells, so 30 must hide some.
-        assert_eq!(tab_labels(&t, 35).1, 0);
-        let (labels, hidden) = tab_labels(&t, 30);
-        assert!(hidden > 0);
-        assert_eq!(labels[8], " 9 ", "the focused tab is shown");
-        assert_eq!(labels.iter().filter(|l| l.is_empty()).count(), hidden);
-        assert!(strip_width(&labels, hidden) <= 30);
     }
 
     #[test]
@@ -1084,14 +897,14 @@ mod tests {
         let words: Vec<_> = wide.split_whitespace().collect();
         assert_eq!(
             words.join(" "),
-            "Alt+N new Alt+↑↓ switch Alt+W close Alt+Z zoom Alt+H help Alt+Q quit"
+            "Alt+N new Alt+↑↓ switch Alt+W close Alt+Z grid Alt+H help Alt+Q quit"
         );
-        let narrow = footer_text(&deck, 50);
+        let narrow = footer_text(&deck, 40);
         assert!(
             narrow.contains("Alt+N") && narrow.contains("Alt+H") && narrow.contains("Alt+Q"),
             "{narrow}"
         );
-        assert!(!narrow.contains("zoom") && !narrow.contains("close"), "{narrow}");
+        assert!(!narrow.contains("grid") && !narrow.contains("close"), "{narrow}");
     }
 
     /// Where `needle` is drawn in the footer of `deck`.
@@ -1109,7 +922,7 @@ mod tests {
         for (needle, c) in [
             ("new", 'n'),
             ("Alt+W", 'w'),
-            ("zoom", 'z'),
+            ("grid", 'z'),
             ("help", 'h'),
             ("Alt+Q", 'q'),
         ] {
@@ -1122,10 +935,29 @@ mod tests {
             key(&deck, column(&deck, "switch")),
             Some((KeyCode::Down, KeyModifiers::ALT))
         );
-        assert_eq!(key(&deck, column(&deck, "Alt+↑") - 3), None, "between two hints");
+        assert_eq!(key(&deck, column(&deck, "Alt+↑") - 2), None, "between two hints");
         assert_eq!(key(&deck, 119), None);
         deck.mode = Mode::Help;
         assert_eq!(key(&deck, 2), None, "a dialog's footer");
+    }
+
+    #[test]
+    fn unread_alerts_are_counted_at_the_end_of_the_chords() {
+        let mut deck = Deck::new(crate::app::Prefix(']'), "/tmp".into());
+        assert!(!footer_text(&deck, 80).contains("alert"));
+        deck.unread = 2;
+        assert!(footer_text(&deck, 80).ends_with("quit     2 alerts "));
+        let on: Vec<u16> = (0..80).filter(|&x| is_alert_count(&deck, 80, x)).collect();
+        assert_eq!(on, (71..79).collect::<Vec<_>>());
+        for width in 0..80 {
+            // The chords make room for it.
+            assert!(
+                footer_text(&deck, width).ends_with("2 alerts ") || width < 10,
+                "{width}"
+            );
+        }
+        deck.mode = Mode::Help;
+        assert!(!footer_text(&deck, 80).contains("alert") && !is_alert_count(&deck, 80, 72));
     }
 
     #[test]
@@ -1134,19 +966,12 @@ mod tests {
         assert!(footer_text(&deck, 80).contains("Alt+N"));
         deck.mode = Mode::Log { sel: 0 };
         let log = footer_text(&deck, 80);
-        assert!(log.contains("LOG") && log.contains("go to pane"), "{log}");
+        assert!(log.contains("Alerts") && log.contains("go to pane"), "{log}");
         assert!(!log.contains("Alt+") && !log.contains("then"), "no prefix keys: {log}");
         deck.mode = Mode::Rename { input: String::new() };
-        assert!(footer_text(&deck, 80).contains("RENAME"));
+        assert!(footer_text(&deck, 80).contains("Rename"));
         for mode in [Mode::Normal, Mode::Prefix, Mode::Scroll] {
             assert!(dialog_footer(&mode).is_none(), "{mode:?}");
         }
-    }
-
-    #[test]
-    fn four_panes_make_a_two_by_two() {
-        let t = tile(Rect::new(0, 0, 80, 20), 4);
-        assert_eq!(t[0].1, Rect::new(0, 0, 40, 10));
-        assert_eq!(t[3].1, Rect::new(40, 10, 40, 10));
     }
 }

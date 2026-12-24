@@ -1,100 +1,197 @@
-//! A pane: the agent's own screen inside a titled border.
+//! A pane: a title line, and the program's own screen under it.
 
-use super::{Info, rounded, theme};
+use super::sidebar::{clip_start, state_style, waits};
+use super::{Info, clip, spans_width, theme};
 use crate::client::RemotePane;
 use crate::frame::{self as screen, Rgbish, Run, Underline};
-use crate::model::{Status, clip};
+use crate::model::{self as fmt, Status};
 use crate::pty::Kind;
+use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+/// What is around a pane on the screen, as far as its title has to say something of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    /// Whether there are others beside it.
+    pub tiled: bool,
+    /// Whether the list of all panes is on the screen.
+    pub beside_list: bool,
+    /// How many panes there are, and how many of the others need somebody.
+    pub panes: usize,
+    pub waiting: usize,
+}
+
 /// Draws the pane and returns where the cursor goes, when it is shown.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     f: &mut Frame,
     rect: Rect,
     pane: &RemotePane,
     info: &Info,
+    place: Place,
     show_cursor: bool,
-    tick: u64,
+    now: DateTime<Utc>,
+    zone: FixedOffset,
 ) -> Option<(u16, u16)> {
-    let t = theme::t();
-    let accent = theme::accent(info.kind);
-    let border = if info.needs_you() {
-        if theme::pulse_on(tick) { t.warn } else { t.surface_hi }
-    } else if info.focused {
-        accent
-    } else {
-        t.surface_hi
-    };
-
-    // A name given by the user wins over the title the program set.
-    let name = match &info.name {
-        Some(n) => n.clone(),
-        None if !info.window_title.is_empty() => info.window_title.clone(),
-        None => info.project.clone(),
-    };
-    let name = clip(&name, (rect.width as usize).saturating_sub(24).max(8));
-    let head = if info.focused {
-        theme::label(accent)
-    } else {
-        theme::muted().add_modifier(Modifier::BOLD)
-    };
-    let mut block = rounded(border).title(Line::from(vec![
-        Span::styled(format!(" {} {} ", info.number, info.kind.label()), head),
-        Span::styled(format!(" {name} "), theme::muted()),
-    ]));
-    match info.status() {
-        Some(Status::NeedsYou { .. }) => {
-            let mark = if theme::pulse_on(tick) { "▲" } else { "△" };
-            block = block.title_top(
-                Line::from(Span::styled(format!(" {mark} NEEDS YOU "), theme::label(t.warn))).right_aligned(),
-            );
-        }
-        Some(Status::RateLimited { .. }) => {
-            block = block.title_top(Line::from(Span::styled(" ◼ LIMITED ", theme::label(t.bad))).right_aligned());
-        }
-        Some(st) => {
-            let (mark, style) = theme::status_mark(st, tick);
-            block =
-                block.title_top(Line::from(Span::styled(format!(" {mark} {} ", st.label()), style)).right_aligned());
-        }
-        None => {}
-    }
-    let inner = super::inner(rect);
+    let inside = super::inside(rect);
     // None until the first one has come: the pane is drawn empty for that moment.
     let picture = pane.picture.as_ref();
     let offset = picture.map_or(0, |p| p.offset);
-    let note = if offset > 0 {
-        let note = format!(" scrollback · {offset} lines up ");
-        Some(Line::from(Span::styled(note, Style::new().fg(theme::t().warn))))
-    } else if info.exited {
-        Some(exit_note(info.exit_code, info.kind == Kind::Shell))
-    } else {
-        None
-    };
-    // A context past the warning line shows on the left of the bottom border; the note on the
-    // right wins when both do not fit.
-    let note_w = note.as_ref().map_or(0, Line::width);
-    let badge = context_badge(info.context_fraction()).filter(|b| b.width() + note_w + 3 <= rect.width as usize);
-    // Another client's size is said where there is room left for it, next to the note, and never cut:
-    // it explains what is seen, the rest asks for something to be done.
-    let others = picture.is_some_and(|p| p.others_size && !has_size(&p.frame, inner));
-    let others = others.then(|| Line::from(Span::styled(" size set by another client ", theme::faint())));
-    let taken: usize = [&badge, &note].into_iter().flatten().map(|l| l.width() + 1).sum();
-    let others = others.filter(|l| taken + l.width() + 2 <= rect.width as usize);
-    if let Some(badge) = badge {
-        block = block.title_bottom(badge);
-    }
-    for right in [others, note].into_iter().flatten() {
-        block = block.title_bottom(right.right_aligned());
-    }
-    f.render_widget(block, rect);
+    let others = picture.is_some_and(|p| p.others_size && !has_size(&p.frame, inside));
 
-    let cursor = picture.and_then(|p| draw_frame(f.buffer_mut(), inner, &p.frame));
+    let marked = info.focused && place.tiled;
+    let bar = Span::styled(if marked { "▌" } else { " " }, Style::new().fg(theme::t().accent));
+    let mut line = Line::from(bar);
+    let title = Title::of(info, place, offset, others, now, zone);
+    line.spans
+        .extend(title.fitted(usize::from(rect.width).saturating_sub(2)));
+    let row = Rect {
+        height: rect.height.min(1),
+        ..rect
+    };
+    f.render_widget(line, row);
+
+    let cursor = picture.and_then(|p| draw_frame(f.buffer_mut(), inside, &p.frame));
     cursor.filter(|_| show_cursor && offset == 0 && !info.exited)
+}
+
+/// A part of a title line, and how long it stays when there is no room for all: the lowest goes first.
+struct Part {
+    spans: Vec<Span<'static>>,
+    stays: u8,
+}
+
+/// What a title line says, on its left and on its right.
+#[derive(Default)]
+struct Title {
+    left: Vec<Part>,
+    right: Vec<Part>,
+}
+
+/// Between two parts.
+const DOT: &str = " · ";
+/// Between the left and the right, at least.
+const APART: usize = 3;
+
+impl Title {
+    fn of(info: &Info, place: Place, offset: u32, others_size: bool, now: DateTime<Utc>, zone: FixedOffset) -> Title {
+        let t = theme::t();
+        let mut title = Title::default();
+        let muted = |text: String| vec![Span::styled(text, theme::muted())];
+
+        let name_style = if info.focused && place.tiled {
+            theme::loud(t.accent)
+        } else {
+            theme::bold()
+        };
+        let (mark, mark_style) = info.mark();
+        title.left(
+            100,
+            vec![
+                Span::styled(mark, mark_style),
+                Span::raw(" "),
+                Span::styled(info.display_name().to_string(), name_style),
+            ],
+        );
+        title.left(70, muted(info.kind.label().into()));
+        let session = info.session.as_ref();
+        if let Some(model) = session.and_then(|s| s.model.as_deref()) {
+            title.left(50, muted(fmt::model(Some(model))));
+        }
+        let mut state = info.state(now, zone);
+        if let Some(Status::NeedsYou { since, .. }) = info.status().filter(|_| !info.exited)
+            && let waited = (now - *since).num_seconds()
+            && waited >= 60
+        {
+            state = format!("{state} for {}", fmt::age(waited));
+        }
+        title.left(90, vec![Span::styled(state, state_style(info))]);
+
+        if offset > 0 {
+            let up = format!("scrollback · {offset} lines up");
+            title.right(95, vec![Span::styled(up, Style::new().fg(t.accent))]);
+        } else if info.exited && info.focused {
+            title.right(80, exit_keys(info.kind == Kind::Shell));
+        }
+        if !place.beside_list && place.waiting > 0 && !place.tiled {
+            title.right(85, vec![Span::styled(waits(place.waiting), theme::loud(t.warn))]);
+        }
+        if let Some((used, style)) = info.context() {
+            title.right(
+                60,
+                vec![Span::styled(used, style), Span::styled(" context", theme::muted())],
+            );
+        }
+        if let Some(s) = session {
+            title.right(55, muted(fmt::cost(s.cost_usd)));
+            title.right(20, muted(format!("{} tokens", fmt::tokens(s.tokens.total()))));
+        }
+        if others_size {
+            // It explains what is seen, and the rest asks for something to be done.
+            title.right(40, muted("size set by another client".into()));
+        }
+        title.right(30, muted(folder(&info.cwd)));
+        if !place.beside_list && !place.tiled && place.panes > 1 {
+            title.right(75, muted(format!("{}/{}", info.number, place.panes)));
+        }
+        title
+    }
+
+    fn left(&mut self, stays: u8, spans: Vec<Span<'static>>) {
+        self.left.push(Part { spans, stays });
+    }
+
+    fn right(&mut self, stays: u8, spans: Vec<Span<'static>>) {
+        self.right.push(Part { spans, stays });
+    }
+
+    /// The parts that fit in `width` cells together, the right ones at its end. The name is all that is ever cut.
+    fn fitted(mut self, width: usize) -> Vec<Span<'static>> {
+        while self.width() > width {
+            let parts = self.left.iter().chain(&self.right);
+            let Some(lowest) = parts.map(|part| part.stays).min().filter(|&stays| stays < 100) else {
+                break;
+            };
+            self.left.retain(|part| part.stays != lowest);
+            self.right.retain(|part| part.stays != lowest);
+        }
+        let mut spans = joined(self.left);
+        let over = spans_width(&spans).saturating_sub(width);
+        if over > 0
+            && let Some(name) = spans.last_mut()
+        {
+            name.content = clip(&name.content, name.width().saturating_sub(over)).into();
+        }
+        let right = joined(self.right);
+        let blank = width.saturating_sub(spans_width(&spans) + spans_width(&right));
+        spans.push(Span::raw(" ".repeat(blank)));
+        spans.extend(right);
+        spans
+    }
+
+    fn width(&self) -> usize {
+        let side = |parts: &[Part]| {
+            let texts: usize = parts.iter().map(|part| spans_width(&part.spans)).sum();
+            texts + super::cells(DOT) * parts.len().saturating_sub(1)
+        };
+        let right = side(&self.right);
+        side(&self.left) + right + if right > 0 { APART } else { 0 }
+    }
+}
+
+fn joined(parts: Vec<Part>) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for part in parts {
+        if !spans.is_empty() {
+            spans.push(Span::styled(DOT, theme::faint()));
+        }
+        spans.extend(part.spans);
+    }
+    spans
 }
 
 /// Whether `frame` is of the size a program gets that is shown in `area`.
@@ -103,33 +200,30 @@ fn has_size(frame: &screen::Frame, area: Rect) -> bool {
     (frame.rows, frame.cols) == (area.height.max(2), area.width.max(2))
 }
 
-/// ` ctx 92% ` as a label in the gauge's colour, once the context reaches the warning line.
-fn context_badge(frac: Option<f64>) -> Option<Line<'static>> {
-    let frac = frac.filter(|&f| f >= crate::context::WARN_AT)?;
-    Some(Line::from(Span::styled(
-        format!(" ctx {:.0}% ", frac * 100.0),
-        theme::label(theme::fill(frac)),
-    )))
+/// The end of `path`, from a folder on, where it is a long one.
+fn folder(path: &str) -> String {
+    const MAX: usize = 28;
+    let short = clip_start(path, MAX);
+    match short
+        .strip_prefix('…')
+        .and_then(|tail| tail.find('/').map(|at| &tail[at..]))
+    {
+        Some(tail) => format!("…{tail}"),
+        None => short,
+    }
 }
 
-/// ` exited (code N) · Alt+R restart · Alt+⇧R resume · Alt+W close `: what happened, then the
-/// chords that deal with it. A shell has nothing to resume.
-fn exit_note(code: Option<u32>, shell: bool) -> Line<'static> {
-    let t = theme::t();
-    let code = code.map(|c| format!(" (code {c})")).unwrap_or_default();
-    let mut spans = vec![Span::styled(format!(" exited{code}"), Style::new().fg(t.bad).bold())];
+/// The chords that deal with a program that has ended. A shell has nothing to resume.
+fn exit_keys(shell: bool) -> Vec<Span<'static>> {
     let keys: &[(&str, &str)] = if shell {
         &[("Alt+R", "restart"), ("Alt+W", "close")]
     } else {
         &[("Alt+R", "restart"), ("Alt+⇧R", "resume"), ("Alt+W", "close")]
     };
-    for (k, what) in keys {
-        spans.push(Span::styled(" · ", theme::faint()));
-        spans.push(Span::styled(*k, Style::new().fg(t.ink).bold()));
-        spans.push(Span::styled(format!(" {what}"), theme::muted()));
-    }
-    spans.push(Span::raw(" "));
-    Line::from(spans)
+    let hint =
+        |(key, what): &(&'static str, &str)| vec![Span::raw(*key), Span::styled(format!(" {what}"), theme::muted())];
+    let hints = keys.iter().map(hint);
+    hints.collect::<Vec<_>>().join(&Span::raw("  "))
 }
 
 /// Copies a screen into the buffer, cut to `area`. Returns the cursor cell, if visible.
@@ -314,18 +408,134 @@ mod tests {
         assert_eq!(cursor, Some((81, 24)));
     }
 
-    /// The bottom border of a pane `width` wide, scrolled `offset` rows back, whose size is another client's.
-    fn border(width: u16, offset: u32, exited: bool, context: u64) -> String {
-        bottom(&drawn((40, 200), width, offset, exited, context))
+    fn info() -> Info {
+        let now = chrono::Utc::now();
+        let mut session = Session::new(Agent::Claude, "abc", Path::new("/work"), now, Status::Idle);
+        session.model = Some("claude-opus-5-5".into());
+        session.context_tokens = 44_000;
+        session.tokens.input = 44_000;
+        session.cost_usd = Some(0.05);
+        Info {
+            number: 1,
+            kind: Kind::Claude,
+            project: "work".into(),
+            name: None,
+            window_title: String::new(),
+            cwd: "~/work".into(),
+            focused: true,
+            exited: false,
+            exit_code: None,
+            pid: Some(1),
+            session: Some(session),
+            ctx_level: 0,
+            busy: None,
+        }
     }
 
-    fn bottom(buf: &Buffer) -> String {
-        let y = buf.area.bottom() - 1;
-        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    const ALONE: Place = Place {
+        tiled: false,
+        beside_list: true,
+        panes: 1,
+        waiting: 0,
+    };
+
+    /// The title of `info` in `width` cells, scrolled `offset` rows back.
+    fn title(info: &Info, place: Place, offset: u32, others_size: bool, width: usize) -> String {
+        let zone = FixedOffset::east_opt(0).unwrap();
+        let title = Title::of(info, place, offset, others_size, chrono::Utc::now(), zone);
+        let line = Line::from(title.fitted(width));
+        assert!(line.width() <= width, "{width}: {line}");
+        line.to_string()
+    }
+
+    #[test]
+    fn a_title_says_less_the_narrower_it_is() {
+        let says = |width| {
+            let title = title(&info(), ALONE, 0, false, width);
+            title.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            says(100),
+            "○ work · claude · opus-5-5 · idle 22% context · $0.05 · 44k tokens · ~/work"
+        );
+        assert_eq!(
+            says(65),
+            "○ work · claude · opus-5-5 · idle 22% context · $0.05 · ~/work"
+        );
+        assert_eq!(says(55), "○ work · claude · opus-5-5 · idle 22% context · $0.05");
+        assert_eq!(says(45), "○ work · claude · idle 22% context · $0.05");
+        assert_eq!(says(30), "○ work · claude · idle");
+        assert_eq!(says(15), "○ work · idle");
+        assert_eq!(says(8), "○ work");
+        assert_eq!(says(5), "○ wo…");
+        says(3);
+    }
+
+    #[test]
+    fn a_program_that_ended_has_its_code_and_the_keys_that_deal_with_it() {
+        let mut gone = Info {
+            exited: true,
+            exit_code: Some(3),
+            ..info()
+        };
+        let keys = "Alt+R restart  Alt+⇧R resume  Alt+W close";
+        let text = title(&gone, ALONE, 0, false, 90);
+        assert!(
+            text.starts_with("× work · claude") && text.contains("exited (3)"),
+            "{text}"
+        );
+        assert!(text.contains(keys), "{text}");
+        gone.kind = Kind::Shell;
+        assert!(title(&gone, ALONE, 0, false, 90).contains("Alt+R restart  Alt+W close"));
+        // The chords go to the focused one.
+        gone.focused = false;
+        assert!(!title(&gone, ALONE, 0, false, 90).contains("Alt+"));
+    }
+
+    #[test]
+    fn without_the_list_a_title_says_who_else_there_is() {
+        let hidden = Place {
+            beside_list: false,
+            panes: 4,
+            waiting: 1,
+            ..ALONE
+        };
+        let text = title(&info(), hidden, 0, false, 50);
+        assert!(text.contains("! 1 needs you") && text.ends_with("1/4"), "{text}");
+        assert!(!title(&info(), ALONE, 0, false, 200).contains("1/1"));
+        let grid = Place { tiled: true, ..hidden };
+        assert!(
+            !title(&info(), grid, 0, false, 200).contains("1/4"),
+            "they are to be seen"
+        );
+    }
+
+    #[test]
+    fn a_title_says_for_how_long_it_has_been_needed() {
+        let mut waits = info();
+        let mut since = |minutes| {
+            let since = chrono::Utc::now() - chrono::TimeDelta::minutes(minutes);
+            let what = "permission: Bash".into();
+            waits.session.as_mut().unwrap().status = Status::NeedsYou { what, since };
+            title(&waits, ALONE, 0, false, 60)
+        };
+        assert!(since(3).contains("needs you for 3m"));
+        assert!(since(0).contains("needs you   "), "no seconds that would have to go on");
+    }
+
+    #[test]
+    fn a_long_folder_is_cut_at_a_folder() {
+        assert_eq!(folder("~/web"), "~/web");
+        assert_eq!(
+            folder("~/Documents/HackClub/StallDeckApp/gui"),
+            "…/HackClub/StallDeckApp/gui"
+        );
+        let long = "x".repeat(40);
+        assert_eq!(folder(&long).chars().count(), 28);
     }
 
     /// A pane of `width` by 6 with a picture of `rows` by `cols`, at a size that another client gave.
-    fn drawn((rows, cols): (u16, u16), width: u16, offset: u32, exited: bool, context: u64) -> Buffer {
+    fn drawn((rows, cols): (u16, u16), width: u16, offset: u32) -> String {
         let mut remote = Remote::new();
         remote.apply(DaemonMsg::Panes(vec![PaneMeta {
             id: 1,
@@ -334,7 +544,7 @@ mod tests {
             name: None,
             title: String::new(),
             pid: Some(1),
-            exited,
+            exited: false,
             exit_code: None,
             rows: 40,
             cols: 200,
@@ -357,82 +567,43 @@ mod tests {
             history: 100,
             offset,
         }));
-        let mut session = Session::new(
-            Agent::Claude,
-            "abc",
-            Path::new("/work"),
-            chrono::Utc::now(),
-            Status::Idle,
-        );
-        session.model = Some("claude-opus-5-5".into());
-        session.context_tokens = context;
-        let info = Info {
-            number: 1,
-            kind: Kind::Claude,
-            project: "work".into(),
-            name: None,
-            window_title: String::new(),
-            cwd: "/work".into(),
-            focused: true,
-            exited,
-            exit_code: None,
-            pid: Some(1),
-            session: Some(session),
-            ctx_level: 0,
-            busy: None,
-        };
         let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
         let rect = Rect::new(0, 0, width, 6);
         let pane = remote.pane(1).expect("the pane");
+        let (now, zone) = (chrono::Utc::now(), FixedOffset::east_opt(0).unwrap());
         terminal
             .draw(|f| {
-                render(f, rect, pane, &info, false, 0);
+                render(f, rect, pane, &info(), ALONE, false, now, zone);
             })
             .unwrap();
-        terminal.backend().buffer().clone()
+        let buf = terminal.backend().buffer();
+        (0..width).map(|x| buf[(x, 0)].symbol()).collect()
     }
 
     #[test]
     fn only_a_size_other_than_this_clients_own_is_noted() {
-        // The inside of a pane of 60 by 6 is 4 rows by 58 columns.
-        let noted = |size| bottom(&drawn(size, 60, 0, false, 0)).contains("size set by another client");
-        assert!(!noted((4, 58)), "its own size, whoever gave it");
-        assert!(noted((5, 58)), "another number of rows");
-        assert!(noted((4, 59)), "another number of columns");
+        // The inside of a pane of 90 by 6 is 5 rows by 88 columns.
+        let noted = |size| drawn(size, 90, 0).contains("size set by another client");
+        assert!(!noted((5, 88)), "its own size, whoever gave it");
+        assert!(noted((6, 88)), "another number of rows");
+        assert!(noted((5, 89)), "another number of columns");
         // No program has a screen under 2 by 2, so that is what a smaller inside gets.
         assert!(has_size(&full_of_x(2, 10), Rect::new(0, 0, 10, 1)));
         assert!(has_size(&full_of_x(10, 2), Rect::new(0, 0, 1, 10)));
     }
 
     #[test]
-    fn the_note_of_another_clients_size_is_the_first_to_go_where_the_border_is_short() {
-        let note = " size set by another client ";
-        // Alone it needs its own width and the two corners.
-        assert!(border(30, 0, false, 0).contains(note));
-        assert!(!border(29, 0, false, 0).contains("size"), "not cut off in the middle");
-        let cell = &drawn((40, 200), 30, 0, false, 0)[(2, 5)];
-        assert_eq!(cell.symbol(), "s");
-        assert_eq!((Some(cell.fg), cell.modifier), (theme::faint().fg, Modifier::empty()));
-
-        let wide = border(100, 7, false, 0);
-        let (at, scrolled) = (wide.find(note), wide.find(" scrollback · 7 lines up "));
-        assert!(at < scrolled && at.is_some(), "{wide}");
-        let narrow = border(50, 7, false, 0);
+    fn the_note_of_another_clients_size_goes_before_what_has_to_be_seen() {
+        let wide = drawn((40, 200), 130, 7);
+        assert!(
+            wide.contains("scrollback · 7 lines up") && wide.contains("size set by another client"),
+            "{wide}"
+        );
+        let narrow = drawn((40, 200), 60, 7);
         assert!(
             narrow.contains("scrollback · 7 lines up") && !narrow.contains("size"),
             "{narrow}"
         );
-
-        let exited = border(60, 0, true, 0);
-        assert!(
-            exited.contains("Alt+⇧R resume · Alt+W close") && !exited.contains("size"),
-            "{exited}"
-        );
-
-        let badge = border(42, 0, false, 190_000);
-        assert!(badge.contains("ctx 95%") && badge.contains(note), "{badge}");
-        let badge = border(36, 0, false, 190_000);
-        assert!(badge.contains("ctx 95%") && !badge.contains("size"), "{badge}");
     }
 
     #[test]
@@ -486,24 +657,6 @@ mod tests {
             run_style(&run("x", Rgbish::Default, Attrs::default(), 1, false)).add_modifier,
             Modifier::empty()
         );
-    }
-
-    #[test]
-    fn the_exit_note_names_the_keys() {
-        let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
-        assert_eq!(
-            text(exit_note(Some(3), false)),
-            " exited (code 3) · Alt+R restart · Alt+⇧R resume · Alt+W close "
-        );
-        assert_eq!(text(exit_note(None, true)), " exited · Alt+R restart · Alt+W close ");
-    }
-
-    #[test]
-    fn the_context_badge_appears_from_85_percent() {
-        let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
-        assert!(context_badge(Some(0.84)).is_none());
-        assert!(context_badge(None).is_none());
-        assert_eq!(context_badge(Some(0.92)).map(text).as_deref(), Some(" ctx 92% "));
     }
 
     #[test]

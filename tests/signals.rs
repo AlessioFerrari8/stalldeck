@@ -89,14 +89,14 @@ fn sigint_restores_the_terminal() {
 }
 
 /// With colours switched off by crossterm, a colour change would still print an empty SGR
-/// (`ESC [ m`), which resets every attribute, so the reverse-video chips of the mono theme
-/// would lose their reverse.
+/// (`ESC [ m`), which resets every attribute, so the bold names of the mono theme would not
+/// be bold.
 #[test]
-fn no_color_keeps_reverse_video() {
+fn no_color_keeps_bold() {
     let out = printed_until_killed_by("TERM", &[("NO_COLOR", "1")]);
     assert_restored(&out, "TERM");
     let text = String::from_utf8_lossy(&out);
-    assert!(has(&out, b"\x1b[7m"), "no reverse video: {text:?}");
+    assert!(has(&out, b"\x1b[1m"), "nothing is bold: {text:?}");
     assert!(!has(&out, b"\x1b[m"), "an empty SGR resets the attributes: {text:?}");
     assert!(!has(&out, b"\x1b[;m"), "an empty SGR resets the attributes: {text:?}");
 }
@@ -590,11 +590,14 @@ fn a_pane_has_the_environment_of_the_client_that_opened_it() {
     let mut second = scene.on_a_terminal(cmd);
     second.types("echo \"<$VIRTUAL_ENV|$NO_COLOR>\"\r");
     wait_for("the second client's variable", || second.shows("</second|>"));
-    assert!(has(&second.printed(), b"\x1b[7m"), "the mono theme is this client's");
-    // The first one draws on in colour, with the new pane's tab beside its own.
-    wait_for("the second pane", || first.shows("2 shell"));
-    assert!(has(&first.printed(), b"\x1b[38;5;"), "256 colours, out of its TERM");
-    assert!(!has(&first.printed(), b"\x1b[7m"));
+    // The bar of the focused entry has the accent, which is none in the mono theme.
+    let accent = b"\x1b[38;5;173";
+    assert!(!has(&second.printed(), accent), "the mono theme is this client's");
+    // The first one draws on in colour, with the new pane's entry under its own.
+    wait_for("the second pane", || {
+        first.screen().iter().filter(|row| row.contains("shell │")).count() == 2
+    });
+    assert!(has(&first.printed(), accent), "256 colours, out of its TERM");
 }
 
 #[test]
@@ -632,17 +635,16 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
     deck.types("xr");
     wait_for("a new daemon", || scene.socket().exists());
     // An empty deck says how to start.
-    wait_for("the empty deck", || deck.shows("Several"));
+    wait_for("the empty deck", || {
+        deck.on_screen("Several") && deck.on_screen("Alt+Q")
+    });
     assert!(
         !deck.shows("the daemon died"),
         "it was told to end, and its panes with it"
     );
     // The daemon goes again, and this time so does the deck: its last word is why.
     assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
-    wait_for("the second loss", || {
-        let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
-        printed.matches("reconnect ·").count() >= 2
-    });
+    wait_for("the second loss", || deck.on_screen("r reconnect"));
     deck.types("q");
     assert_eq!(deck.ends(), 0);
     let after = after_the_screen(&deck);
@@ -668,7 +670,7 @@ fn deck_of_a_dead_daemon(scene: &Scene) -> OnTerminal {
 /// The way back that the deck names, and that it leads there.
 fn the_panes_come_back(scene: &Scene) {
     let deck = scene.on_a_terminal(scene.deck(&["--last", "--resume"]));
-    wait_for("the pane", || deck.on_screen("1 shell"));
+    wait_for("the pane", || deck.on_screen("· shell ·"));
     let panes = scene.attach().until("the panes", |msg| match msg {
         DaemonMsg::Panes(panes) => Some(panes.len()),
         _ => None,

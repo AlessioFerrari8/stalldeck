@@ -102,12 +102,11 @@ fn a_note_of_the_daemons_start_is_news_to_who_started_it() {
     let scene = scene("tap-launch-note");
     let mut cmd = scene.deck(&["shell"]);
     cmd.env("STALLDECK_CLAUDE_TAP", "sometimes");
-    // The header counts it as unread, beside the flash in the footer.
     let first = OnTerminal::start(cmd);
-    wait_for("the note", || first.shows("limits:") && first.shows("! 1"));
+    wait_for("the note", || first.shows("limits:"));
     let second = OnTerminal::start(scene.deck(&[]));
     wait_for("the last row", || second.shows("Alt+Q"));
-    assert!(!second.shows("limits:") && !second.shows("! 1"));
+    assert!(!second.shows("limits:") && !second.on_screen("1 alert"));
 }
 
 #[test]

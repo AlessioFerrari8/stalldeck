@@ -1,15 +1,15 @@
 # stalldeck
 
-**tmux for your AI coding agents, with a live card for each one.**
+**tmux for your AI coding agents, with what each one is doing beside them.**
 
-![stalldeck: three Claude Code panes and a shell; the first one asks for a permission and its card turns amber](demo/stalldeck.gif)
+![stalldeck: three Claude Code panes and a shell; the first one asks for a permission](demo/stalldeck.gif)
 
 You run Claude Code in one terminal, Gemini CLI in another, Codex, agy or opencode in more, and every few
 minutes you go round them to see who is waiting for you, whose context is nearly full and what
-it has all cost. `stalldeck` runs them **in one terminal**, one at a time or tiled, and keeps a
-card next to them: status, model, project, a context gauge, tokens, cost and a sparkline of
-activity. **When an agent asks for a permission its card and its tab turn amber, the header
-counts it and the footer names it, whichever pane you are looking at; `Alt+J`
+it has all cost. `stalldeck` runs them **in one terminal**, one at a time or tiled, with a
+list beside them: the state of each, the tool it is using, how full its context is, and what
+it has all cost. **When an agent asks for a permission the list says `needs you` in amber and the
+footer names it, whichever pane you are looking at; `Alt+J`
 takes you to it.**
 
 The panes belong to a daemon that stalldeck starts for you, not to your terminal. Close the
@@ -17,13 +17,13 @@ window, run `stalldeck` again, and they are all still there.
 
 - **Real terminals.** Each pane is a full terminal: colours, cursor and function keys, paste,
   window title, scrollback.
-- **Needs you.** Permission prompts and questions turn the card amber, with a desktop
+- **Needs you.** Permission prompts and questions turn the entry amber, with a desktop
   notification and the terminal bell.
-- **Context at a glance.** A gauge per agent shows how much of its context window the prompt
+- **Context at a glance.** A percentage per agent says how much of its context window the prompt
   fills. At 85 % and again at 95 % the deck warns once.
 - **Tokens and cost** per agent and for every session since the daemon started, closed panes
   included (`Ctrl-]` `$`).
-- **Alert log** (`Ctrl-]` `!`), **inspector** (`Ctrl-]` `i`), **limits dock**, **restart and
+- **Alert log** (`Ctrl-]` `!`), **inspector** (`Ctrl-]` `i`), **limits**, **restart and
   resume**, **layouts**, one pane at full size or all of them tiled.
 - **Any program.** `shell` panes sit next to the agents (tests, logs, `git`).
 
@@ -118,7 +118,7 @@ The common commands are one chord:
 | `Alt+Z` | one pane ↔ all panes tiled |
 | `Alt+R` | restart an exited pane: same slot, kind and directory |
 | `Alt+Shift+R` | the same, resuming the agent's last session |
-| `Alt+S` | sidebar on / off |
+| `Alt+S` | list on / off |
 | `Alt+H` | help |
 | `Alt+Q` | detach: leave the deck, every pane goes on running |
 
@@ -145,7 +145,8 @@ agent's `Alt+↑`), press the prefix and then the chord: the program gets it.
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
 | any of the chords above | send that chord to the program |
 
-A click on a tab, a pane or a card focuses it; a click on a chord in the footer does it; the
+A click on a pane or on its entry in the list focuses it; one on `+ New agent` opens the dialog,
+where the kinds can be clicked too; one on a chord in the footer does it; the
 wheel scrolls the history of the pane under the pointer.
 
 ## What survives what
@@ -176,7 +177,7 @@ with them.
 
 **Several terminals** can attach at once. Each has its own focus, zoom and scroll position. A
 pane has one size, that of the terminal that last typed into it or attached showing it; the
-others mark its border `size set by another client`, and a smaller one sees only the top left
+others say `size set by another client` in its title, and a smaller one sees only the top left
 of it until you type there. Inside a pane `stalldeck` does not attach to the deck it is in; `ls`,
 `kill-server` and a deck with another `--socket` work there.
 
@@ -254,35 +255,46 @@ stalldeck · cost by session (API-equivalent)
 
 That is what `--summary` and `kill-server` print.
 
-## The cards
+## The list
+
+```
+ StallDeck                $0.05
+
+▌● api                   claude
+▌  Read server.rs           22%
+
+ ! web                   claude
+   needs you  Bash(npm t…   31%
+
+ ○ docs                     agy
+   idle
+
+ + New agent
+```
 
 | | |
 |---|---|
-| Border | the model and the session's age |
-| Status | working, idle, **needs you** (for how long), rate-limited (until when), exited |
-| Doing now | the request it waits on; otherwise its latest tool call (`✎` edits, `$` shell, `◔` reads, `⌕` searches, `•` other); otherwise `idle since 3m` |
-| Context | the latest prompt over the model's window; amber at 60 %, red at 85 % |
-| Tokens, cost | summed over the session; cost is API-equivalent |
-| Sparkline | tokens per minute over the last 12 minutes |
+| Top | the cost of every session so far, API-equivalent |
+| Mark | `●` working, `◐` working but quiet, `!` **needs you**, `■` rate-limited, `○` idle, `×` ended, `•` a shell that runs |
+| Second line | the request it waits with; otherwise its latest tool call while it works; otherwise its state |
+| Percentage | the latest prompt over the model's window; amber at 60 %, red at 85 % |
 
-A shell has a smaller card: running or exited, and its directory or window title. How a
+The list needs 72 columns. The title line of a pane has its name, kind, model and state, then context,
+cost, tokens and folder as far as there is room. How a
 session is matched to its pane is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## The limits dock
+## The limits
 
-At the bottom of the sidebar, per agent kind with a pane open, how much of the 5-hour and
-weekly limits is used and when each resets:
+At the bottom of the list, per agent kind with a pane open, how much of the 5-hour and
+weekly limits is used, and when a window that is nearly full resets:
 
 ```
- ─ limits ──────────────────
- claude  5h ███░ 62% 1h40m
-         wk ██░░ 41% Wed 09:00
- codex   5h █░░░ 12% 3h05m
-         wk ░░░░  3% Sun 18:00
- gemini  limit reached · 2h07m
+ claude  5h 62% · wk 41%
+ codex   5h 91% · resets 1h40m
+ gemini  at its limit · 2h07m
 ```
 
-A window nobody reported shows `–`, an agent with nothing shows `no data`. The numbers are
+A window nobody reported is not shown, nor is an agent with nothing. The numbers are
 read locally: Codex's session log, a rate-limited session, a limit message on a pane's screen,
 and for Claude a **status-line tap**. A Claude pane starts as `claude --settings <file>`, which
 makes Claude run `stalldeck __statusline` as its status line; that command keeps the session id
@@ -334,8 +346,8 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
   session on the 1M window is measured against 200k until its context passes 200k.
 - **No real agent has been run on this version.** The tests and the runs by hand use
   stand-ins. Claude Code, Gemini CLI, Codex, agy and opencode in a pane, and desktop
-  notifications, are still to be checked. Gemini and Codex expose no permission state, so their cards are never amber
-  for "needs you". Nothing of agy's or opencode's files is read: their cards say `working`
+  notifications, are still to be checked. Gemini and Codex expose no permission state, so their entries are never amber
+  for "needs you". Nothing of agy's or opencode's files is read: their entries say `working`
   while they print and `idle` otherwise, their bell goes to the alert log, and they have no
   context, cost or limits.
 - **A subset of the terminal protocol.** No kitty keyboard protocol (Shift+Enter arrives as
@@ -344,10 +356,10 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 - **Reflow on the normal screen only.** Full-screen programs redraw on resize, as the agents do.
 - **Nothing survives the daemon.** Screens and history are not saved to disk; a layout keeps
   which programs ran where.
-- **The limits dock is unverified against real agents.** The tests never start a real Claude,
+- **The limits are unverified against real agents.** The tests never start a real Claude,
   Codex or Gemini. Check Claude's row against `/usage` and Codex's against `/status` before you
   trust it.
-- **The GIF uses stand-in agents**, so it shows no real sessions or money.
+- **The GIF is of an earlier look and uses stand-in agents**, so it shows no real sessions or money.
 - **stalldeck needs the `context_tokens` field** that was added to stalltop for it. Until
   stalltop is published with it, build both from the same checkout pair.
 
@@ -359,7 +371,7 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 
 starts the deck on three stand-in agents and a shell, in a throwaway home with a daemon of its
 own. Press `Alt+↓` and wait a few seconds: the first agent asks for a permission and
-its card turns amber. `Alt+Q` leaves and ends the demo's daemon. It builds with
+its entry turns amber. `Alt+Q` leaves and ends the demo's daemon. It builds with
 `cargo build --release` and runs `target/release/stalldeck`, so leave `CARGO_TARGET_DIR` unset.
 
 ## Roadmap

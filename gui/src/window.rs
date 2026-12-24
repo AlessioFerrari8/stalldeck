@@ -414,7 +414,7 @@ impl App {
     /// The inside of the pane at `at`, when that is in one.
     fn inside(&self, at: Position) -> Option<Rect> {
         let frames = ui::layout(self.area(), &self.deck);
-        let mut insides = frames.panes.iter().map(|(_, pane)| ui::inner(*pane));
+        let mut insides = frames.panes.iter().map(|(_, pane)| ui::inside(*pane));
         insides.find(|inside| inside.contains(at))
     }
 

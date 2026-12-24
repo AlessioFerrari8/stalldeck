@@ -152,7 +152,7 @@ pub fn merge(readings: &[Reading], agent: Agent, window: Window, now: DateTime<U
     })
 }
 
-/// One agent's row of the dock. A window with no surviving reading is None.
+/// What the list says of one agent's limits. A window with no surviving reading is None.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgentLimits {
     pub agent: Agent,
@@ -161,7 +161,7 @@ pub struct AgentLimits {
     pub quota: Option<Shown>,
 }
 
-/// What the dock draws.
+/// What is drawn of the limits.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LimitsView {
     pub agents: Vec<AgentLimits>,

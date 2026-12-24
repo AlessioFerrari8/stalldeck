@@ -1,7 +1,7 @@
 //! What a deck does whatever it is drawn on: how it gets to its daemon, and what the mouse does. The terminal's
 //! loop is in main.rs, and the window's in the crate `gui`.
 
-use crate::app::{Action, Deck};
+use crate::app::{Action, Deck, Mode};
 use crate::client::{self, Link};
 use crate::ctl::ANSWER;
 use crate::daemon::process::Flags;
@@ -11,7 +11,7 @@ use crate::runtime::{self, Place, StartLimits};
 use crate::ui;
 use crate::wake::Wake;
 use anyhow::{Context, Result, bail};
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -171,17 +171,36 @@ impl Way {
     }
 }
 
-/// What the mouse does on a deck of size `area`: a click on a hint of the footer is its key.
+/// What the mouse does on a deck of size `area`: a click on a hint of the footer or on `+ New agent` is its key.
 pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
     let frames = ui::layout(area, deck);
     let at = Position::new(m.column, m.row);
     let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if deck.mode == Mode::NewKind {
+                // The dialog asks which one: a click in it answers, and one beside it takes it away.
+                let (dialog, kinds) = ui::overlay::new_agent_places(area, deck);
+                if let Some((key, _)) = kinds.into_iter().find(|(_, row)| row.contains(at)) {
+                    return deck.on_key(key.into());
+                }
+                if dialog.contains(at) {
+                    return Action::None;
+                }
+                deck.mode = Mode::Normal;
+            }
+            let column = at.x - frames.footer.x;
             if let Some(i) = frames.focus_at(at) {
                 deck.click(i);
+            } else if frames.new.is_some_and(|new| new.contains(at)) {
+                // A dialog keeps the keys, and without a daemon there is nothing to start one.
+                if matches!(deck.mode, Mode::Normal | Mode::Scroll) && deck.lost.is_none() {
+                    return deck.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+                }
+            } else if frames.footer.contains(at) && ui::is_alert_count(deck, frames.footer.width, column) {
+                deck.open_log();
             } else if frames.footer.contains(at)
-                && let Some(key) = ui::footer_key(deck, frames.footer.width, at.x - frames.footer.x)
+                && let Some(key) = ui::footer_key(deck, frames.footer.width, column)
             {
                 return deck.on_key(key);
             }
@@ -204,11 +223,11 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Mode, Prefix};
+    use crate::app::Prefix;
     use crate::client::Incoming;
     use crate::proto::{DaemonMsg, PaneMeta, WireKind};
+    use crate::pty::Kind;
     use chrono::Utc;
-    use crossterm::event::KeyModifiers;
 
     #[test]
     fn a_click_on_a_footer_hint_does_what_it_names() {
@@ -233,6 +252,54 @@ mod tests {
             matches!(at(&mut deck, x), Action::Detach)
         });
         assert!(left, "quit is among them");
+    }
+
+    fn click(deck: &mut Deck, area: Rect, column: u16, row: u16) -> Action {
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        on_mouse(area, deck, event)
+    }
+
+    #[test]
+    fn new_agent_in_the_list_opens_the_dialog_and_a_click_there_chooses() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        let area = Rect::new(0, 0, 100, 30);
+        let new = ui::layout(area, &deck).new.expect("a list");
+        click(&mut deck, area, new.x + 3, new.y);
+        assert_eq!(deck.mode, Mode::NewKind);
+
+        let (dialog, kinds) = ui::overlay::new_agent_places(area, &deck);
+        click(&mut deck, area, dialog.x, dialog.y);
+        assert_eq!(deck.mode, Mode::NewKind, "its border is no kind");
+        let (_, shell) = kinds.last().unwrap();
+        click(&mut deck, area, shell.x, shell.y);
+        assert!(
+            matches!(deck.mode, Mode::NewDir { kind: Kind::Shell, .. }),
+            "{:?}",
+            deck.mode
+        );
+
+        // While that takes the keys, a click on it types nothing.
+        click(&mut deck, area, new.x + 3, new.y);
+        assert!(matches!(&deck.mode, Mode::NewDir { input, .. } if input == "/"));
+        deck.mode = Mode::NewKind;
+        click(&mut deck, area, 0, 0);
+        assert_eq!(deck.mode, Mode::Normal, "a click beside it takes it away");
+        deck.lose("gone");
+        click(&mut deck, area, new.x + 3, new.y);
+        assert_eq!(deck.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_click_on_the_count_of_alerts_opens_the_log() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        deck.unread = 3;
+        click(&mut deck, Rect::new(0, 0, 100, 30), 95, 29);
+        assert_eq!((deck.mode, deck.unread), (Mode::Log { sel: 0 }, 0));
     }
 
     #[test]

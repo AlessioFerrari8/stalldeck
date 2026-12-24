@@ -3,7 +3,7 @@
 stalldeck is one Rust binary on top of a small library crate. A **daemon** owns the panes:
 every program (Claude Code, Gemini CLI, Codex CLI, agy, opencode or a shell) runs on a pseudo-terminal of its
 own, and the daemon emulates its screen. A **client** is what you see: it attaches over a local
-socket, draws the panes next to a card with live numbers and sends what you type. Closing the
+socket, draws the panes next to a list with live numbers and sends what you type. Closing the
 client leaves the daemon and the programs as they are.
 
 ```
@@ -65,7 +65,7 @@ it is not compared: it chooses which daemon is meant.
 | `layout.rs` | saved layouts: format, names, atomic save, load |
 | `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap`, `launch`, `codex`, `banner`, `collect` |
 | `app.rs` | `Deck`, the client's state machine: modes, keys, dialogs, requests, keys held while the panes change |
-| `ui/` | drawing: `mod` (layout, header, footer), `sidebar`, `pane`, `overlay`, `limits`, `theme` |
+| `ui/` | drawing: `mod` (layout, rules, footer), `sidebar`, `pane`, `overlay`, `limits`, `theme` |
 | `front.rs` | what the terminal and the window share: how a client reaches its daemon, starts it and says why it cannot; the mouse |
 | `main.rs` | flags, signals, terminal setup, the client's event loop, the panic hook |
 | `palette.rs`, `usage/` | for later phases: a ranking of commands and a reader of token usage; nothing calls them yet |
@@ -184,7 +184,7 @@ view stays on its text.
 client that last typed in it or attached showing it (`claims.rs`). Drawing a pane takes the size
 from nobody. A client that leaves hands the size to the one, of those showing the pane, that had
 it last or else came to show it last. The others draw the frame clipped or padded and their
-border says `size set by another client`. A program that has exited gets no input, so the client
+title says `size set by another client`. A program that has exited gets no input, so the client
 sends a jump to its last screen instead, and that claims the size.
 
 ## Lifecycle
@@ -391,7 +391,7 @@ drop under 75 % (a `/compact`) re-arms both.
 
 **The ledger.** `Hub` maps `Session::key()` to kind, project, name, model, cost, tokens, first
 and last seen. An entry is replaced on every poll, never added to, since a session's numbers
-already count everything it did. Entries stay when their pane goes, which makes the header's
+already count everything it did. Entries stay when their pane goes, which makes the list's
 total the cost of the daemon's whole life. It travels in `Stats`. `--summary` prints it when a
 client detaches, `kill-server` when the daemon ends.
 
@@ -403,44 +403,33 @@ one-second granularity. The interval is `--interval` (200 ms or more).
 
 Drawing is the client's, from its `Deck` and the copy of the daemon it keeps (`client::Remote`).
 
-`ui::layout(area, deck)` returns `Frames`: the header row, the footer row, the sidebar (only
-when the width is at least 84 columns and it is not hidden), the cards, and the rectangle of
-every visible pane, and the header tabs. It is a pure function of the area and the deck, so
-the mouse handler calls the same code to find what was clicked.
+`ui::layout(area, deck)` returns `Frames`: the footer row, the list (only when the width is at
+least 72 columns and it is not hidden) with its entries, its `+ New agent` row and the rows for the
+limits, the rectangle of every visible pane, and the rules between them all. It is a pure function
+of the area and the deck, so the mouse handler calls the same code to find what was clicked.
 
-- **The header** is a bar on the `surface` tone: the brand, one tab per pane
-  (` {n} {mark} {project} `, the project clipped to 12 characters), and on the right `▲ N`
-  while some agents need you, then cost, tokens and the local time. The focused tab is a label
-  in its agent's colour, a tab that needs you is amber and bold, the others are muted with a
-  coloured mark. `tab_labels(tabs, width)` decides what fits: full labels, then without the
-  project, then the number only, and after that tabs are hidden from the end behind a `+K`
-  (the focused one never is). Every mark is one cell, so `layout` can run it with a
-  placeholder mark and get the same widths `render` draws with; that is how a click finds its
-  tab. With no pane the header says `0 panes`. While alerts are unread it shows `! N` in
-  amber, before the rest of its right end; opening the log clears it.
-- **The footer** lists the chords as chips, with no label; `ZOOM` in the focused agent's colour or
-  `EXITED` in red (with the restart chords) comes first when that holds. A left click on one does it
-  (`footer_key`), and so does one on the chip of the alert bar. After the prefix and while scrolling it starts with `PREFIX` in amber or `SCROLL`
-  in green and lists the keys of that mode. Each hint carries a priority; `fit_hints` drops the
-  lowest (the rightmost first) until the rest fit, keeping their order. An alert or error replaces
-  the row for eight seconds as an amber
-  bar, with a `Alt+J jump` chip while some pane waits and no dialog is open; in the prefix and scroll
-  modes the keys win over the alert.
-- **Cards** have a column of padding inside each side. An agent's card is seven rows (a border
-  around five lines: status, project, doing now, context gauge, cost and sparkline; the model
-  and the session's age sit in the top border), a shell's is four (running or exited with its
-  code; project and window title or directory). While the full heights add up to more than
-  the sidebar, every card is three rows (a border around one line: mark, project, context %).
-  If some still do not fit, the last sidebar row says `+N more` and no card is drawn over it.
-  The status line of an agent that needs you says for how long (`needs you · waiting 2m10s`),
-  of a rate-limited one until when. The **doing now** line shows what a waiting agent asks
-  for, in amber (losing its `permission:` label before it is cut); otherwise the text of the
-  latest `Tool` event of the session (`last_tool` when there is none) after a glyph from
-  `theme::tool_glyph`: `✎` edits, `$` shell, `◔` reads, `⌕` searches, `•` for every other
-  name, which covers Gemini CLI and Codex; with no tool yet, `thinking…` while working and
-  `idle since 3m` otherwise. Once the deck has warned about a context, its percentage is bold
-  red with a `⚠` (`Info::context_alarm`: the deck's level, or what the fraction says before
-  the first poll).
+There are no boxes but the dialogs': a thin rule stands between the list and the panes, between two
+tiles, and above the footer from 16 rows on, and `draw_rules` joins them where they meet.
+
+- **The list** starts with `StallDeck` and the cost of every session so far. An entry has two rows:
+  the mark of the state and the name, with the kind at the right; then what the program is doing, with
+  the percentage of its context at the right. The focused one has a bar in the accent on both.
+  `entries(room, n, focus)` decides how close they are: with a blank row between them, then without,
+  then a row each (mark, name, context), and after that the ones round the focused, with `N more`
+  under them, which also says how many of those need you.
+- **What it is doing** is `needs you` and the request (without its `permission:` label); otherwise,
+  while it works, the text of the latest `Tool` event of the session (`last_tool` when there is none);
+  otherwise the state in words.
+- **The marks** (`theme::status_mark`) tell the states apart by shape as well as by colour: `●`
+  working, `◐` working but quiet, `!` needs you, `■` rate-limited, `○` idle, `×` ended. A shell that
+  runs has a `•`. None of them moves.
+- **The footer** lists the chords, the keys in the terminal's own colour and what they do muted. A left
+  click on one does it (`footer_key`). After the prefix, while scrolling, with one tile zoomed and on a
+  pane whose program has ended, the name of that comes first, and its keys. Each hint carries a priority;
+  `fit_hints` drops the lowest (the rightmost first) until the rest fit, keeping their order. Unread alerts
+  are counted at its end; a click there opens the log, which clears the count. A new alert or an error
+  replaces the row for eight seconds, with `Alt+J jump` while some pane waits and no dialog is open; in
+  the prefix and scroll modes the keys win over the alert.
 - **Panes** are one rectangle in the focused view, or `tile(area, n)` in the grid: columns
   are `ceil(sqrt(n))`, rows are `ceil(n / cols)`, and the last row holds the remainder
   (four panes make 2×2, three make 2+1, five make 3+2). `Deck::zoom` shows the focused pane
@@ -448,21 +437,25 @@ the mouse handler calls the same code to find what was clicked.
   until they are shown again.
 - **The welcome screen** (no pane yet) lists the six kinds with a tick for the ones found on
   `PATH`, and the directory the deck started in.
+- **A pane's title** is one line: mark, name, kind, model and state on the left; context, cost, tokens
+  and folder on the right. Each part has a priority (`Title` in `ui/pane.rs`), and the lowest go until
+  the rest fits; the name is all that is ever cut. The focused tile has the accent on it. The line also
+  says how far up the history is scrolled, that another client set the size, with which keys to deal
+  with a program that ended (`exited (N)` is its state) and, without the list, which pane of how many
+  this is and how many others need you.
 - **A pane's cells** come from the picture the client keeps of the daemon's `Frame`s. A pane whose
-  size another client set is clipped or padded, and its bottom border says so. `ui/pane.rs` copies each cell's text and style
+  size another client set is clipped or padded. `ui/pane.rs` copies each cell's text and style
   into the ratatui buffer; a wide character covers two columns, so later cells stay aligned,
   and one that would cross the pane's edge is drawn as a blank. Inverse and hidden become
   ratatui's `REVERSED` and `HIDDEN`, every kind of underline a plain one. It returns the
   cursor position for the focused pane.
-- **The gauge** shows context used against the window: Claude 200k, Gemini 1M, Codex 272k,
+- **The context** is a percentage of the window: Claude 200k, Gemini 1M, Codex 272k,
   and 1M when the model name carries `[1m]` or `-1m`, or when the context is already larger
   than the window the name implies (`context::effective_window`: Claude Code writes the bare
-  model id to its transcripts even for a 1M session). It fills in eighths of a cell
-  (`▏`…`▉`), and every filled cell takes the colour of its place: green below 60 %, amber
-  below 85 %, red above. The empty part is a faint line with a `┊` tick on each threshold.
-  The percentage turns bold red at 85 %. A shell has no window and no gauge.
+  model id to its transcripts even for a 1M session). It is muted below 60 %, amber below 85 % and
+  red above. A shell has no window and no percentage.
 - **agy and opencode** have no `Agent`: none of their files is read, so they have no session,
-  gauge, cost, limits or ledger row, and their card is a shell's. `PaneState::busy` says
+  context, cost, limits or ledger row. `PaneState::busy` says
   `working` until `pty::BUSY_FOR` after the last output (`Hub::quiet_due` wakes the keeper for
   the change), and `Hub::hear_rings` turns their bell into an alert, at most one per pane in ten
 seconds.
@@ -471,22 +464,12 @@ seconds.
   tokens cannot give this, because they keep growing after the context is compacted. For
   Codex, which writes cumulative counters, it comes from the difference between two
   snapshots.
-- **The sparkline** is always as wide as its slot, aligned right, with a faint `▁` baseline
-  for minutes without tokens; older minutes are the agent's colour dimmed, the current one
-  bold.
-- **Focus and alerts.** The focused pane and card carry their title as a coloured label and a
-  border in the agent's colour; the others have a dim border and a muted title. A pane that
-  needs you pulses its border amber and shows ` ▲ NEEDS YOU ` as a label on the right
-  (` ◼ LIMITED ` in red when rate-limited); its card pulses with it. From 85 % of the context
-  the bottom border carries ` ctx 92% ` on the left, as a label in the gauge's colour; the
-  scrollback or exit note on the right wins when both do not fit.
-- **Dialogs** fade everything under them but the footer (`dim_backdrop`): text turns faint,
-  any background becomes `surface` and reverse video goes, so no coloured label stays a bright
-  block behind the dialog. While a dialog is open the footer names it (`LOG`, `RENAME`,
-  `NEW PANE`, ...) and lists its own keys without the prefix chip (`dialog_footer`), since the
-  dialog takes every key. They then draw a rounded box with a
-  padding of one cell and a one-cell shadow. The help lists its keys by section, with every
-  key chip as wide as the widest, so the descriptions form one column; on a short screen its
+- **Dialogs** fade everything under them but the footer (`dim_backdrop`): text turns faint, and any
+  background and reverse video go. While a dialog is open the footer names it (`Alerts`, `Rename`,
+  `New agent`, ...) and lists its own keys (`dialog_footer`), since the dialog takes every key. They
+  have a thin rounded border and a padding of one cell. The kinds in `New agent` can be clicked
+  (`overlay::new_agent_places`), and a click beside that dialog closes it. The help lists its keys by
+  section, with the descriptions in one column; on a short screen its
   blank lines go first, then the keys of the scroll mode (the footer shows them while
   scrolling) and the mouse line. The costs dialog is a table with aligned columns (agent, name or project,
   model, tokens, cost) and a bold total; when it does not fit, the oldest rows give way to an
@@ -502,11 +485,9 @@ seconds.
   and Activity (`spark` of the sixty minutes with the peak) on the right. A pane without a
   session shows its pid and directory (and a shell its state and exit code). On a short
   screen the end of each column is cut.
-- **An exited pane** says so in its bottom border, with the keys that deal with it:
-  ` exited (code N) · r restart · R resume · x close ` (no `R` for a shell).
 
-**Theme.** `ui::theme::Theme` holds every colour the deck draws with (ink, muted, faint,
-surface, surface_hi, good, warn, bad, on_accent, brand, one accent per agent) and a `mono`
+**Theme.** Text and background are the terminal's own. `ui::theme::Theme` holds the few colours
+the deck adds (muted and faint text, good, warn and bad, one accent) and a `mono`
 flag. `--theme` (or `$STALLDECK_THEME`) picks one of four palettes: ember, mocha, nord,
 mono; `NO_COLOR` forces mono. crossterm also reads `NO_COLOR` and would then print every
 colour change as an empty `ESC [ m`, which resets reverse video and bold as well, so `main`
@@ -516,18 +497,19 @@ before the terminal opens. `Theme::build` converts the palette right there: 24-b
 stay as they are, at 256 they become the nearest entry of the 6×6×6 cube or the grey ramp,
 and at 16 every role gets a named colour, so the terminal's own palette decides. Drawing
 code reads `theme::t()` and never thinks about depth. Without `init`, `t()` is ember in
-24-bit colour whatever the environment says, which keeps the tests deterministic. In mono,
-labels and key chips are reverse video and the gauge is drawn with `#`, `-` and `|`. The
+24-bit colour whatever the environment says, which keeps the tests deterministic. In mono
+the shapes of the marks and bold text are what is left. The
 content of the panes is never themed: `draw_frame` copies the program's own colours.
 
 **When it redraws.** The client's loop takes what the link brought, then draws if something
-came or 140 ms have passed (that tick moves the spinners and the pulse), tells the daemon what
+came or `ui::steady_for` has passed since the last time (nothing moves by itself, so that is until the
+next minute, the next second in the inspector, or the end of an alert), tells the daemon what
 it shows if that changed, rings the bell after the frame, and waits up to 25 ms for input. It
 drains the events that are already queued, so a burst of keys or a paste draws once.
 
 ## Limits
 
-The dock at the bottom of the sidebar (`ui/limits.rs`, placed by `ui/sidebar.rs`) draws a
+The last rows of the list (`ui/limits.rs`, placed by `ui/sidebar.rs`) draw a
 `LimitsView`: for each agent kind that has a pane, the merged 5-hour, weekly and quota
 readings. Everything is local and passive: no network, no credential file.
 
@@ -580,12 +562,12 @@ readings with those, with the daemon's clock, and the result goes to the clients
    chosen one when it is the same window (within 2 minutes): a hit on screen lifts the tap's
    95 % to 100 %.
 
-A window with no surviving reading shows `–`, an agent with none `no data`. A reading older
-than 5 minutes is drawn as stale. Estimates (`est.`) never appear in the dock.
+A window with no surviving reading is not shown, nor is an agent with none. A reading older
+than 5 minutes is drawn as stale. Estimates (`est.`) never appear.
 
-**The dock's room.** Cards come first. The dock takes the rows under the last card in the
-largest of three forms that fits (full, one line per agent, one line for all) and is hidden
-with no free row, with `+N more`, with no sidebar or with no agent pane. It ignores the mouse.
+**Their room.** The entries come first. The limits take what is left under `+ New agent`, a blank row
+apart: a row per agent, or one for all, or none. A row has both windows (`5h 62% · wk 41%`) until one of
+them is at 85 %; then that one, and when it resets. It ignores the mouse.
 
 **Unverified.**
 - No real Claude, Codex or Gemini has been run against the tap, the Codex log reader or the
@@ -678,7 +660,8 @@ use `SS3` while the program has application cursor mode on, Alt prefixes `ESC`, 
 wraps the text after removing any `ESC [ 2 0 1 ~` inside it, so pasted text cannot end the
 paste early.
 
-The mouse is the deck's: a click on a tab, a card or a pane focuses it, the wheel scrolls the pane
+The mouse is the deck's: a click on an entry of the list or on a pane focuses it, one on
+`+ New agent` or on a key in the footer does that, the wheel scrolls the pane
 under the pointer by three lines. Mouse events are not forwarded to the programs, which is
 why selecting text needs Shift.
 

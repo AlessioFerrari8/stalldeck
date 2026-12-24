@@ -1,4 +1,4 @@
-//! stalldeck's own view of an agent session and of a pane: the types the deck, the cards, the
+//! stalldeck's own view of an agent session and of a pane: the types the deck, the list, the
 //! inspector and the costs dialog read, and the small formatting helpers they share. Only three
 //! modules name a stalltop type: the stats source, which converts stalltop's values into these
 //! (the `From` impls in `stats.rs`), the pane matcher (`link.rs`), which reads stalltop's
@@ -182,7 +182,7 @@ impl Session {
     }
 }
 
-/// A pane without its screen and its program: what the cards, the titles, `ls` and a restart
+/// A pane without its screen and its program: what the list, the titles, `ls` and a restart
 /// read. The daemon describes its panes to the clients with these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneState {

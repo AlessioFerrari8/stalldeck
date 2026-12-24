@@ -72,7 +72,7 @@ impl Backend for Paper {
     }
 }
 
-/// Where the cells lie in a window. What is left over goes around them.
+/// Where the cells lie in a window: with a margin, so that no text touches its edge, and what is left over around them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
     pub width: u32,
@@ -86,7 +86,9 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(width: u32, height: u32, cell: fonts::Cell) -> Grid {
-        let count = |pixels: u32, cell: u32| (pixels / cell).clamp(1, 1000) as u16;
+        // It grows with the text, and so with the scale of the screen.
+        let margin = 2 * (cell.h / 3);
+        let count = |pixels: u32, cell: u32| (pixels.saturating_sub(margin) / cell).clamp(1, 1000) as u16;
         let (cols, rows) = (count(width, cell.w), count(height, cell.h));
         let rest = |pixels: u32, count: u16, cell: u32| pixels.saturating_sub(u32::from(count) * cell) / 2;
         Grid {
@@ -379,8 +381,14 @@ mod tests {
         Fonts::open("monospace", 15.0).unwrap()
     }
 
+    /// What every window has beside its cells, each way.
+    fn margin(fonts: &Fonts) -> u32 {
+        2 * (fonts.cell.h / 3)
+    }
+
     /// A window of exactly `cols` by `rows` cells, and `more` pixels each way.
     fn grid(fonts: &Fonts, cols: u32, rows: u32, more: u32) -> Grid {
+        let more = more + margin(fonts);
         Grid::new(fonts.cell.w * cols + more, fonts.cell.h * rows + more, fonts.cell)
     }
 
@@ -394,8 +402,16 @@ mod tests {
         let grid = grid(&fonts, 10, 4, 5);
         assert_eq!((grid.cols, grid.rows), (10, 4));
         let (w, h) = (f64::from(fonts.cell.w), f64::from(fonts.cell.h));
-        assert_eq!(grid.at(2.0, 2.0), Position::new(0, 0));
-        assert_eq!(grid.at(2.0 + w, 2.0 + h * 1.5), Position::new(1, 1));
+        let (left, top) = (f64::from(grid.left), f64::from(grid.top));
+        assert!(left >= 4.0 && top >= 4.0, "no text touches the edge");
+        assert_eq!(grid.at(left, top), Position::new(0, 0));
+        assert_eq!(grid.at(left + w - 1.0, top + h - 1.0), Position::new(0, 0));
+        assert_eq!(grid.at(left + w, top + h * 1.5), Position::new(1, 1));
+        assert_eq!(
+            grid.at(0.0, 0.0),
+            Position::new(0, 0),
+            "the margin belongs to the cell beside it"
+        );
         assert_eq!(grid.at(-40.0, 1e6), Position::new(0, 3), "the nearest one outside");
         let tiny = Grid::new(1, 1, fonts.cell);
         assert_eq!((tiny.cols, tiny.rows), (1, 1));
@@ -417,8 +433,9 @@ mod tests {
         assert_eq!(damage, [[0, 0, grid.width, grid.height]]);
         let at = |x: u32, y: u32| pixels[(y * grid.width + x) as usize];
         assert_eq!(at(0, 0), 0x0001_0203, "what is left over has the background");
-        assert_eq!(at(3, 3), 0x0009_0807);
-        assert_eq!(at(3 + fonts.cell.w, 3), GROUND);
+        assert_eq!(at(grid.left - 1, grid.top), 0x0001_0203);
+        assert_eq!(at(grid.left, grid.top), 0x0009_0807);
+        assert_eq!(at(grid.left + fonts.cell.w, grid.top), GROUND);
         assert!(!pixels.contains(&0xdead), "nothing is left out");
     }
 
@@ -437,11 +454,11 @@ mod tests {
         pixels.fill(0xdead);
         let damage = screen.paint(&mut pixels, &grid, &mut fonts, 1);
         let (w, h) = (fonts.cell.w, fonts.cell.h);
-        assert_eq!(damage, [[4 * w, h, 2 * w, h]]);
+        assert_eq!(damage, [[grid.left + 4 * w, grid.top + h, 2 * w, h]]);
         assert_eq!(pixels.iter().filter(|p| **p != 0xdead).count() as u32, w * h);
 
         // The other buffer has not seen that one either.
-        buffer[(9, 2)].set_symbol("y");
+        buffer[(9, 1)].set_symbol("y");
         assert!(screen.take(&buffer, plain));
         pixels.fill(0xdead);
         screen.paint(&mut pixels, &grid, &mut fonts, 2);

@@ -1316,7 +1316,7 @@ fn an_attached_deck_starts_no_daemon_when_it_reconnects() {
     let ran = scene.run(&["kill-server", "--yes"]);
     assert_eq!(ran.code, Some(0), "{ran:?}");
     assert_eq!(daemon.ends(), Some(0));
-    wait_for("the deck to see it", || deck.on_screen("daemon gone"));
+    wait_for("the deck to see it", || deck.on_screen("The daemon is gone"));
     deck.types("r");
     wait_for("the answer", || deck.on_screen("no daemon is running"));
     assert!(!scene.socket().exists(), "it started none");

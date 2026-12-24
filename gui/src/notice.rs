@@ -30,7 +30,7 @@ pub fn render(f: &mut Frame, why: &str, became: Option<&str>, attaching: bool) {
             .into_iter()
             .map(move |line| Line::styled(line, style))
     };
-    let mut lines: Vec<Line> = written(why, Style::new().fg(theme::t().ink)).collect();
+    let mut lines: Vec<Line> = written(why, Style::new()).collect();
     if let Some(became) = became {
         lines.push(Line::default());
         lines.extend(written(became, theme::muted()));
@@ -41,8 +41,8 @@ pub fn render(f: &mut Frame, why: &str, became: Option<&str>, attaching: bool) {
     lines.extend([Line::default(), Line::from(keys.concat())]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(theme::t().bad))
-        .title(Span::styled(" Not connected ", theme::label(theme::t().bad)))
+        .border_style(theme::muted())
+        .title(Span::styled(" Not connected ", theme::loud(theme::t().bad)))
         .padding(Padding::symmetric(2, 1));
     let height = lines.len() as u16 + 4;
     let place = Rect {

@@ -7,6 +7,7 @@ use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
 };
 use crossterm::execute;
+use ratatui::layout::Rect;
 use stalldeck::app::{Action, Deck, Prefix};
 use stalldeck::client::Link;
 use stalldeck::ctl::{self, END};
@@ -382,10 +383,9 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     deck.env = env;
     // Panes start at the size the first frame gives them.
     let (width, height) = crossterm::terminal::size().context("cannot tell the size of the terminal")?;
-    deck.pane_size = (
-        height.saturating_sub(4).max(2),
-        width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
-    );
+    let body = ui::layout(Rect::new(0, 0, width, height), &deck).body;
+    let inside = ui::inside(body);
+    deck.pane_size = (inside.height.max(2), inside.width.max(2));
     let way = Way {
         exe: std::env::current_exe().context("cannot find the program to start the daemon with")?,
         place: Place::find(&platform::process_env, start.socket.as_deref())?,
@@ -490,7 +490,8 @@ fn run(
     tty: Option<&TtyWatch>,
 ) -> Result<()> {
     let gone = || is_gone(tty);
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    // When what was drawn is out of date though nothing came: its times are, or an alert has been shown enough.
+    let mut next_draw = Instant::now();
     // How often `wake` had been raised when the last frame was begun.
     let mut drawn = 0;
     // Whether the last turn left messages for this one.
@@ -508,14 +509,13 @@ fn run(
         if deck.pending_detach {
             return Ok(());
         }
-        // Animations (spinners, pulses) tick at ~7 fps even when nothing else changes.
-        if news || last_draw.elapsed() >= Duration::from_millis(140) {
+        if news || Instant::now() >= next_draw {
             drawn = raised;
             if let Err(e) = terminal.draw(|f| ui::render(f, deck, Utc::now())) {
                 // A terminal that hung up mid-frame is an end, not an error.
                 return if gone() { Ok(()) } else { Err(e.into()) };
             }
-            last_draw = Instant::now();
+            next_draw = Instant::now() + ui::steady_for(deck, Utc::now());
             deck.report_view();
             deck.send(link);
             // After the frame, so the bell never lands in the middle of one.

@@ -291,24 +291,24 @@ fn empty_deck_shows_the_welcome() {
     // Only shown here, and short: a system's temporary directory can be too long to fit.
     d.launch_cwd = PathBuf::from("/work");
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("Several agents, one terminal"), "{text}");
-    assert!(text.contains("0 panes"), "{text}");
+    assert!(text.contains("Several agents, one window"), "{text}");
+    assert!(text.contains("+ New agent"), "the list offers one as well: {text}");
+    assert!(!text.contains('$'), "nothing has cost anything yet: {text}");
     assert!(
         text.contains("shell") && text.contains("✓"),
         "a shell is always found: {text}"
     );
-    assert!(text.contains("started in /work"), "{text}");
+    assert!(text.contains("in /work"), "{text}");
 }
 
 #[test]
 fn a_running_shell_is_drawn_in_its_pane() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-    std::thread::sleep(Duration::from_millis(600));
+    // The deck draws a `$` of its own only once there is a cost.
+    common::wait_for("the prompt", || screen(&mut d, 120, 30).contains('$'));
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("1 shell"), "{text}");
-    assert!(text.contains(&project()), "{text}");
-    assert!(text.contains("$"), "the prompt should be visible: {text}");
+    assert!(text.contains(&format!("• {} · shell · running", project())), "{text}");
 }
 
 #[test]
@@ -327,41 +327,40 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("needs you"), "{text}");
     assert!(text.contains("opus-5-5"), "{text}");
+    let (list, title) = text.lines().next().unwrap().split_once('│').expect("a list and a pane");
     assert!(
-        text.contains("50%") && text.contains("100k"),
-        "context 100k of 200k: {text}"
+        list.contains("StallDeck") && list.contains("$1.25"),
+        "the total: {text}"
     );
-    assert!(text.contains("$1.25"), "{text}");
-    let header = text.lines().next().unwrap_or_default();
-    assert!(header.contains("▲ 1"), "the header counts it: {text}");
-    assert!(header.contains("$1.25"), "the header totals the ledger: {header}");
-    let pane_title = text.lines().nth(1).unwrap_or_default();
-    assert!(pane_title.contains("NEEDS YOU"), "the pane's border says it: {text}");
+    for part in ["! ", "needs you", "50% context", "$1.25"] {
+        assert!(title.contains(part), "`{part}` is in the title: {text}");
+    }
+    let entry = text.lines().nth(3).unwrap().split('│').next().unwrap();
+    assert!(
+        entry.contains("needs you") && entry.trim_end().ends_with("50%"),
+        "{text}"
+    );
 }
 
 #[test]
-fn an_empty_header_says_0_panes() {
-    let mut d = deck();
-    let text = screen(&mut d, 120, 30);
-    let header = text.lines().next().unwrap_or_default();
-    assert!(header.contains("stalldeck") && header.contains("0 panes"), "{text}");
-}
-
-#[test]
-fn header_has_a_tab_per_pane() {
+fn the_first_row_is_the_name_and_the_title_and_no_tabs() {
     let mut d = deck();
     for _ in 0..3 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
     let text = screen(&mut d, 120, 30);
-    let header = text.lines().next().unwrap_or_default();
-    for tab in [" 1 ", " 2 ", " 3 ", &project()] {
-        assert!(header.contains(tab), "`{tab}` missing: {header}");
-    }
+    let first = text.lines().next().unwrap_or_default();
+    let (list, title) = first.split_once('│').expect("a list and a pane");
+    assert!(
+        !list.contains(&project()) && title.contains("shell · running"),
+        "{first}"
+    );
+    let corners = text.chars().filter(|c| "╭╮╰╯┌┐└┘".contains(*c)).count();
+    assert_eq!(corners, 0, "no boxes: {text}");
 }
 
 #[test]
-fn at_80x24_tabs_show_who_waits() {
+fn at_80x24_the_list_shows_who_waits() {
     let mut d = deck();
     for _ in 0..3 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
@@ -373,15 +372,21 @@ fn at_80x24_tabs_show_who_waits() {
     };
     d.hub.with(|h| h.update = Some(session_update(id, what, Utc::now())));
     d.settle();
-    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 80, 24), &d);
-    assert!(frames.sidebar.is_none());
+    let frames = ui::layout(Rect::new(0, 0, 80, 24), &d);
+    assert_eq!(frames.entries.len(), 3);
     let text = screen(&mut d, 80, 24);
-    let header = text.lines().next().unwrap_or_default();
-    assert!(header.contains('▲'), "{header}");
-    assert_eq!(frames.tabs.len(), 3, "three tabs fit in 80 columns: {header}");
+    let row = |y: u16| text.lines().nth(y.into()).unwrap().trim_start_matches('"');
+    let (_, entry) = frames.entries[1];
+    assert!(row(entry.y).starts_with(" ! "), "{text}");
+    assert!(row(entry.y + 1).starts_with("   needs you"), "{text}");
+    // Without the list the title says it.
+    d.sidebar = false;
+    let text = screen(&mut d, 80, 24);
+    let title = text.lines().next().unwrap();
+    assert!(title.contains("! 1 needs you") && title.contains("3/3"), "{text}");
 }
 
-/// What a pane's border says when another client gave it a size that is not the one it has here.
+/// What a pane's title says when another client gave it a size that is not the one it has here.
 const OTHERS_SIZE: &str = "size set by another client";
 
 /// A second deck on the daemon of an [`Attached`].
@@ -449,10 +454,9 @@ fn a_pane_sized_by_another_client_says_so() {
     let text = draws_until(&mut a.deck, &mut a.link, (120, 30), "the note", |_, text| {
         text.contains(OTHERS_SIZE)
     });
-    let border = text.lines().find(|line| line.contains(OTHERS_SIZE)).unwrap_or_default();
     assert!(
-        border.contains('╰') && border.contains('╯'),
-        "on the bottom border: {text}"
+        text.lines().next().unwrap().contains(OTHERS_SIZE),
+        "in the title: {text}"
     );
 
     a.deck.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -514,19 +518,32 @@ fn resizing_my_own_window_never_shows_the_note() {
 }
 
 #[test]
-fn a_click_on_a_tab_lands_on_its_number() {
+fn a_click_on_an_entry_lands_on_its_pane() {
     let mut d = deck();
-    for _ in 0..3 {
+    for name in ["one", "two", "three"] {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.hub.with(|h| h.panes.last_mut().unwrap().name = Some(name.into()));
     }
-    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
-    let (index, r) = frames.tabs[1];
-    assert_eq!(index, 1);
-    let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    t.draw(|f| ui::render(f, &mut d, Utc::now())).unwrap();
-    let buf = t.backend().buffer();
-    assert_eq!(buf[(r.x + 1, r.y)].symbol(), "2", "the tab rect starts at ` 2 `");
-    assert!(r.contains(ratatui::layout::Position::new(r.x + 1, 0)));
+    d.settle();
+    for (w, h) in [(120, 30), (80, 24), (80, 12), (72, 9), (80, 8)] {
+        let text = draw(&mut d, w, h);
+        let frames = ui::layout(Rect::new(0, 0, w, h), &d);
+        assert!(!frames.entries.is_empty(), "{w}x{h}");
+        for (i, r) in &frames.entries {
+            let row = text.lines().nth(r.y.into()).unwrap().trim_start_matches('"');
+            let name = ["one", "two", "three"][*i];
+            assert_eq!(
+                row.chars().skip(3).take(name.len()).collect::<String>(),
+                name,
+                "{w}x{h}: {text}"
+            );
+            for y in r.y..r.bottom() {
+                assert_eq!(frames.focus_at(Position::new(r.x + 9, y)), Some(*i));
+            }
+        }
+        let new = text.lines().position(|row| row.contains("+ New agent"));
+        assert_eq!(new, frames.new.map(|r| usize::from(r.y)), "{w}x{h}: {text}");
+    }
 }
 
 #[test]
@@ -534,44 +551,35 @@ fn narrow_terminals_drop_the_sidebar() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let text = screen(&mut d, 70, 20);
-    assert!(!text.contains("no session data"), "{text}");
-    assert!(text.contains("1 shell"), "{text}");
+    assert!(!text.contains("StallDeck"), "{text}");
+    assert!(text.contains(&format!("{} · shell", project())), "{text}");
+    assert!(ui::layout(Rect::new(0, 0, 70, 20), &d).sidebar.is_none());
 }
 
 #[test]
-fn many_panes_switch_the_sidebar_to_compact_cards() {
-    let mut d = deck();
-    // Shells stand in for agents: seven shell cards of four rows would still fit.
-    for i in 0..7 {
-        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
-        d.hub.with(|h| h.panes[i].kind = Kind::Claude);
-    }
-    d.settle();
-    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
-    assert!(frames.cards.iter().all(|(_, r, compact)| *compact && r.height == 3));
-    assert_eq!(frames.cards.len(), 7);
-}
-
-#[test]
-fn the_more_line_does_not_cover_a_card() {
+fn what_is_not_in_the_list_is_counted_under_it() {
     let mut d = deck();
     for _ in 0..5 {
         d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     }
-    // 12 rows of sidebar: four compact cards would fill it, leaving no row for "+N more".
-    let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 14), &d);
-    let sidebar = frames.sidebar.expect("sidebar");
-    assert!(frames.cards.len() < 5);
-    assert!(
-        frames
-            .cards
-            .iter()
-            .all(|(_, r, _)| r.y + r.height < sidebar.y + sidebar.height),
-        "a card reaches the last sidebar row: {:?}",
-        frames.cards
+    let id = d.ids()[0];
+    let what = Status::NeedsYou {
+        what: "Bash: ls".into(),
+        since: Utc::now(),
+    };
+    d.hub.with(|h| h.update = Some(session_update(id, what, Utc::now())));
+    d.settle();
+    // The name, the footer, `+ New agent`, and four rows for the five of them; one more for the note of a
+    // build that has no process data.
+    let height = 7 + u16::from(ui::layout(Rect::new(0, 0, 120, 30), &d).note.is_some());
+    let text = screen(&mut d, 120, height);
+    let frames = ui::layout(Rect::new(0, 0, 120, height), &d);
+    assert_eq!(
+        frames.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [2, 3, 4],
+        "with the focused one"
     );
-    let text = screen(&mut d, 120, 14);
-    assert!(text.contains("+2 more"), "screen:\n{text}");
+    assert!(text.contains("2 more  ! 1 needs you"), "{text}");
 }
 
 #[test]
@@ -584,26 +592,38 @@ fn grid_mode_gives_every_pane_a_rect_and_resizes_it() {
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
     assert_eq!(frames.panes.len(), 4);
     let _ = screen(&mut d, 120, 30);
-    let sizes: Vec<_> = frames.panes.iter().map(|(_, r)| (r.height - 2, r.width - 2)).collect();
+    let sizes: Vec<_> = frames.panes.iter().map(|(_, r)| ui::inside(*r)).collect();
+    let sizes: Vec<_> = sizes.iter().map(|r| (r.height, r.width)).collect();
     let theirs: Vec<_> = d.hub.with(|h| h.pane_states().iter().map(|p| p.size).collect());
     assert_eq!(theirs, sizes, "each has the size of its rect");
 }
 
 #[test]
-fn a_renamed_pane_shows_its_name_in_the_title_and_the_card() {
+fn a_renamed_pane_shows_its_name_in_the_title_and_the_list() {
     let mut d = deck();
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     d.hub.with(|h| h.panes[0].name = Some("logs".into()));
     d.settle();
     let text = screen(&mut d, 120, 30);
-    let title = text.lines().nth(1).unwrap_or_default();
-    assert!(title.contains("logs"), "the pane's border: {text}");
-    assert!(
-        text.contains(&format!("logs {}", project())),
-        "the card has the name, then the project: {text}"
-    );
-    let header = text.lines().next().unwrap_or_default();
-    assert!(header.contains("logs"), "the tab: {header}");
+    assert!(text.contains("• logs · shell · running"), "{text}");
+    assert!(text.contains("▌• logs"), "{text}");
+}
+
+#[test]
+fn the_focused_tile_is_marked() {
+    let mut d = deck();
+    for name in ["one", "two"] {
+        d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
+        d.hub.with(|h| h.panes.last_mut().unwrap().name = Some(name.into()));
+    }
+    d.settle();
+    (d.grid, d.sidebar) = (true, false);
+    let title = |d: &mut Attached| screen(d, 100, 30).lines().next().unwrap().to_string();
+    let first = title(&mut d);
+    assert!(first.contains(" • one") && first.contains("▌• two"), "{first}");
+    d.focus_index(0);
+    let first = title(&mut d);
+    assert!(first.contains("▌• one") && first.contains(" • two"), "{first}");
 }
 
 #[test]
@@ -634,9 +654,13 @@ fn an_exited_pane_says_how_to_restart_it() {
     d.hub.with(|h| h.panes[0].write(b"exit 3\r"));
     exits(&mut d, 0);
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("exited (code 3) · Alt+R restart · Alt+W close"), "{text}");
+    let title = text.lines().next().unwrap_or_default();
+    assert!(
+        title.contains("exited (3)") && title.contains("Alt+R restart  Alt+W close"),
+        "{text}"
+    );
     let footer = text.lines().last().unwrap_or_default();
-    assert!(footer.contains("EXITED") && footer.contains("restart"), "{footer}");
+    assert!(footer.contains("Exited") && footer.contains("restart"), "{footer}");
 }
 
 /// Waits until the program in pane `i` has ended, and its exit code is known. The user's interactive
@@ -665,13 +689,13 @@ fn linked_pane(edit: impl FnOnce(&mut Session)) -> Attached {
 }
 
 #[test]
-fn context_badge_on_pane_title() {
+fn a_nearly_full_context_is_in_the_title_and_the_log() {
     let mut d = linked_pane(|s| s.context_tokens = 190_000);
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("ctx 95%"), "{text}");
+    assert!(text.contains("95% context"), "{text}");
     assert_eq!(d.remote.log.len(), 1, "and the log has the warning");
-    let header = text.lines().next().unwrap_or_default();
-    assert!(header.contains("! 1"), "the header counts it as unread: {header}");
+    let footer = text.lines().last().unwrap_or_default();
+    assert!(footer.contains("95%"), "for a moment the footer says it: {text}");
 }
 
 #[test]
@@ -682,7 +706,7 @@ fn inspector_shows_tools_and_files() {
     });
     d.mode = Mode::Inspect;
     let text = screen(&mut d, 160, 45);
-    let title = format!("1 claude · {}", project());
+    let title = format!("{} · claude", project());
     for needle in [title.as_str(), "Edit", "███", "src/a.rs", "cache read", "peak"] {
         assert!(text.contains(needle), "`{needle}` missing:\n{text}");
     }
@@ -704,12 +728,12 @@ fn doing_now_shows_the_request() {
     d.hub.with(|h| h.absorb(session_update(id, what, Utc::now())));
     d.settle();
     let text = screen(&mut d, 120, 30);
-    let card: String = text
+    let list: String = text
         .lines()
-        .map(|l| l.chars().take(ui::SIDEBAR_W as usize).collect::<String>())
+        .map(|l| l.chars().take(ui::list_width(120).into()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(card.contains("rm -rf build"), "{card}");
+    assert!(list.contains("needs you  Bash: rm"), "{list}");
 }
 
 #[test]
@@ -762,7 +786,7 @@ fn the_new_pane_dialog_offers_recent_directories() {
     let mut below = text.lines().skip_while(|l| !l.contains("start in")).skip(1);
     let heading = below.next().unwrap();
     assert!(heading.contains("recent · 1"), "{text}");
-    assert!(below.next().unwrap().contains("│   /   "), "{text}");
+    assert!(below.next().unwrap().contains("│    /   "), "{text}");
 }
 
 #[test]
@@ -773,7 +797,7 @@ fn the_save_dialog_says_how_to_reopen() {
     d.mode = Mode::SaveLayout { input: "work".into() };
     let text = screen(&mut d, 80, 24);
     assert!(
-        text.contains("save layout") && text.contains("stalldeck -l work"),
+        text.contains("Save layout") && text.contains("stalldeck -l work"),
         "{text}"
     );
 }
@@ -896,7 +920,7 @@ fn the_footer_and_the_help_say_how_to_leave() {
     let mut d = deck();
     d.on_key(Prefix(']').key());
     let footer = draw(&mut d, 240, 30);
-    assert!(footer.contains(" q  detach"), "{footer}");
+    assert!(footer.contains("q detach"), "{footer}");
     d.on_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
     let help = draw(&mut d, 120, 40);
     let row = help.lines().find(|row| row.contains("Alt+Q"));
@@ -933,21 +957,18 @@ fn without_process_data_the_sidebar_says_so() {
     assert!(d.remote.update.is_some(), "NullStats still sends its empty polls");
     let side = sidebar(&text);
     assert!(side.contains("no process data on this system"), "{text}");
-    assert!(side.contains("1 shell") && side.contains("running"), "{side}");
-    assert!(side.contains(&project()), "the card shows where it runs: {side}");
-    // The first frame gave the pane its rect. The title is set last: the user's prompt could
-    // set its own, but there is no prompt after `exit`.
+    assert!(side.contains("shell") && side.contains("running"), "{side}");
+    assert!(side.contains(&project()), "where it runs: {side}");
+    // The first frame gave the pane its rect.
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
-    let pane = frames.panes[0].1;
-    let size = format!("{} {}", pane.height - 2, pane.width - 2);
-    d.hub
-        .with(|h| h.panes[0].write(b"stty size; printf '\\033]2;degraded-title\\007'; exit 3\r"));
+    let inside = ui::inside(frames.panes[0].1);
+    let size = format!("{} {}", inside.height, inside.width);
+    d.hub.with(|h| h.panes[0].write(b"stty size; exit 3\r"));
     exits(&mut d, 0);
     let text = screen(&mut d, 120, 30);
     let side = sidebar(&text);
     assert!(text.contains(&size), "the pane has the size of its rect: {text}");
-    assert!(side.contains("exited (code 3)"), "{side}");
-    assert!(side.contains("degraded-title"), "the card shows the title: {side}");
+    assert!(side.contains("exited (3)"), "{side}");
     assert!(side.contains("no process data on this system"), "{side}");
     d.mode = Mode::Inspect;
     let text = screen(&mut d, 160, 45);
@@ -1002,132 +1023,7 @@ fn frames(d: &Deck, w: u16, h: u16) -> ui::Frames {
     ui::layout(Rect::new(0, 0, w, h), d)
 }
 
-/// The bottom row of the last card, plus one.
-fn cards_end(f: &ui::Frames) -> u16 {
-    f.cards.last().map_or(0, |(_, r, _)| r.y + r.height)
-}
-
 const THREE: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Gemini];
-
-#[test]
-fn dock_sits_at_the_bottom_of_the_sidebar() {
-    let mut d = labelled_deck(&[Kind::Claude, Kind::Shell]);
-    let f = frames(&d, 120, 30);
-    let s = f.sidebar.expect("sidebar");
-    let dock = f.dock.expect("a claude card and a shell card leave 17 rows");
-    assert_eq!(dock.y + dock.height, s.y + s.height, "{dock:?} in {s:?}");
-    assert_eq!((dock.x, dock.width), (s.x, s.width));
-    assert_eq!(dock.height, 3, "the full form: a title and claude's two rows");
-    assert!(dock.y >= cards_end(&f), "{dock:?} under {:?}", f.cards);
-    // The dock is blank for now; drawing the frame must still work.
-    let _ = screen(&mut d, 120, 30);
-
-    // With the note on the last row, the dock sits just above it.
-    let mut d = deck_without_process_data();
-    add_labelled(&mut d, Kind::Claude);
-    let f = frames(&d, 120, 30);
-    let (dock, note) = (f.dock.expect("dock"), f.note.expect("note"));
-    assert_eq!(dock.y + dock.height, note.y);
-}
-
-#[test]
-fn dock_degrades_with_the_free_rows() {
-    // Three agent cards take 21 rows; the full form needs 6 more, one per kind 3, one line 1.
-    let d = labelled_deck(&THREE);
-    for (sidebar, height) in [(28, 6), (27, 6), (26, 3), (24, 3), (23, 1), (22, 1)] {
-        let f = frames(&d, 120, sidebar + 2);
-        assert_eq!(f.sidebar.unwrap().height, sidebar);
-        let dock = f.dock.unwrap_or_else(|| panic!("no dock in {sidebar} rows"));
-        assert_eq!(dock.height, height, "sidebar of {sidebar} rows");
-        assert!(dock.y >= cards_end(&f), "sidebar of {sidebar} rows");
-    }
-}
-
-#[test]
-fn dock_is_hidden_without_free_rows() {
-    let d = labelled_deck(&THREE);
-    let f = frames(&d, 120, 23);
-    assert_eq!(f.cards.len(), 3);
-    assert!(f.cards.iter().all(|c| !c.2), "the cards fill 21 rows in full");
-    assert_eq!(f.dock, None);
-}
-
-#[test]
-fn dock_is_hidden_when_the_cards_overflow() {
-    let mut d = labelled_deck(&[Kind::Claude; 5]);
-    // 14 rows of sidebar: four compact cards and the "+1 more" line leave one row blank.
-    let f = frames(&d, 120, 16);
-    assert_eq!(f.cards.len(), 4);
-    assert_eq!(f.dock, None);
-    assert!(screen(&mut d, 120, 16).contains("+1 more"));
-}
-
-#[test]
-fn dock_is_hidden_without_a_sidebar() {
-    let mut d = labelled_deck(&[Kind::Claude]);
-    assert!(frames(&d, 120, 30).dock.is_some());
-    let f = frames(&d, 83, 30);
-    assert!(f.sidebar.is_none());
-    assert_eq!(f.dock, None, "below 84 columns");
-    d.sidebar = false;
-    assert_eq!(frames(&d, 120, 30).dock, None, "toggled off");
-}
-
-#[test]
-fn dock_is_hidden_with_only_shell_panes() {
-    let d = labelled_deck(&[Kind::Shell, Kind::Shell]);
-    assert_eq!(frames(&d, 120, 30).dock, None);
-    let d = labelled_deck(&[]);
-    assert_eq!(frames(&d, 120, 30).dock, None, "nor with no pane at all");
-}
-
-#[test]
-fn a_click_in_the_dock_does_nothing() {
-    let d = labelled_deck(&[Kind::Claude, Kind::Codex]);
-    let f = frames(&d, 120, 30);
-    let dock = f.dock.expect("dock");
-    for y in dock.y..dock.y + dock.height {
-        for x in dock.x..dock.x + dock.width {
-            assert_eq!(f.focus_at(Position::new(x, y)), None, "({x}, {y})");
-        }
-    }
-    let (_, card, _) = f.cards[1];
-    assert_eq!(
-        f.focus_at(Position::new(card.x + 2, card.y + 1)),
-        Some(1),
-        "cards still focus"
-    );
-}
-
-#[test]
-fn the_dock_follows_the_cards_compact_switch() {
-    // A sidebar of 22 rows: three agent cards leave one row, so the dock is one line.
-    let mut d = labelled_deck(&THREE);
-    let f = frames(&d, 120, 24);
-    assert_eq!(f.sidebar.unwrap().height, 22);
-    assert_eq!(f.dock.map(|r| r.height), Some(1));
-    // A fourth card turns them all compact, which frees ten rows: the full form.
-    add_labelled(&mut d, Kind::Claude);
-    let f = frames(&d, 120, 24);
-    assert!(f.cards.iter().all(|c| c.2));
-    assert_eq!(f.dock.map(|r| r.height), Some(6));
-}
-
-#[test]
-fn a_tiny_sidebar_has_no_dock() {
-    // The middle row keeps three rows while the screen has them: screens of 1 to 7 rows give
-    // sidebars of 1, 2, 3, 3, 3, 4 and 5 rows.
-    let mut d = labelled_deck(&THREE);
-    let mut seen = Vec::new();
-    for h in 1..=7 {
-        let f = frames(&d, 120, h);
-        let sidebar = f.sidebar.expect("sidebar").height;
-        seen.push(sidebar);
-        assert_eq!(f.dock, None, "sidebar of {sidebar} rows");
-        let _ = screen(&mut d, 120, h);
-    }
-    assert!(seen.contains(&5) && seen.contains(&1), "{seen:?}");
-}
 
 /// A Tuesday, 08:00 UTC: the dock's tests draw at this instant, in `zone()`.
 fn dock_now() -> DateTime<Utc> {
@@ -1187,22 +1083,68 @@ fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Attached {
     d
 }
 
-/// The dock's rows as drawn on a `w`×`h` screen at `dock_now()`, one per line.
-fn dock_text(d: &mut Deck, w: u16, h: u16) -> String {
-    let dock = frames(d, w, h).dock.expect("a dock");
+/// The list on a `w`×`h` screen at `dock_now()`, row by row without the blanks around them.
+fn list_rows(d: &mut Deck, w: u16, h: u16) -> Vec<String> {
+    let list = frames(d, w, h).sidebar.expect("a list");
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| ui::render_at(f, d, dock_now(), zone())).unwrap();
     let buf = t.backend().buffer();
-    (dock.y..dock.y + dock.height)
-        .map(|y| {
-            let row: String = (dock.x..dock.x + dock.width).map(|x| buf[(x, y)].symbol()).collect();
-            row.trim_end().to_string() + "\n"
-        })
-        .collect()
+    let row = |y| (list.x..list.right()).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    (list.y..list.bottom()).map(|y| row(y).trim().to_string()).collect()
 }
 
 #[test]
-fn the_dock_shows_what_the_daemons_poll_found() {
+fn the_limits_are_the_last_rows_of_the_list() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    let rows = list_rows(&mut d, 120, 30);
+    let limits = [
+        "claude  5h 62% · wk 41%",
+        "codex   5h 12% · wk 3%",
+        "gemini  at its limit · 2h07m",
+    ];
+    assert_eq!(rows[rows.len() - 3..], limits);
+    assert_eq!(rows[rows.len() - 4], "", "apart from the entries");
+}
+
+#[test]
+fn the_limits_shrink_and_go_before_an_entry_does() {
+    let mut d = deck_with_limits(&THREE, example_readings());
+    let new = |rows: &[String]| {
+        rows.iter()
+            .position(|row| row == "+ New agent")
+            .expect("the way to a new one")
+    };
+    // Three entries take 8 rows: with the name, the way to a new one and the blanks between that is 12.
+    for (height, last) in [
+        (18, "gemini  at its limit · 2h07m"),
+        (17, "cl 62% · cx 12% · ge 100%"),
+        (16, "cl 62% · cx 12% · ge 100%"),
+    ] {
+        let rows = list_rows(&mut d, 120, height);
+        assert_eq!(frames(&d, 120, height).entries.len(), 3);
+        assert_eq!(rows.last().unwrap(), last, "{height}: {rows:?}");
+    }
+    let rows = list_rows(&mut d, 120, 9);
+    assert_eq!(new(&rows), rows.len() - 1, "no room is left: {rows:?}");
+    for height in 1..9 {
+        // Nothing panics, however short it is.
+        list_rows(&mut d, 120, height);
+    }
+}
+
+#[test]
+fn without_a_figure_nothing_is_said_of_the_limits() {
+    let expired = |window| reading(Agent::Claude, window, 62.0, mins(-1), Source::StatusLine, mins(10));
+    for readings in [vec![], vec![expired(Window::FiveHour), expired(Window::Weekly)]] {
+        let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini], readings);
+        let rows = list_rows(&mut d, 120, 30);
+        let new = rows.iter().position(|row| row == "+ New agent").unwrap();
+        assert!(rows[new + 1..].iter().all(String::is_empty), "{rows:?}");
+    }
+}
+
+#[test]
+fn the_limits_are_those_that_the_daemons_poll_found() {
     let mut d = labelled_deck(&[Kind::Claude]);
     let now = Utc::now();
     let resets = Some(now + mins(100));
@@ -1213,185 +1155,17 @@ fn the_dock_shows_what_the_daemons_poll_found() {
     });
     d.settle();
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("claude  5h") && text.contains("62%"), "{text}");
+    assert!(text.contains("claude  5h 62%"), "{text}");
 }
 
 #[test]
-fn dock_full_form_shows_both_windows() {
-    let mut d = deck_with_limits(&THREE, example_readings());
-    let text = dock_text(&mut d, 120, 30);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 6, "{text}");
-    assert!(lines[0].contains("limits"), "{text}");
-    for (line, words) in [
-        (1, &["claude", "5h", "62%", "1h40m"][..]),
-        (2, &["wk", "41%", "Wed 09:00"]),
-        (3, &["codex", "5h", "12%", "3h05m"]),
-        (4, &["wk", " 3%", "Sun 18:00"]),
-        (5, &["gemini", "limit reached · 2h07m"]),
-    ] {
-        for word in words {
-            assert!(lines[line].contains(word), "{word:?} on row {line}: {text}");
-        }
+fn a_click_on_the_limits_does_nothing() {
+    let d = labelled_deck(&[Kind::Claude, Kind::Codex]);
+    let f = frames(&d, 120, 30);
+    let dock = f.dock.expect("a dock");
+    assert!(dock.height > 3);
+    for at in dock.positions() {
+        assert_eq!(f.focus_at(at), None, "{at}");
+        assert!(!f.new.unwrap().contains(at));
     }
-}
-
-#[test]
-fn dock_says_no_data_when_nothing_is_known() {
-    let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini], vec![]);
-    let text = dock_text(&mut d, 120, 30);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{text}");
-    assert!(lines[1].contains("claude") && lines[1].contains("no data"), "{text}");
-    assert!(lines[2].trim().is_empty(), "claude's second row stays empty: {text}");
-    assert!(lines[3].contains("gemini") && lines[3].contains("no data"), "{text}");
-}
-
-#[test]
-fn a_missing_window_shows_a_dash() {
-    let only_weekly = vec![reading(
-        Agent::Claude,
-        Window::Weekly,
-        41.0,
-        TimeDelta::hours(24),
-        Source::StatusLine,
-        mins(1),
-    )];
-    let mut d = deck_with_limits(&[Kind::Claude], only_weekly);
-    let text = dock_text(&mut d, 120, 30);
-    let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[1].contains("5h –"), "{text}");
-    assert!(lines[2].contains("wk") && lines[2].contains("41%"), "{text}");
-    assert!(!text.contains("no data"), "{text}");
-}
-
-#[test]
-fn a_quota_hit_replaces_the_first_row() {
-    let readings = vec![
-        reading(
-            Agent::Codex,
-            Window::FiveHour,
-            12.0,
-            mins(185),
-            Source::Rollout,
-            mins(1),
-        ),
-        reading(
-            Agent::Codex,
-            Window::Weekly,
-            3.0,
-            TimeDelta::days(2),
-            Source::Rollout,
-            mins(1),
-        ),
-        reading(Agent::Codex, Window::Quota, 100.0, mins(127), Source::Screen, mins(0)),
-    ];
-    let mut d = deck_with_limits(&[Kind::Codex], readings);
-    let text = dock_text(&mut d, 120, 30);
-    let lines: Vec<&str> = text.lines().collect();
-    assert!(
-        lines[1].contains("codex") && lines[1].contains("limit reached · 2h07m"),
-        "{text}"
-    );
-    assert!(!text.contains("5h"), "the hit takes the five-hour row: {text}");
-    assert!(
-        lines[2].contains("wk") && lines[2].contains("3%"),
-        "the log's weekly row stays: {text}"
-    );
-}
-
-#[test]
-fn a_stale_figure_shows_its_age() {
-    let readings = vec![
-        reading(
-            Agent::Claude,
-            Window::FiveHour,
-            62.0,
-            mins(100),
-            Source::StatusLine,
-            mins(14),
-        ),
-        reading(
-            Agent::Claude,
-            Window::Weekly,
-            41.0,
-            TimeDelta::hours(24),
-            Source::StatusLine,
-            mins(14),
-        ),
-    ];
-    let mut d = deck_with_limits(&[Kind::Claude], readings);
-    let text = dock_text(&mut d, 120, 30);
-    assert!(text.contains("14m ago"), "{text}");
-    assert!(text.contains("62%") && text.contains("41%"), "{text}");
-
-    let fresh = vec![reading(
-        Agent::Claude,
-        Window::FiveHour,
-        62.0,
-        mins(100),
-        Source::StatusLine,
-        mins(4),
-    )];
-    let mut d = deck_with_limits(&[Kind::Claude], fresh);
-    assert!(!dock_text(&mut d, 120, 30).contains("ago"));
-}
-
-#[test]
-fn reported_figures_are_not_labelled_est() {
-    let mut d = deck_with_limits(&THREE, example_readings());
-    let text = dock_text(&mut d, 120, 30);
-    assert!(text.contains("62%"), "{text}");
-    assert!(!text.contains("est"), "{text}");
-}
-
-#[test]
-fn expired_readings_are_not_drawn() {
-    let readings = vec![
-        reading(
-            Agent::Claude,
-            Window::FiveHour,
-            62.0,
-            mins(-1),
-            Source::StatusLine,
-            mins(10),
-        ),
-        reading(
-            Agent::Claude,
-            Window::Weekly,
-            41.0,
-            mins(-30),
-            Source::StatusLine,
-            mins(40),
-        ),
-    ];
-    let mut d = deck_with_limits(&[Kind::Claude], readings);
-    let text = dock_text(&mut d, 120, 30);
-    assert!(!text.contains("62%") && !text.contains("41%"), "{text}");
-    assert!(text.contains("no data"), "{text}");
-}
-
-#[test]
-fn dock_per_agent_form_shows_the_most_used_window() {
-    let mut d = deck_with_limits(&THREE, example_readings());
-    // A sidebar of 26 rows: three agent cards leave five, one per kind.
-    let text = dock_text(&mut d, 120, 28);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 3, "{text}");
-    assert!(lines[0].contains("claude  5h 62% 1h40m"), "{text}");
-    assert!(lines[1].contains("codex   5h 12% 3h05m"), "{text}");
-    assert!(lines[2].contains("gemini  limit reached · 2h07m"), "{text}");
-}
-
-#[test]
-fn dock_one_line_form_shows_the_highest_of_each() {
-    let mut d = deck_with_limits(&THREE, example_readings());
-    // A sidebar of 22 rows: three agent cards leave one.
-    let text = dock_text(&mut d, 120, 24);
-    assert_eq!(text.lines().count(), 1, "{text}");
-    assert!(text.contains("cl 62% · cx 12% · ge !"), "{text}");
-
-    let mut d = deck_with_limits(&THREE, vec![]);
-    let text = dock_text(&mut d, 120, 24);
-    assert!(text.contains("cl – · cx – · ge –"), "{text}");
 }

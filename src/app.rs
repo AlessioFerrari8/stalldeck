@@ -1207,10 +1207,7 @@ impl Deck {
             }
             KeyCode::Char('$') => self.mode = Mode::Costs,
             KeyCode::Char('w') => self.mode = Mode::SaveLayout { input: String::new() },
-            KeyCode::Char('!') => {
-                self.unread = 0;
-                self.mode = Mode::Log { sel: 0 };
-            }
+            KeyCode::Char('!') => self.open_log(),
             KeyCode::Char('i') => {
                 if self.remote.panes.is_empty() {
                     self.flash("no pane to inspect");
@@ -1272,7 +1269,13 @@ impl Deck {
         self.outgoing.push(ClientMsg::Scroll { pane, by });
     }
 
-    /// A click on a pane or on its card. Without a daemon there is no picture of another one to show.
+    /// Shows the alert log, whose entries count as read from then on.
+    pub fn open_log(&mut self) {
+        self.unread = 0;
+        self.mode = Mode::Log { sel: 0 };
+    }
+
+    /// A click on a pane or on its entry in the list. Without a daemon there is no picture of another one to show.
     pub fn click(&mut self, index: usize) {
         if self.lost.is_none() {
             self.point_at(index);
@@ -1980,7 +1983,7 @@ mod tests {
         assert_eq!(d.views(), []);
         d.draw(100, 30);
         let [(panes, told)] = d.views().try_into().unwrap();
-        assert_eq!((panes, told), (vec![(1, rows, cols - 20)], ui));
+        assert_eq!((panes, told), (vec![(1, rows, cols - 18)], ui));
         d.focus_index(1);
         d.draw(100, 30);
         let [(panes, told)] = d.views().try_into().unwrap();
@@ -2013,7 +2016,7 @@ mod tests {
         d.command(KeyCode::Char('n'));
         d.take(Incoming::End(End::Closed));
         let screen = d.draw(120, 30);
-        assert!(screen.contains("daemon gone — r reconnect · q quit"), "{screen}");
+        assert!(screen.contains("The daemon is gone   r reconnect   q quit"), "{screen}");
         assert!(screen.contains("last words"), "{screen}");
         let before = (d.mode.clone(), d.focus, d.grid);
         assert_eq!(before.0, Mode::Normal, "no dialog hides what is left to do");
@@ -2206,7 +2209,7 @@ mod tests {
         d.on_key(alt_key('w'));
         assert!(d.take_outgoing().is_empty(), "nothing is closed yet");
         let screen = d.draw(100, 24);
-        assert!(screen.contains("close 1 shell?"), "{screen}");
+        assert!(screen.contains("Close tmp?"), "{screen}");
         d.on_key(key('y'));
         assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Close { pane: 1 });
         assert_eq!(d.mode, Mode::Normal);
