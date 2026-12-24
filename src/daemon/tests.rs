@@ -1174,7 +1174,8 @@ fn an_alert_that_rang_in_v2_rings_the_clients() {
         let alert = AlertMsg {
             pane: None,
             level: LogLevel::Warn,
-            title: "api needs you".into(),
+            subject: "api".into(),
+            event: "needs you",
             body: "Bash: ls".into(),
         };
         Update {

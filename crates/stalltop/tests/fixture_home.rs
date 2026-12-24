@@ -245,6 +245,7 @@ fn live_transitions_raise_alerts_once() {
     assert_eq!(
         alerter.update(&snap.sessions, t2),
         vec![Alert::NeedsYou {
+            session: "claude:crm-0001".into(),
             project: "crm".into(),
             what: "permission: Bash(rm -rf target)".into()
         }]
@@ -254,6 +255,7 @@ fn live_transitions_raise_alerts_once() {
     let t3 = utc("2026-09-26T13:00:01Z");
     let snap = collect(&mut providers, &procs, t3);
     assert!(alerter.update(&snap.sessions, t3).contains(&Alert::CanResume {
+        session: "claude:vinylbot-0003".into(),
         project: "vinylbot".into()
     }));
 

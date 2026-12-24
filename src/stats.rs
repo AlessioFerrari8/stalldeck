@@ -76,7 +76,11 @@ pub struct AlertMsg {
     /// The pane whose session raised it, when one could be found.
     pub pane: Option<u64>,
     pub level: LogLevel,
-    pub title: String,
+    /// Whom it is about, as far as the source knows: the project. The Hub names the pane instead when there
+    /// is one.
+    pub subject: String,
+    /// What happened, to go after the subject: `needs you`.
+    pub event: &'static str,
     pub body: String,
 }
 
@@ -288,7 +292,7 @@ mod from_stalltop {
 
     impl AlertMsg {
         pub fn new(alert: &Alert, mine: &[(u64, Session)]) -> AlertMsg {
-            let (title, body) = alert.message();
+            let (_, body) = alert.message();
             let level = match alert {
                 Alert::NeedsYou { .. } => LogLevel::Warn,
                 Alert::Limited { .. } => LogLevel::Bad,
@@ -297,26 +301,17 @@ mod from_stalltop {
             AlertMsg {
                 pane: pane_for(alert, mine),
                 level,
-                title,
+                subject: alert.project().to_string(),
+                event: alert.event(),
                 body,
             }
         }
     }
 
-    /// The pane an alert is about. stalltop names only the project, so among the linked sessions
-    /// `mine` (pane id, session) of that project the one whose status matches the alert wins
-    /// (needs you for a needs-you alert, rate-limited for a limit), and otherwise the first.
+    /// The pane an alert is about: the one the linked sessions `mine` (pane id, session) tie to its session.
     pub fn pane_for(alert: &Alert, mine: &[(u64, Session)]) -> Option<u64> {
-        let (project, fits): (&str, fn(&Status) -> bool) = match alert {
-            Alert::NeedsYou { project, .. } => (project, |s| matches!(s, Status::NeedsYou { .. })),
-            Alert::Limited { project, .. } => (project, |s| matches!(s, Status::RateLimited { .. })),
-            Alert::CanResume { project } => (project, |s| !matches!(s, Status::RateLimited { .. })),
-        };
-        let same: Vec<&(u64, Session)> = mine.iter().filter(|(_, s)| s.project == project).collect();
-        same.iter()
-            .find(|(_, s)| fits(&s.status))
-            .or(same.first())
-            .map(|(id, _)| *id)
+        let of_it = mine.iter().find(|(_, s)| s.key() == alert.session());
+        of_it.map(|(id, _)| *id)
     }
 
     impl TryFrom<stalltop::model::Agent> for model::Agent {
@@ -427,35 +422,30 @@ mod from_stalltop {
         }
 
         #[test]
-        fn an_alert_goes_to_the_pane_whose_status_matches() {
-            let waiting = Status::NeedsYou {
-                what: "Bash: ls".into(),
+        fn an_alert_goes_to_the_pane_of_the_session_that_raised_it() {
+            let waiting = |what: &str| Status::NeedsYou {
+                what: what.into(),
                 since: Utc::now(),
             };
+            // Two agents in one project, both waiting; the second one asked last.
             let mine = vec![
-                (3, session("a", "/work/api", Status::Idle)),
-                (5, session("b", "/work/api", waiting)),
-                (7, session("c", "/work/web", Status::Idle)),
+                (3, session("a", "/work/api", waiting("Bash: ls"))),
+                (5, session("b", "/work/api", waiting("Bash: npm test"))),
             ];
             let needs = Alert::NeedsYou {
+                session: "claude:b".into(),
                 project: "api".into(),
-                what: "Bash: ls".into(),
+                what: "Bash: npm test".into(),
             };
             assert_eq!(pane_for(&needs, &mine), Some(5));
-            let resume = Alert::CanResume { project: "web".into() };
-            assert_eq!(pane_for(&resume, &mine), Some(7));
-            let limited = Alert::Limited {
+            let message = AlertMsg::new(&needs, &mine);
+            assert_eq!((message.pane, message.level), (Some(5), LogLevel::Warn));
+            assert_eq!((message.subject.as_str(), message.event), ("api", "needs you"));
+            let gone = Alert::CanResume {
+                session: "claude:c".into(),
                 project: "api".into(),
-                kind: "5-hour".into(),
-                reset_at: None,
             };
-            assert_eq!(pane_for(&limited, &mine), Some(3), "no match: the first of the project");
-            let unknown = Alert::NeedsYou {
-                project: "docs".into(),
-                what: String::new(),
-            };
-            assert_eq!(pane_for(&unknown, &mine), None);
-            assert_eq!(AlertMsg::new(&needs, &mine).level, LogLevel::Warn);
+            assert_eq!(pane_for(&gone, &mine), None, "no other pane is taken for it");
         }
 
         #[test]

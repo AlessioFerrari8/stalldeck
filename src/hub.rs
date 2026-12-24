@@ -1109,7 +1109,13 @@ impl Hub {
     /// session's numbers already count everything it did.
     pub fn absorb(&mut self, mut update: Update) {
         for a in std::mem::take(&mut update.alerts) {
-            self.alert(a.pane, a.level, a.title, a.body);
+            // Two agents in one folder have one project: the pane's number and name tell them apart.
+            let pane = a.pane.and_then(|id| self.position(id));
+            let subject = match pane {
+                Some(i) => format!("{} {}", i + 1, self.panes[i].name.as_ref().unwrap_or(&a.subject)),
+                None => a.subject,
+            };
+            self.alert(a.pane, a.level, format!("{subject} {}", a.event), a.body);
             self.events.push(HubEvent::Bell);
         }
         let at = update.snapshot.at;
@@ -2515,11 +2521,12 @@ mod tests {
         assert_eq!(entry.label(), "review (api)");
     }
 
-    fn alert_msg(pane: Option<u64>, title: &str) -> crate::stats::AlertMsg {
+    fn alert_msg(pane: Option<u64>, subject: &str) -> crate::stats::AlertMsg {
         crate::stats::AlertMsg {
             pane,
             level: LogLevel::Warn,
-            title: title.into(),
+            subject: subject.into(),
+            event: "needs you",
             body: "Bash: ls".into(),
         }
     }
@@ -2538,12 +2545,23 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_names_the_pane_it_is_about() {
+        let mut h = hub();
+        let first = add(&mut h, &std::env::temp_dir());
+        let second = add(&mut h, &std::env::temp_dir());
+        h.rename(second, Some("review")).unwrap();
+        h.absorb(empty_update(vec![
+            alert_msg(Some(first), "api"),
+            alert_msg(Some(second), "api"),
+        ]));
+        let titles: Vec<&str> = h.log.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["1 api needs you", "2 review needs you"]);
+    }
+
+    #[test]
     fn every_alert_of_a_poll_goes_to_the_log() {
         let mut h = hub();
-        h.absorb(empty_update(vec![
-            alert_msg(None, "api needs you"),
-            alert_msg(None, "web needs you"),
-        ]));
+        h.absorb(empty_update(vec![alert_msg(None, "api"), alert_msg(None, "web")]));
         assert_eq!(h.log.len(), 2);
         assert_eq!(h.log_entry(0).map(|e| e.title.as_str()), Some("web needs you"));
         // In order, each with its bell.

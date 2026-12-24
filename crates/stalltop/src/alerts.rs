@@ -7,39 +7,67 @@ use std::collections::{HashMap, HashSet};
 /// A limit cleared this close to its reset time counts as reset (clocks and polls drift).
 const RESUME_GRACE_SECS: i64 = 5;
 
+/// `session` is the [`Session::key`] of the one that raised it: several sessions can work in one project.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Alert {
     NeedsYou {
+        session: String,
         project: String,
         what: String,
     },
     Limited {
+        session: String,
         project: String,
         kind: String,
         reset_at: Option<DateTime<Utc>>,
     },
     CanResume {
+        session: String,
         project: String,
     },
 }
 
 impl Alert {
+    /// The key of the session it is about.
+    pub fn session(&self) -> &str {
+        match self {
+            Alert::NeedsYou { session, .. } | Alert::Limited { session, .. } | Alert::CanResume { session, .. } => {
+                session
+            }
+        }
+    }
+
+    /// The project that session works in.
+    pub fn project(&self) -> &str {
+        match self {
+            Alert::NeedsYou { project, .. } | Alert::Limited { project, .. } | Alert::CanResume { project, .. } => {
+                project
+            }
+        }
+    }
+
+    /// What has happened to it, to go after a name.
+    pub fn event(&self) -> &'static str {
+        match self {
+            Alert::NeedsYou { .. } => "needs you",
+            Alert::Limited { .. } => "hit a limit",
+            Alert::CanResume { .. } => "can resume",
+        }
+    }
+
     /// (title, body) for a desktop notification.
     pub fn message(&self) -> (String, String) {
-        match self {
-            Alert::NeedsYou { project, what } => (format!("{project} needs you"), what.clone()),
-            Alert::Limited {
-                project,
-                kind,
-                reset_at,
-            } => {
+        let body = match self {
+            Alert::NeedsYou { what, .. } => what.clone(),
+            Alert::Limited { kind, reset_at, .. } => {
                 let when = reset_at
                     .map(|t| format!("resets {}", t.with_timezone(&Local).format("%H:%M")))
                     .unwrap_or_else(|| "reset time unknown".into());
-                (format!("{project} hit a limit"), format!("{kind} limit · {when}"))
+                format!("{kind} limit · {when}")
             }
-            Alert::CanResume { project } => (format!("{project} can resume"), "The usage limit has reset.".into()),
-        }
+            Alert::CanResume { .. } => "The usage limit has reset.".into(),
+        };
+        (format!("{} {}", self.project(), self.event()), body)
     }
 }
 
@@ -76,12 +104,14 @@ impl Alerter {
             if self.primed && changed {
                 match &s.status {
                     Status::NeedsYou { what, .. } => out.push(Alert::NeedsYou {
+                        session: key.clone(),
                         project: s.project.clone(),
                         what: what.clone(),
                     }),
                     // A limit that already reset (e.g. an old transcript resumed) is not news.
                     Status::RateLimited { kind, reset_at } if reset_at.is_none_or(|r| r > now) => {
                         out.push(Alert::Limited {
+                            session: key.clone(),
                             project: s.project.clone(),
                             kind: kind.clone(),
                             reset_at: *reset_at,
@@ -97,6 +127,7 @@ impl Alerter {
                 Status::RateLimited { reset_at: Some(r), .. } => {
                     if self.waiting_reset.remove(&key) == Some(*r) {
                         out.push(Alert::CanResume {
+                            session: key.clone(),
                             project: s.project.clone(),
                         });
                     }
@@ -113,6 +144,7 @@ impl Alerter {
                         .is_some_and(|r| r <= now + TimeDelta::seconds(RESUME_GRACE_SECS))
                     {
                         out.push(Alert::CanResume {
+                            session: key.clone(),
                             project: s.project.clone(),
                         });
                     }
@@ -183,6 +215,7 @@ mod tests {
         assert_eq!(
             out,
             vec![Alert::NeedsYou {
+                session: "claude:a".into(),
                 project: "a".into(),
                 what: "Bash(ls)".into()
             }]
@@ -212,7 +245,13 @@ mod tests {
             &[session("a", limited("2026-09-26T13:00:00Z"))],
             utc("2026-09-26T13:00:01Z"),
         );
-        assert_eq!(out, vec![Alert::CanResume { project: "a".into() }]);
+        assert_eq!(
+            out,
+            vec![Alert::CanResume {
+                session: "claude:a".into(),
+                project: "a".into()
+            }]
+        );
         assert!(
             a.update(
                 &[session("a", limited("2026-09-26T13:00:00Z"))],
@@ -236,7 +275,13 @@ mod tests {
             &[session("a", limited("2026-09-26T13:00:00Z"))],
             utc("2026-09-26T13:00:01Z"),
         );
-        assert_eq!(out, vec![Alert::CanResume { project: "a".into() }]);
+        assert_eq!(
+            out,
+            vec![Alert::CanResume {
+                session: "claude:a".into(),
+                project: "a".into()
+            }]
+        );
     }
 
     #[test]
@@ -268,7 +313,13 @@ mod tests {
             utc("2026-09-26T12:00:00Z"),
         );
         let out = a.update(&[session("a", Status::Idle)], utc("2026-09-26T12:59:57Z"));
-        assert_eq!(out, vec![Alert::CanResume { project: "a".into() }]);
+        assert_eq!(
+            out,
+            vec![Alert::CanResume {
+                session: "claude:a".into(),
+                project: "a".into()
+            }]
+        );
     }
 
     #[test]
