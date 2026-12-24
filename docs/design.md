@@ -236,8 +236,9 @@ mean that none is coming to the first.
 
 **`OSC 7501`, the Program Status Protocol** (<https://www.superlogical.com/rex/docs/build/program-status>, revision
 0.4). Claude Code asks `OSC 7501 ; ?` and reports only when answered; opencode (through opentui) does the same;
-Codex reports without asking. The answer is `OSC 7501 ; ?`, which stands for the states and kinds of the first
-revision. `src/reported.rs` keeps a record per id, 64 at most (the protocol's minimum), and shows one state of a
+Codex reports without asking. The answer is the long form, `?:states=…:kinds=…`, and only a bare `?` is a query:
+the short answer is the query itself, and a tty that echoes input raw (`stty -echoctl`, a serial line) would have
+it answered without end. `src/reported.rs` keeps a record per id, 64 at most (the protocol's minimum), and shows one state of a
 pane: whoever is blocked, else whoever works, else the root record. The protocol's limits hold, and a report that
 breaks one is dropped whole. A new prompt (`OSC 133 ; A`) and the end of the program drop what was under way, a
 full reset drops all.

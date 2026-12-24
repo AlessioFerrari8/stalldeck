@@ -1179,9 +1179,22 @@ mod tests {
     #[test]
     fn the_status_query_is_answered_with_what_ended_it() {
         let mut emu = Emulator::new(2, 10, 0);
-        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x1b\\"), ["\x1b]7501;?\x1b\\"]);
-        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x07"), ["\x1b]7501;?\x07"]);
+        let answer = "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x1b\\"), [format!("{answer}\x1b\\")]);
+        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x07"), [format!("{answer}\x07")]);
         assert!(emu.take_news().is_empty(), "asking says nothing");
+    }
+
+    #[test]
+    fn the_answer_that_a_terminal_echoes_back_is_not_answered_again() {
+        // With `stty -echoctl`, or over a serial line, what is written to a program comes back as its output.
+        let mut emu = Emulator::new(2, 10, 0);
+        for query in [&b"\x1b]7501;?\x1b\\"[..], b"\x1b]7501;?\x07"] {
+            for answer in replies(&mut emu, query) {
+                assert_eq!(replies(&mut emu, answer.as_bytes()), [""; 0]);
+            }
+        }
+        assert!(emu.take_news().is_empty(), "nor is it a report");
     }
 
     #[test]
@@ -1192,7 +1205,7 @@ mod tests {
         let got = replies(&mut emu, b"\x1b[c\x1b]7501;?\x1b\\\x1b[c");
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(got[0].ends_with('c') && got[2] == got[0], "{got:?}");
-        assert_eq!(got[1], "\x1b]7501;?\x1b\\");
+        assert!(got[1].starts_with("\x1b]7501;?:states="), "{got:?}");
     }
 
     #[test]

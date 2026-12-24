@@ -3376,12 +3376,12 @@ mod tests {
     #[test]
     fn a_program_that_asks_whether_it_can_report_reads_the_answer() {
         let mut h = hub();
-        // Ten bytes of answer, with the two that would be read as a sequence again made plain.
-        let script = "stty raw -echo; printf '\\033]7501;?\\033\\\\'; head -c 10 | tr '\\033\\\\' 'EB'; sleep 30";
+        // The start of the answer, with the escape that would be read as a sequence again made plain.
+        let script = "stty raw -echo; printf '\\033]7501;?\\033\\\\'; head -c 16 | tr '\\033' E; sleep 30";
         let Some(i) = scripted(&mut h, Kind::Shell, script) else {
             return;
         };
-        shows(&h, i, "E]7501;?EB");
+        shows(&h, i, "E]7501;?:states=");
         stop(&mut h);
     }
 

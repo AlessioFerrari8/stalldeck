@@ -5,9 +5,10 @@
 //! Everything here comes from the output of a program, which `cat` of any file is: every text is bounded, what
 //! breaks a limit of the protocol is dropped whole, and nothing of a report is ever written back.
 
-/// The answer to `OSC 7501 ; ?`, without what ends it. It names no states and no kinds: that stands for those of
-/// the first revision, which are the ones read here.
-pub const ANSWER: &str = "\x1b]7501;?";
+/// The answer to `OSC 7501 ; ?`, without what ends it: the long form, with the states and kinds read here. The
+/// short form is the question itself, and a terminal that echoes what is written to it would be answered for
+/// good.
+pub const ANSWER: &str = "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
 
 /// The most records a pane keeps; the one updated longest ago makes room.
 pub const RECORDS_MAX: usize = 64;
@@ -58,10 +59,10 @@ pub struct Records {
     records: Vec<(String, Told)>,
 }
 
-/// Whether the body of an `OSC 7501` asks if the protocol is supported.
+/// Whether the body of an `OSC 7501` asks if the protocol is supported. Nothing may follow the `?`: with more
+/// it is an answer, stalldeck's own come back among others.
 pub fn is_query(body: &[u8]) -> bool {
-    let first = body.split(|&b| b == b':').next().unwrap_or_default();
-    first.trim_ascii() == b"?"
+    body == b"?"
 }
 
 /// What a report asks to be done.
@@ -327,8 +328,7 @@ pub(crate) mod tests {
     #[test]
     fn the_query_is_told_from_a_report() {
         assert!(is_query(b"?"));
-        assert!(is_query(b" ? "));
-        assert!(is_query(b"?:states=idle"));
+        assert!(!is_query(b"?:states=idle"), "that is an answer");
         assert!(!is_query(b"state=idle"));
         assert!(!is_query(b"??"));
     }
