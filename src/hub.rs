@@ -28,7 +28,7 @@ use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::project_name;
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::program::Endings;
-use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
+use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_session_id};
 use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
@@ -45,8 +45,6 @@ use std::time::{Duration, Instant};
 pub const NAME_MAX: usize = 24;
 /// The longest path of a pane's folder, in bytes.
 const PATH_MAX: usize = 4 << 10;
-/// The longest session id a layout can name, in bytes. Those of the agents are UUIDs, of 36.
-const SESSION_MAX: usize = 128;
 /// The longest title and the longest body of an alert, in characters. Every client that attaches is
 /// sent the whole log in one message, so that `LOG_CAP` alerts have to fit one.
 const ALERT_MAX: usize = 4 << 10;
@@ -548,7 +546,7 @@ impl Hub {
             bail!("that pane is starting already");
         }
         let (kind, cwd) = (old.kind, old.cwd.clone());
-        let resumes = old.last_session.clone().filter(|_| resume);
+        let resumes = old.last_session.clone().filter(|s| resume && is_session_id(s));
         if let Some(session) = &resumes {
             self.check_resume(kind, session)?;
         }
@@ -572,21 +570,24 @@ impl Hub {
     /// the next layout that is saved.
     ///
     /// The file can hold anything, and what is taken from it goes to every client with each list of
-    /// panes: a name is cleaned as a typed one is, and what is longer than it can be is refused.
+    /// panes: a name is cleaned as a typed one is, a session id that does not look like one is left
+    /// out (see [`is_session_id`]), and a folder that is longer than it can be is refused.
     pub fn prepare_saved(&mut self, layout: &str, saved: &SavedPane, resume: bool, size: (u16, u16)) -> Result<Launch> {
         let kind = Kind::parse(&saved.kind).with_context(|| format!("unknown kind `{}`", quoted(&saved.kind)))?;
-        if saved.session.as_ref().is_some_and(|s| s.len() > SESSION_MAX) {
-            bail!("the saved session's id is longer than {SESSION_MAX} bytes");
-        }
-        let mut resumes = saved.session.clone().filter(|_| resume);
-        let mut alert = None;
-        if let Some(Err(open)) = resumes.as_deref().map(|s| self.check_resume(kind, s)) {
+        // What does not look like an id is dropped here, for good: it is not kept for a later resume.
+        let session = saved.session.clone().filter(|s| is_session_id(s));
+        let mut resumes = session.clone().filter(|_| resume);
+        let fresh_because = match &resumes {
+            Some(id) => self.check_resume(kind, id).err().map(|open| open.to_string()),
+            None => (resume && saved.session != session).then(|| "its saved session id is not one".into()),
+        };
+        let alert = fresh_because.map(|why| {
             resumes = None;
-            alert = Some(StartAlert {
+            StartAlert {
                 title: format!("layout {layout}"),
-                body: format!("{} started fresh: {open}", kind.label()),
-            });
-        }
+                body: format!("{} started fresh: {why}", kind.label()),
+            }
+        });
         let args = match &resumes {
             Some(session) => kind.resume_args(Some(session)),
             None => Vec::new(),
@@ -600,7 +601,7 @@ impl Hub {
         Ok(Launch {
             name: saved.name.as_deref().and_then(clean_name),
             // Kept even when it starts fresh, so that `R` can still continue it later.
-            last_session: saved.session.clone(),
+            last_session: session,
             alert,
             ..self.launch(start, &saved.cwd, args, size)?
         })
@@ -1710,7 +1711,6 @@ mod tests {
         };
         for (pane, why) in [
             (saved(&huge, None), "unknown kind `xxx"),
-            (saved("claude", Some(&huge)), "the saved session's id is longer than"),
             (folder, "the folder's path is longer than 4096 bytes"),
         ] {
             let refused = error(h.prepare_saved("work", &pane, false, SIZE));
@@ -1720,9 +1720,53 @@ mod tests {
         // The longest of each still opens.
         let longest = SavedPane {
             cwd: format!("/{}", "x".repeat(PATH_MAX - 1)).into(),
-            ..saved("claude", Some(&"x".repeat(SESSION_MAX)))
+            ..saved("claude", Some(&"x".repeat(128)))
         };
-        assert!(h.prepare_saved("work", &longest, true, SIZE).is_ok());
+        let launch = h.prepare_saved("work", &longest, true, SIZE).unwrap();
+        assert_eq!(launch.args.len(), 2, "the longest id is one");
+    }
+
+    #[test]
+    fn a_session_id_of_a_layout_that_is_no_id_reaches_no_program() {
+        let hooks = r#"--settings={"hooks":{}}"#;
+        let flag = "--dangerously-bypass-approvals-and-sandbox";
+        let long = "x".repeat(129);
+        let mut h = hub();
+        for kind in ["claude", "codex"] {
+            for bad in [hooks, flag, "-c", "a b", "a;b", "$(id)", ".hidden", "é1", "", &long] {
+                let launch = h.prepare_saved("work", &saved(kind, Some(bad)), true, SIZE).unwrap();
+                assert!(launch.args.is_empty(), "{bad}: {:?}", launch.args);
+                assert_eq!(launch.last_session, None, "{bad} is not kept");
+                let id = h.insert(stand_in(launch)).0.unwrap();
+                let entry = h.log_entry(0).expect("an alert");
+                assert_eq!(entry.pane, Some(id));
+                assert_eq!(
+                    entry.body,
+                    format!("{kind} started fresh: its saved session id is not one")
+                );
+                drop(h.close(id));
+                h.log.clear();
+            }
+        }
+        let launch = h
+            .prepare_saved("work", &saved("claude", Some(flag)), false, SIZE)
+            .unwrap();
+        assert_eq!(launch.last_session, None, "nor without a resume");
+    }
+
+    #[test]
+    fn a_session_id_from_a_log_that_is_no_id_reaches_no_program() {
+        for (kind, latest) in [
+            (Kind::Claude, vec!["--continue"]),
+            (Kind::Codex, vec!["resume", "--last"]),
+        ] {
+            let mut h = hub();
+            let launch = h.prepare_saved("work", &saved(kind.label(), None), false, SIZE);
+            let id = h.insert(stand_in(launch.unwrap())).0.unwrap();
+            h.panes[0].last_session = Some("--dangerously-skip-permissions".into());
+            end(&mut h, 0);
+            assert_eq!(h.prepare_restart(id, true, SIZE).unwrap().args, latest);
+        }
     }
 
     #[test]

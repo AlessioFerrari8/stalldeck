@@ -33,6 +33,18 @@ const CODE_WITHIN: Duration = Duration::from_secs(1);
 /// answer that comes in pieces.
 pub const BUSY_FOR: Duration = Duration::from_secs(2);
 
+/// The longest session id that is taken for one. Those of the agents are UUIDs, of 36 characters.
+const SESSION_MAX: usize = 128;
+
+/// Whether `id` looks like a session id: ASCII letters, digits, `.`, `_` and `-`, the first of them a letter
+/// or a digit. It comes from a layout or from a log, which can hold anything, and it goes on the command line
+/// of an agent: a word there that starts with `-` is an option, and an option can run commands.
+pub fn is_session_id(id: &str) -> bool {
+    id.len() <= SESSION_MAX
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
 /// What runs inside a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

@@ -1943,15 +1943,13 @@ fn a_layout_of_endless_texts_harms_no_client() {
         cwd: format!("/{huge}").into(),
         ..shell.clone()
     };
-    let session = SavedPane {
-        session: Some(huge.clone()),
-        ..shell.clone()
-    };
+    // A session id is no reason to refuse the pane that carries it, so a long one goes with the long name.
     let name = SavedPane {
+        session: Some("x".repeat(64 << 10)),
         name: Some(huge),
         ..shell
     };
-    for (called, pane) in [("kind", kind), ("cwd", cwd), ("session", session), ("name", name)] {
+    for (called, pane) in [("kind", kind), ("cwd", cwd), ("name", name)] {
         save_panes(&dir, called, vec![pane], 0);
     }
     // Kept whole, the alerts of so many loads would not fit the first messages of a client.
@@ -1961,7 +1959,7 @@ fn a_layout_of_endless_texts_harms_no_client() {
             grid: true,
             sidebar: false,
         };
-        let loaded = asking.ask(load(["kind", "cwd", "session"][n % 3]));
+        let loaded = asking.ask(load(["kind", "cwd"][n % 2]));
         assert_eq!(loaded, Ok(ReplyBody::Loaded { ui }), "no pane of it opens");
     }
     let mut late = TestClient::attach(&daemon);
