@@ -2469,8 +2469,10 @@ impl Deck {
                 (*cands, *sel, *recent) = (Vec::new(), None, false);
             }
             Mode::SaveLayout { input } => input.extend(text.trim().chars().filter(|c| !c.is_control())),
-            // A command of several lines is one line with blanks, which part words the same.
+            // A command of several lines is one line: without the `\` that join them, and then with blanks, which
+            // part words the same.
             Mode::NewCommand { input } => {
+                let text = command::joined(text);
                 input.extend(text.trim().chars().map(|c| if c.is_control() { ' ' } else { c }))
             }
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
@@ -5155,6 +5157,19 @@ mod tests {
             // Only the pane that was asked for beside the layout is opened.
             assert!(matches!(d.request().1, Request::NewPane { .. }), "{code:?}");
             assert_eq!(d.current_flash(), Some("the layout was not opened"));
+        }
+    }
+
+    #[test]
+    fn a_command_pasted_over_several_lines_has_no_words_of_its_line_ends() {
+        for end in ["\n", "\r", "\r\n"] {
+            let mut d = newer(&[1]);
+            d.mode = Mode::NewCommand { input: String::new() };
+            d.on_paste(&format!("/bin/echo one \\{end}  two \\{end}"));
+            let pasted = Mode::NewCommand {
+                input: "/bin/echo one   two".into(),
+            };
+            assert_eq!(d.mode, pasted, "{end:?}");
         }
     }
 

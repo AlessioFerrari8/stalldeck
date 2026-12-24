@@ -79,6 +79,7 @@ pub fn split(text: &str) -> Result<Vec<String>> {
                     Some('"') => break,
                     Some('\\') => match chars.next() {
                         Some(c @ ('"' | '\\')) => word.push(c),
+                        Some('\n') => {}
                         // As in a shell, it stands for itself before anything else.
                         Some(c) => word.extend(['\\', c]),
                         None => bail!("a \" is not closed"),
@@ -88,6 +89,8 @@ pub fn split(text: &str) -> Result<Vec<String>> {
                 }
             },
             '\\' => match chars.next() {
+                // It joins the line to the next one and is no part of a word.
+                Some('\n') => {}
                 Some(c) => word.get_or_insert_default().push(c),
                 None => bail!("there is nothing after the last \\"),
             },
@@ -97,6 +100,31 @@ pub fn split(text: &str) -> Result<Vec<String>> {
     words.extend(word);
     ensure!(!words.is_empty(), "there is no program to run");
     Ok(words)
+}
+
+/// `text` without what joins its lines, a `\` right before the end of one, as a shell reads it. The lines of a
+/// paste may end in `\r`.
+pub fn joined(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\r') => {
+                chars.next_if_eq(&'\n');
+            }
+            Some('\n') => {}
+            // With the one before it, so that of two the second joins nothing.
+            next => {
+                out.push(c);
+                out.extend(next);
+            }
+        }
+    }
+    out
 }
 
 /// `argv` on one line, each word quoted where its end would not be seen otherwise. Nothing runs this line: it is
@@ -152,6 +180,24 @@ mod tests {
             words("echo $HOME *.rs ~/x ; rm"),
             ["echo", "$HOME", "*.rs", "~/x", ";", "rm"]
         );
+    }
+
+    #[test]
+    fn a_backslash_at_the_end_of_a_line_joins_it_to_the_next() {
+        assert_eq!(
+            words("a \\\n  b c\\\nd \"e\\\nf\" 'g\\\nh'"),
+            ["a", "b", "cd", "ef", "g\\\nh"]
+        );
+        for (text, joined_up) in [
+            ("a \\\n  b", "a   b"),
+            ("a \\\r\n  b", "a   b"),
+            ("a \\\r  b\\\n", "a   b"),
+            // The backslash before it is itself quoted: the line ends here.
+            ("a\\\\\nb", "a\\\\\nb"),
+            ("a\\ b\\", "a\\ b\\"),
+        ] {
+            assert_eq!(joined(text), joined_up, "{text:?}");
+        }
     }
 
     #[test]
