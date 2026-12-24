@@ -228,6 +228,9 @@ struct Cached {
 
 /// Reads the state files back as [`Reading`]s, parsing only those that changed.
 pub struct TapReader {
+    /// The limits directory.
+    limits: PathBuf,
+    /// The one in it that holds the files.
     dir: PathBuf,
     seen: HashMap<PathBuf, Cached>,
     #[cfg(test)]
@@ -238,6 +241,7 @@ impl TapReader {
     /// `dir` is the limits directory; the files are in its `claude` subdirectory.
     pub fn new(dir: &Path) -> TapReader {
         TapReader {
+            limits: dir.to_path_buf(),
             dir: dir.join(SUBDIR),
             seen: HashMap::new(),
             #[cfg(test)]
@@ -247,9 +251,13 @@ impl TapReader {
 
     /// The figures of the files there now. Files whose figure is over a day old (or, for
     /// those that do not parse, whose mtime is) are removed. Anything that is not a plain
-    /// file is left alone.
+    /// file is left alone, and so is a directory that is not as the tap makes it: a link in its
+    /// place would have files deleted that are none of the tap's.
     pub fn read(&mut self, now: DateTime<Utc>) -> Vec<Reading> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let entries = platform::is_private_dir(&self.limits)
+            .and_then(|()| platform::is_private_dir(&self.dir))
+            .and_then(|()| fs::read_dir(&self.dir));
+        let Ok(entries) = entries else {
             self.seen.clear();
             return Vec::new();
         };
@@ -336,7 +344,7 @@ fn readings(state: &State, observed_at: DateTime<Utc>) -> impl Iterator<Item = R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::testing::{TempDir, mode_of, symlink};
+    use crate::platform::testing::{TempDir, mode_of, set_mode, symlink};
     use chrono::TimeZone;
     use std::time::{Duration, SystemTime};
 
@@ -549,6 +557,13 @@ mod tests {
         assert!(text.contains("80") && !text.contains("23.5"));
     }
 
+    /// A limits directory as the tap makes it, for this user only.
+    fn limits(tag: &str) -> TempDir {
+        let dir = TempDir::new(tag);
+        set_mode(dir.path(), 0o700).unwrap();
+        dir
+    }
+
     fn put(dir: &TempDir, name: &str, body: &str) {
         let sub = dir.path().join("claude");
         crate::runtime::ensure_dir(&sub).unwrap();
@@ -557,7 +572,7 @@ mod tests {
 
     #[test]
     fn readings_carry_agent_source_and_time() {
-        let dir = TempDir::new("tap-read");
+        let dir = limits("tap-read");
         write_state(dir.path(), &parse_payload(DOCS.as_bytes()).unwrap(), now()).unwrap();
         let got = TapReader::new(dir.path()).read(now());
         assert_eq!(got.len(), 2);
@@ -577,7 +592,7 @@ mod tests {
 
     #[test]
     fn torn_and_dot_files_are_ignored() {
-        let dir = TempDir::new("tap-torn");
+        let dir = limits("tap-torn");
         put(&dir, "torn.json", &OK[..40]);
         put(&dir, ".hidden.json", OK);
         put(&dir, ".s1.tmp", OK);
@@ -589,21 +604,21 @@ mod tests {
 
     #[test]
     fn an_unknown_version_is_ignored() {
-        let dir = TempDir::new("tap-version");
+        let dir = limits("tap-version");
         put(&dir, "s1.json", &OK.replace("\"v\":1", "\"v\":2"));
         assert!(TapReader::new(dir.path()).read(now()).is_empty());
     }
 
     #[test]
     fn an_oversized_file_is_ignored() {
-        let dir = TempDir::new("tap-big");
+        let dir = limits("tap-big");
         put(&dir, "s1.json", &format!("{OK}{}", " ".repeat(64 * 1024)));
         assert!(TapReader::new(dir.path()).read(now()).is_empty());
     }
 
     #[test]
     fn old_files_are_swept() {
-        let dir = TempDir::new("tap-sweep");
+        let dir = limits("tap-sweep");
         let sub = dir.path().join("claude");
         put(&dir, "old.json", &OK.replace("1738425000", "1738300000"));
         put(&dir, "junk.json", "not json");
@@ -631,9 +646,45 @@ mod tests {
         assert!(sub.join("dir.json").is_dir());
     }
 
+    const OLD: &str = r#"{"v":1,"session":"s1","observed_at":1738300000,"five_hour":null,"seven_day":null}"#;
+
+    /// Old files are deleted there, and those in a folder of the user's own are not the tap's.
+    #[test]
+    fn a_link_in_place_of_the_folder_is_not_followed() {
+        let (dir, elsewhere) = (limits("tap-linked"), limits("tap-elsewhere"));
+        let mut reader = TapReader::new(dir.path());
+        put(&dir, "s1.json", OK);
+        assert_eq!(reader.read(now()).len(), 1);
+        std::fs::remove_dir_all(dir.path().join("claude")).unwrap();
+        for (name, body) in [("notes.json", OLD), ("s1.json", OK)] {
+            std::fs::write(elsewhere.path().join(name), body).unwrap();
+        }
+        symlink(elsewhere.path(), &dir.path().join("claude")).unwrap();
+        assert!(reader.read(now()).is_empty());
+        assert!(reader.seen.is_empty(), "nor is it kept for later");
+        assert!(elsewhere.path().join("notes.json").exists());
+    }
+
+    #[test]
+    fn a_directory_that_others_can_enter_is_left_alone() {
+        for wide in ["", "claude"] {
+            let dir = limits("tap-wide");
+            put(&dir, "old.json", OLD);
+            put(&dir, "s1.json", OK);
+            let wide = dir.path().join(wide);
+            set_mode(&wide, 0o755).unwrap();
+            if mode_of(&wide).is_none() {
+                return;
+            }
+            let shown = wide.display();
+            assert!(TapReader::new(dir.path()).read(now()).is_empty(), "{shown}");
+            assert!(dir.path().join("claude/old.json").exists(), "{shown}");
+        }
+    }
+
     #[test]
     fn unchanged_files_are_not_reparsed() {
-        let dir = TempDir::new("tap-cache");
+        let dir = limits("tap-cache");
         put(&dir, "s1.json", OK);
         let mut reader = TapReader::new(dir.path());
         assert_eq!(reader.read(now()).len(), 1);
@@ -647,7 +698,7 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_empty() {
-        let dir = TempDir::new("tap-none");
+        let dir = limits("tap-none");
         assert!(TapReader::new(&dir.path().join("nope")).read(now()).is_empty());
     }
 }

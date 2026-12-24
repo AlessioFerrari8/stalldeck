@@ -514,7 +514,8 @@ and layouts are all tapped). That file's status line runs `stalldeck __statuslin
 <limits dir>`: `tap::run_statusline` reads at most 1 MiB of stdin, keeps the session id and the
 two windows, writes `<limits dir>/claude/<session>.json` atomically with mode 0600 and prints
 nothing, always exiting 0. One file per session, so an idle pane cannot overwrite a newer one;
-files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`; case does not matter, anything else
+files older than 24 h are swept, but nothing is read or deleted where the limits directory or its `claude` folder is
+a link or open to others. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`; case does not matter, anything else
 is `auto` with an alert), read from the daemon's environment, decides whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
 (read as small regular files only; the Claude root's file is followed through a symlink, the project's never) leaves the pane untapped with one alert. A `--settings`
 argument of the user's wins. Nor is a pane tapped when somebody else could have put the limits directory
