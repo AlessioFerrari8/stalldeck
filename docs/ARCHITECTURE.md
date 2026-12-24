@@ -255,7 +255,10 @@ for a new pane also carries the folder chosen for it; a restart takes the pane's
 and a layout the saved ones. A variable of the list that the client did not send is unset. The
 program is looked up on the pane's `PATH`; `$SHELL` is the daemon's. `TERM=xterm-256color` and
 `COLORTERM=truecolor` are set for every pane, whatever the client's terminal can show: `--color`
-changes what the client draws of the deck, not what runs in the panes. Desktop notifications are
+changes what the client draws of the deck, not what runs in the panes. `STALLDECK_PANE_OF` is the daemon's
+socket as an absolute path: a deck started in a pane of the daemon it would attach to is refused
+(`Place::is_around`), since it would be drawn in one of the panes it draws, and give them all the size left
+inside that one. `ls`, `kill-server` and a deck with another daemon work there. Desktop notifications are
 sent by the daemon; the bell is rung by each client.
 
 ## A pane

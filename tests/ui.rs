@@ -987,6 +987,7 @@ fn add_labelled(d: &mut Attached, kind: Kind) {
         common::shell().into(),
         &[],
         &ClientEnv::default(),
+        None,
         &std::env::temp_dir(),
         (24, 80),
         100,

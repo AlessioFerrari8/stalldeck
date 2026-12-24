@@ -6,7 +6,8 @@
 mod common;
 
 use common::{Client, Daemon, Scene, shell, wait_for};
-use stalldeck::proto::{PaneId, ReplyBody, Request, WireKind};
+use stalldeck::proto::{ClientMsg, PaneId, ReplyBody, Request, WireKind};
+use std::path::Path;
 
 /// A daemon with `vars` in its environment, and no folder with programs on its `PATH`.
 fn daemon_with<'a>(scene: &'a Scene, vars: &[(&str, &str)]) -> Daemon<'a> {
@@ -114,4 +115,85 @@ fn the_daemons_environment_decides_the_tap() {
         format!("--settings {limits}/claude-settings.json none {limits}\n")
     );
     assert!(!elsewhere.exists());
+}
+
+/// Opens a shell that echoes nothing, wide enough for a long line, and waits until it can be typed to.
+fn prompt(client: &mut Client) -> PaneId {
+    let pane = open(
+        client,
+        request(WireKind::Shell, &["-c", "stty -echo; echo ready; exec sh"], &[]),
+    );
+    client.show_as(pane, 24, 300);
+    client.picture_until(pane, "the shell", |rows| rows[0] == "ready");
+    pane
+}
+
+fn enter(client: &Client, pane: PaneId, line: &str) {
+    let text = format!("{line}\r");
+    client.send(&ClientMsg::Paste { pane, text });
+}
+
+const DECK: &str = env!("CARGO_BIN_EXE_stalldeck");
+
+/// It would show the pane that it is drawn in, and give every pane the size that is left inside that one.
+#[test]
+fn a_deck_does_not_attach_to_the_daemon_whose_pane_it_is_in() {
+    let scene = Scene::new("e-inside");
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let pane = prompt(&mut client);
+    let folder = scene.path("same");
+    std::os::unix::fs::symlink(scene.socket().parent().unwrap(), &folder).unwrap();
+    let same = folder.join(scene.socket().file_name().unwrap());
+    let given = ["", "attach", "shell", &format!("--socket '{}'", same.display())];
+    for (n, args) in given.iter().enumerate() {
+        enter(&client, pane, &format!("clear; '{DECK}' {args}; echo done{n}"));
+        let mut rows = Vec::new();
+        client.picture_until(pane, "it to end", |now| {
+            rows = now.to_vec();
+            now.iter().any(|row| row.ends_with(&format!("done{n}")))
+        });
+        for part in ["a pane of the running deck", "Ctrl-]", "--socket", "STALLDECK_PANE_OF"] {
+            assert!(
+                rows.iter().any(|row| row.contains(part)),
+                "`{args}` says {part}: {rows:?}"
+            );
+        }
+    }
+    // Those that only ask are at home there.
+    enter(&client, pane, &format!("clear; '{DECK}' ls"));
+    client.picture_until(pane, "the list", |rows| rows.iter().any(|row| row.contains("1  shell")));
+    assert_eq!(client.panes.len(), 1);
+    assert_eq!((client.panes[0].rows, client.panes[0].cols), (24, 300));
+}
+
+/// Whose panes are not the ones of the first.
+#[test]
+fn a_deck_with_another_daemon_starts_in_a_pane() {
+    let scene = Scene::new("e-other");
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let pane = prompt(&mut client);
+    let other = scene.path("run/other");
+    let _guard = scene.guard(&other);
+    let home = scene.path("home");
+    enter(
+        &client,
+        pane,
+        &format!(
+            "cd '{}'; '{DECK}' --no-notify --home '{}' --socket run/other shell",
+            scene.path("").display(),
+            home.display()
+        ),
+    );
+    client.picture_until(pane, "the deck", |rows| rows.iter().any(|row| row.contains("NORMAL")));
+    // Its panes are told of their own daemon, and by a path that is good in every folder.
+    let mut inner = Client::over(stalldeck::transport::Conn::connect(&other).unwrap());
+    let echo = ["-c", "cd /; echo \"$STALLDECK_PANE_OF\"; ls -d \"$STALLDECK_PANE_OF\""];
+    let pane = open(&mut inner, request(WireKind::Shell, &echo, &[]));
+    inner.show_as(pane, 24, 200);
+    let told = |socket: &Path| socket.display().to_string();
+    inner.picture_until(pane, "its socket", |rows| {
+        rows[0] == told(&other) && rows[1] == told(&other)
+    });
 }

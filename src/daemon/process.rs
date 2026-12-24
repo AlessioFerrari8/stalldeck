@@ -203,6 +203,8 @@ fn config(flags: &Flags, place: &Place, reports: Sender<Report>) -> Config {
         hub.report_leftovers(left);
     }
     hub.tap = tap;
+    // The path of the flag counts from the folder the daemon was started in, and a pane has its own.
+    hub.socket = std::path::absolute(place.socket()).ok();
     for note in notes {
         hub.limits_note(note);
     }

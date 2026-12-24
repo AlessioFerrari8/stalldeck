@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 
 /// The daemon's socket, in the runtime directory.
 pub const SOCKET: &str = "sock";
+/// The variable that tells the programs in a pane whose pane it is: the socket of its daemon, as an absolute
+/// path. A deck that finds its own daemon there would be drawn in one of the panes it draws.
+pub const PANE_OF: &str = "STALLDECK_PANE_OF";
 /// The limits tap's directory, in the runtime directory (spec §6.5).
 pub const LIMITS: &str = "limits";
 
@@ -122,6 +125,13 @@ impl Place {
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Whether this process runs in a pane of the daemon that listens here, however the path is spelled. Not
+    /// in one that a daemon which is gone has left behind.
+    pub fn is_around(&self, env: Env) -> bool {
+        let around = env(PANE_OF).and_then(|socket| platform::socket_id(Path::new(&socket)));
+        around.is_some() && around == platform::socket_id(&self.socket)
     }
 
     /// Held by a client that starts a daemon.

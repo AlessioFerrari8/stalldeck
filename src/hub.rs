@@ -212,6 +212,7 @@ pub struct Launch {
     size: (u16, u16),
     history: usize,
     tap: TapSetup,
+    socket: Option<PathBuf>,
     wake: Arc<Wake>,
     endings: Arc<Endings>,
     alert: Option<StartAlert>,
@@ -268,6 +269,7 @@ impl Launch {
             self.program,
             &args,
             &self.env,
+            self.socket.as_deref(),
             &self.cwd,
             self.size,
             self.history,
@@ -372,6 +374,9 @@ pub struct Hub {
     pub state_dir: Option<PathBuf>,
     /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
     pub tap: TapSetup,
+    /// Where the daemon listens, for the panes to know whose they are (see [`crate::runtime::PANE_OF`]).
+    /// `None` when there is no daemon, and then they are told nothing.
+    pub socket: Option<PathBuf>,
     /// How many times `lock_hub` found the lock poisoned. The daemon reports them and counts anew.
     pub recoveries: usize,
     /// What happened since `take_events` was last called.
@@ -431,6 +436,7 @@ impl Hub {
             layouts_dir: None,
             state_dir: None,
             tap: TapSetup::off(),
+            socket: None,
             recoveries: 0,
             events: Vec::new(),
             limits_notes: HashSet::new(),
@@ -623,6 +629,7 @@ impl Hub {
             size,
             history: self.history,
             tap: self.tap.clone(),
+            socket: self.socket.clone(),
             wake: self.wake.clone(),
             endings: self.endings.clone(),
             alert: None,
@@ -2771,6 +2778,7 @@ mod tests {
             program,
             &args,
             &ClientEnv::default(),
+            None,
             &std::env::temp_dir(),
             SIZE,
             DEFAULT_HISTORY,

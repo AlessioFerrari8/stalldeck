@@ -131,7 +131,8 @@ with them.
 **Several terminals** can attach at once. Each has its own focus, zoom and scroll position. A
 pane has one size, that of the terminal that last typed into it or attached showing it; the
 others mark its border `size set by another client`, and a smaller one sees only the top left
-of it until you type there.
+of it until you type there. Inside a pane `stalldeck` does not attach to the deck it is in; `ls`,
+`kill-server` and a deck with another `--socket` work there.
 
 ## Who can reach the daemon
 
@@ -191,7 +192,8 @@ empty) forces `mono`.
 A new pane's program is looked up on the `PATH` of the terminal that asks for it, and takes
 from that terminal `PATH`, `VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`,
 `DBUS_SESSION_BUS_ADDRESS`, `LANG` and `LC_*`. Every other variable, `SHELL` included, is the
-daemon's, which is that of the `stalldeck` that started it, except `TERM` and `COLORTERM`,
+daemon's, which is that of the `stalldeck` that started it, except `TERM`, `COLORTERM` and
+`STALLDECK_PANE_OF` (the daemon's socket, by which a `stalldeck` knows that it is in a pane),
 which stalldeck sets itself.
 
 ```

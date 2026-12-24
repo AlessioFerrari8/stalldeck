@@ -6,6 +6,7 @@ use crate::emu::Emulator;
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
 use crate::program::{Endings, GRACE, Program};
+use crate::runtime::PANE_OF;
 use crate::screen::Screen;
 use crate::wake::{Wake, lock};
 use anyhow::{Context, Result, anyhow};
@@ -344,11 +345,11 @@ impl Pane {
     /// the screen changes, and when the program is gone.
     pub fn spawn(id: u64, kind: Kind, cwd: &Path, size: (u16, u16), history: usize, wake: Arc<Wake>) -> Result<Pane> {
         let env = ClientEnv::default();
-        Self::spawn_command(id, kind, kind.program(), &[], &env, cwd, size, history, wake)
+        Self::spawn_command(id, kind, kind.program(), &[], &env, None, cwd, size, history, wake)
     }
 
     /// As `spawn`, with `program` and `args` in place of the kind's own. The program is looked for on
-    /// the `PATH` it gets, which may come from `env`.
+    /// the `PATH` it gets, which may come from `env`. `socket` is that of the daemon the pane belongs to.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_command(
         id: u64,
@@ -356,6 +357,7 @@ impl Pane {
         program: String,
         args: &[&str],
         env: &ClientEnv,
+        socket: Option<&Path>,
         cwd: &Path,
         size: (u16, u16),
         history: usize,
@@ -376,6 +378,9 @@ impl Pane {
         env.apply(&mut cmd, std::env::vars_os().map(|(name, _)| name));
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        if let Some(socket) = socket {
+            cmd.env(PANE_OF, socket);
+        }
         // All that can fail comes before the program, but for the threads.
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("pty reader: {e}"))?;
         let writer = pair.master.take_writer().map_err(|e| anyhow!("pty writer: {e}"))?;
@@ -749,6 +754,7 @@ mod tests {
             program,
             &args,
             &ClientEnv::default(),
+            None,
             &std::env::temp_dir(),
             (10, 40),
             DEFAULT_HISTORY,
@@ -1471,6 +1477,7 @@ mod tests {
             "/nonexistent/prog".into(),
             &[],
             &ClientEnv::default(),
+            None,
             &std::env::temp_dir(),
             (5, 5),
             DEFAULT_HISTORY,

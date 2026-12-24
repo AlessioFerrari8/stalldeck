@@ -481,6 +481,14 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         term: term_caps(palette, depth),
         wake,
     };
+    if way.place.is_around(&platform::process_env) {
+        bail!(
+            "this is a pane of the running deck: press {} for its commands, use --socket for another daemon, \
+             or unset {} if this is not a pane",
+            prefix.label(),
+            runtime::PANE_OF
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let (mut link, unheeded) = way.attach(&mut deck, &stop)?;
     // Before the screen is taken, where it stays to be read.
