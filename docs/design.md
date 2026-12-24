@@ -1,35 +1,27 @@
-# stalldeck v3 — design
+# stalldeck: design record
 
-*Date: 2026-12-11 (limits dock added 2026-12-12, §6.5; platforms added 2026-12-13, §4.6; design review of 2026-12-13 applied 2026-12-17, §16) · Status: proposed; phase 1 built, the real-agent check pending, the rest not built · Branch: `v3` (v2 stays on `main`)*
+*This is the design stalldeck was built from, kept for its reasons; it may lag the code, and parts of it were never
+built (§15). [ARCHITECTURE.md](ARCHITECTURE.md) says what the code does.*
 
-> v3 keeps stalldeck a Rust terminal app drawn with ratatui. It changes two foundations and
-> adds four groups of features on top of them:
->
-> 1. the terminal emulator: `vt100` → `alacritty_terminal`;
-> 2. the process model: one process → a **daemon** that owns the agents and a **client** that
->    draws them, so agents survive a closed terminal and a client can re-attach;
-> 3. usage and limits, git per pane, broadcast and search, workspaces and a command palette;
-> 4. optional, late: phone notifications (ntfy), a prompt queue per agent, an end-of-day summary.
->
-> It also has to run on Linux, macOS and Windows. Linux is the reference. What differs between
-> systems is collected in one module, `src/platform/`, so that nothing else in the crate knows
-> which system it runs on (§4.6).
+Comments in the code cite sections of this file as "spec §x", so the section numbers do not change. "v2" is the
+earlier stalldeck, a single process on the `vt100` emulator; "v3" is the one described here. It keeps the terminal
+app drawn with ratatui and changes two foundations:
 
-Every technical claim below is marked with where it was checked: **[src]** read in the crate's
-source under `~/.cargo/registry/src/…`, **[spike]** run in a throwaway program (outside the
-repository, results in §11), **[cargo]** `cargo info`/`cargo search` against crates.io on
-2026-12-11, **[web]** read on the web on that date (the official Claude Code pages count).
-Added with §6.5 on 2026-12-12: **[bin]** a string or schema found in the installed Claude Code
-binary (2.1.346), **[local]** a file or directory on the author's machine on that date (its
-shape only; no credential file is ever read). Anything without a mark of that kind is called
-**unverified** where it appears. **(call)** marks a decision that is the design's, not the
-author's, so it can be checked. Added with §4.6 on 2026-12-13: **[src]** also covers the
-standard library's own source (`rust-src`, e.g. `File::try_lock`) and the platform crates in the
-registry. Only the Linux target is installed here **[local]**, so nothing in §4.6 was compiled
-or run for macOS or Windows: what it says about them is read from source and is **unverified**
-until the spike or hand check named beside it. Added with §16 on 2026-12-17: **[docs]** a vendor's
-own reference page (Microsoft Learn, Apple's man pages as quoted on its developer forums), read
-by the reviewers on 2026-12-13.
+1. the terminal emulator: `vt100` → `alacritty_terminal`;
+2. the process model: one process → a **daemon** that owns the agents and a **client** that draws them, so agents
+   survive a closed terminal and a client can re-attach.
+
+On top of them come usage and limits, git per pane, broadcast and search, workspaces and a command palette, and,
+optionally, phone notifications, a prompt queue per agent and an end-of-day summary.
+
+Linux is the reference. What differs between systems is collected in one module, `src/platform/`, so that nothing
+else in the crate knows which system it runs on (§4.6).
+
+Technical claims are marked with where they were checked: **[src]** in the source of the crate or the standard
+library, **[spike]** in a throwaway program (§11), **[cargo]** against crates.io, **[web]** on the web, **[docs]** in
+a vendor's reference page, **[bin]** in the installed Claude Code binary (2.1.346), **[local]** in the files of an
+installed agent. What could not be checked is called **unverified** where it appears. Everything about macOS and
+Windows in §4.6 is read from sources, not run.
 
 ## 1. Purpose and success criteria
 
@@ -70,14 +62,13 @@ v2 answered "which of my agents needs me, and what has it cost". What v2 users s
   The differences are the ones §4.6 lists; one of them is a **degraded mode** on macOS and
   Windows (cards without tokens, cost, context, session status and alerts; on Windows also
   fewer limit sources), because stalltop reads the process table only from `/proc` and is not
-  built on Windows at all (§4.6.8). A system counts as supported once it has a green CI job,
-  which needs a remote (Q19), and a hand-check list that someone with that system has run
-  (§4.6.9, §12); until then the docs call that system *unverified*.
+  built on Windows at all (§4.6.8). A system counts as supported once it has a green CI job
+  and a hand-check list that someone with that system has run (§4.6.9, §12); until then the docs say so.
 - Each pane shows its git branch and a change summary; a worktree is created only after an
   explicit key and a confirmation that shows the exact command.
 - Broadcast types only into panes the user marked, behind a confirmation and a red banner that
   stays while it is on. Search finds a regex in the scrollback of every pane and jumps to it.
-- Every phase leaves `cargo test`, `cargo clippy --all-targets -- -D warnings` and
+- Every change leaves `cargo test`, `cargo clippy --all-targets -- -D warnings` and
   `cargo fmt --check` green and the binary usable.
 
 ### Non-goals (v3)
@@ -109,10 +100,10 @@ v2 answered "which of my agents needs me, and what has it cost". What v2 users s
 | Fuzzy matching | `nucleo-matcher` 0.3.1 (MPL-2.0, file-level copyleft, used unmodified) **[cargo]** | Writing a matcher: scoring is the hard part |
 | Config | `$XDG_CONFIG_HOME/stalldeck/config.toml` (`toml` 1.2 **[cargo]**), every key optional | Flags only (v2): budgets, thresholds and ntfy need persistent settings |
 | HTTP for ntfy | Run `curl` (present on the machine, `/usr/bin/curl`) with a timeout, arguments as an argv, never through a shell | `ureq` 3.6: its default `rustls` feature pulls `aws-lc-rs` **[cargo: feature list]**, a C/assembly crypto build, for one POST |
-| Where limit figures come from | What the agents themselves report, read locally: Claude's status-line JSON through a tap (`claude --settings`), Codex's session log, limit messages on a pane's screen (§6.5; the author chose this on 2026-12-12) | Anthropic's usage endpoint with the login stored on disk: a credential read and a network call, not chosen by the author. Transcripts alone: they hold no window and no cap, so every figure would be a guess (§6.1) |
-| Platforms | Linux is the reference, macOS joins in phase 2, Windows follows in its own phase 2W. One module, `src/platform/`, holds every `cfg(unix)`, `cfg(windows)`, `libc` and `windows-sys` use, and a test fails when one appears elsewhere (call) | `cfg` blocks scattered through the code: each phase would add Unix-only code that the Windows port must then undo. A fork per system: three code bases |
-| stalltop | An optional dependency, declared for Unix targets only and on by default there; stalldeck's own model types (`src/model.rs`) sit between it and everything else, so the UI, the wire and the limits dock never name a stalltop type (§4.6.8; ruling of 2026-12-17) | Changing `../stalltop` to make it portable (option A): that repository is not edited. stalltop as a plain dependency: no Windows build |
-| Local IPC | `interprocess` 2.4.11 `local_socket` (0BSD OR Apache-2.0, MSRV 1.75) **[cargo]**: a Unix socket on Unix, a named pipe on Windows, behind a small transport trait of ours; the name is always a path (`GenericFilePath`) (call) | `AF_UNIX` on Windows: `std::os::unix::net` exists only on Unix, so it would need a third-party crate, and its peer check is **unverified**. Loopback TCP: any local process could connect, and v3 has no network listener |
+| Where limit figures come from | What the agents themselves report, read locally: Claude's status-line JSON through a tap (`claude --settings`), Codex's session log, limit messages on a pane's screen (§6.5) | Anthropic's usage endpoint with the login stored on disk: a credential read and a network call. Transcripts alone: they hold no window and no cap, so every figure would be a guess (§6.1) |
+| Platforms | Linux is the reference; macOS and Windows follow. One module, `src/platform/`, holds every `cfg(unix)`, `cfg(windows)`, `libc` and `windows-sys` use, and a test fails when one appears elsewhere | `cfg` blocks scattered through the code: each feature would add Unix-only code that the Windows port must then undo. A fork per system: three code bases |
+| stalltop | An optional dependency, declared for Unix targets only and on by default there; stalldeck's own model types (`src/model.rs`) sit between it and everything else, so the UI, the wire and the limits dock never name a stalltop type (§4.6.8) | Making stalltop itself portable: work in another project for two systems that are not supported yet. stalltop as a plain dependency: no Windows build |
+| Local IPC | `interprocess` 2.4.11 `local_socket` (0BSD OR Apache-2.0, MSRV 1.75) **[cargo]**: a Unix socket on Unix, a named pipe on Windows, behind a small transport trait of ours; the name is always a path (`GenericFilePath`) | `AF_UNIX` on Windows: `std::os::unix::net` exists only on Unix, so it would need a third-party crate, and its peer check is **unverified**. Loopback TCP: any local process could connect, and v3 has no network listener |
 
 ## 3. The emulator swap
 
@@ -144,15 +135,14 @@ Checked in the crate source and in the spike (§11):
   when more bytes arrive; a program that opens an update and goes quiet leaves the text
   invisible until someone calls `Processor::stop_sync` **[spike: text appeared only after
   `stop_sync`]**. Alacritty's own loop polls with that deadline (`event_loop.rs` lines 229–246
-  **[src]**). stalldeck's reader does the same. Phase 1 did it by `poll(2)`ing the PTY master
-  fd with the sync deadline as the timeout; phase 1a replaces that with a reading thread and a
-  bounded channel whose consumer waits with the deadline, which works on every system (§4.6.3).
+  **[src]**). stalldeck's reader does the same. A reading
+  thread and a bounded channel, whose consumer waits with the deadline, do it on every system (§4.6.3).
   Whether Claude Code, Gemini CLI or Codex use mode 2026 is **unverified**; the handling is
   needed either way.
 - **Kitty keyboard**: `Config::kitty_keyboard` gates it; when on, `CSI > flags u` sets
   `TermMode::DISAMBIGUATE_ESC_CODES` and friends **[spike]**. When off, the query gets no
-  reply **[src: `report_keyboard_mode` returns early]**, so programs fall back. Phase 1 keeps it
-  off; phase 3 turns it on together with a kitty encoder in `keys.rs`.
+  reply **[src: `report_keyboard_mode` returns early]**, so programs fall back. It stays
+  off until `keys.rs` has a kitty encoder.
 - **Scrollback**: `Config::scrolling_history` (default 10 000 **[src]**); rows grow lazily
   (`Storage::initialize` grows by at least 1 000 rows **[src]**). A cell is 24 bytes
   (`EXPECTED_CELL_SIZE` test **[src]**): a full 5 000-line history at 200 columns is ~24 MB per
@@ -163,7 +153,7 @@ Checked in the crate source and in the spike (§11):
 - **Search**: `RegexSearch::new(pattern)` and `Term::search_next(…)` over the whole grid; all
   111 matches of `line 5` in 1 200 lines in ~1 ms **[spike]**.
 - **Throughput**: 70 MB/s for coloured lines at 200×60, against 21 MB/s for `vt100` 0.18 on the
-  same input (release build, this machine) **[spike]**.
+  same input (release build) **[spike]**.
 - **Synchronized-update buffer**: every `Processor` reserves `SYNC_BUFFER_SIZE` = 2 MiB with
   `Vec::with_capacity` **[src]**. That is virtual memory touched only when used; a cost per
   pane worth knowing, not a problem (RSS effect **unverified**).
@@ -199,8 +189,7 @@ impl Emulator {
 }
 ```
 
-`frame.rs` holds the emulator-free picture of a screen, shared by the UI and (in phase 2) the
-wire:
+`frame.rs` holds the emulator-free picture of a screen, shared by the UI and the wire:
 
 ```rust
 pub struct Frame { pub rows: u16, pub cols: u16, pub lines: Vec<Row>, pub cursor: Option<(u16, u16)> }
@@ -215,22 +204,20 @@ v2 review point 5 carries over. Named colours map to `Indexed(0..=15)`, foregrou
 defaults to `Default`, unless the program has redefined them (`term.colors()`), in which case
 the redefined RGB is used. `ui/pane.rs` draws a `Frame`; it no longer knows any emulator.
 
-Phase 1 already renders from `Frame`, so phase 2 only changes where frames come from.
 
-**Colour depth (call).** v2's `--color truecolor|256|16` sets the depth of the deck's own chrome
-only; every pane is started with `COLORTERM=truecolor` and its cells are drawn as `Color::Rgb`
-whatever the outer terminal can show (`pty.rs` 155, `ui/pane.rs` 170–177 **[src]**). From Task
-3.4 the client maps a frame's `Rgb` colours to the 256-colour palette (`theme::to_256`, which
-exists) when its depth is below truecolor, and the daemon sets a pane's `COLORTERM` from the
-depth the client that opens it reports in `TermCaps` (§4.4). Until then the README says that
-`--color` does not reach the panes.
 
-### 3.3 Clipboard (OSC 52), phase 3
+**Colour depth.** `--color truecolor|256|16` sets the depth of the deck's own chrome only; every pane is started
+with `COLORTERM=truecolor` and its cells are drawn as `Color::Rgb` whatever the outer terminal can show. A later step
+is for the client to map a frame's `Rgb` colours to the 256-colour palette (`theme::to_256`) when its depth is below
+truecolor, and for the daemon to set a pane's `COLORTERM` from the depth the client that opens it reports in
+`TermCaps` (§4.4).
+
+### 3.3 Clipboard (OSC 52)
 
 A program in a pane can ask to set the clipboard; `cat` of a hostile file is enough to send
-that request. Forwarding it to the outer terminal therefore follows four rules **(call)**:
-- off by default; `--osc52 off|ask|on` on the client (Task 3.3) and `[clipboard] osc52` in the
-  config (Task 4.1). In `ask` the footer shows `pane N wants to set the clipboard (n bytes)` and
+that request. Forwarding it to the outer terminal therefore follows four rules:
+- off by default; `--osc52 off|ask|on` on the client and `[clipboard] osc52` in the
+  config. In `ask` the footer shows `pane N wants to set the clipboard (n bytes)` and
   one key accepts that request; anything else drops it;
 - the daemon sends the decoded text in a `Clipboard { pane, text }` message (§4.4) and the client
   encodes it again, so a pane's raw bytes never reach the outer terminal;
@@ -256,7 +243,7 @@ that request. Forwarding it to the outer terminal therefore follows four rules *
   stdin, stdout and stderr on the null device (`setsid` on Unix, a detached process on Windows,
   §4.6.5) and writes `daemon.log` in the state directory (§4.6.1; on Linux
   `$XDG_STATE_HOME/stalldeck/`). The log records ids, kinds, error kinds and times, never a
-  pane's bytes, a command's arguments, an environment value or screen text (call). The
+  pane's bytes, a command's arguments, an environment value or screen text. The
   start-up options it needs (`--home`, `--interval`, `--history`, `--no-notify`, `--socket`)
   come on its own command line from the client that starts it (§4.3); it reads no client's
   flags after that.
@@ -275,26 +262,26 @@ What moves where (from v2's `Deck`):
 | `recent_dirs`, `complete` | `complete` client (it reads the client's filesystem view, same machine); recent dirs from the daemon's state |
 | `summary` printed at exit | client prints the daemon's ledger at **detach** only if asked (`--summary`); `kill-server` prints it |
 
-**Who owns the view that is saved (call).** v2's `last` and layout files hold `focus`, `grid`
+**Who owns the view that is saved.** v2's `last` and layout files hold `focus`, `grid`
 and `sidebar` (`layout.rs` 35–42 **[src]**), which are client state in v3. Each client reports
 them in every `View` (§4.4, `ui: UiState`); the daemon keeps the last one reported per
 workspace (last writer wins), writes it into `last` and the workspace files, and a client that
 attaches starts from it. `zoom` (the client's) and the scroll offsets (kept by the daemon for
 each client, §4.4) are not saved.
 
-**Commands under a running daemon (call).** What v2's process flags and `q` mean once a daemon
+**Commands under a running daemon.** What v2's process flags and `q` mean once a daemon
 already holds panes:
 
 | v2 | v3 |
 |---|---|
-| `Ctrl-] q` | **detach**, with no question: nothing is killed. The client prints `detached · N agents running` on the way out. Ending the daemon is `stalldeck kill-server` (and the palette's `kill-server` entry from phase 4, behind its confirmation); there is no prefix key for it |
+| `Ctrl-] q` | **detach**, with no question: nothing is killed. The client prints `detached · N agents running` on the way out. Ending the daemon is `stalldeck kill-server` (and, later, a palette entry behind a confirmation); there is no prefix key for it |
 | `SPEC`s | open panes in the running daemon, then attach |
 | `-l NAME`, `--last` (with or without `--resume`) | refused with a message when the daemon has open panes (`a daemon is running with N panes: attach with stalldeck, or kill-server first`); with no panes they load as in v2. A session id that a live pane already has is never resumed a second time |
 | `--history`, `--interval`, `--home`, `--no-notify` | daemon start-up options: passed on the `__daemon` command line when this client starts the daemon (§4.3); when a daemon already runs, the client compares them with the daemon's `Options` message (§4.4) and prints one line naming each that differs and is ignored |
 | `--prefix`, `--theme`, `--color`, `--no-bell`, `--summary`, `--osc52` | client only: the client rings the bell when a `Bell` message arrives |
 | `--socket` / `STALLDECK_SOCKET` | both: the client looks there and passes it on |
 
-**Hub locking (call).** The daemon's shared state is one `Hub` behind a mutex.
+**Hub locking.** The daemon's shared state is one `Hub` behind a mutex.
 1. Every lock goes through one helper that recovers a poisoned mutex
    (`PoisonError::into_inner`) and logs it. A panic while serving a connection is logged and ends
    that connection only; the other clients go on being served. (v2's pattern, `.lock().ok()?`,
@@ -312,7 +299,7 @@ already holds panes:
 the peer check, the socket mode) and Windows has a named pipe instead: §4.6.2.*
 
 - Directory: `$XDG_RUNTIME_DIR/stalldeck/`; without `XDG_RUNTIME_DIR`, `/run/user/$UID/stalldeck/`
-  when `/run/user/$UID` exists and passes the same checks (call: a shell without the variable,
+  when `/run/user/$UID` exists and passes the same checks (a shell without the variable,
   such as `su`, then still finds the daemon its login session started), else
   `/tmp/stalldeck-$UID/`. Created `0700`. On every start (daemon and client) `lstat` checks: a
   directory, not a symlink, owned by the current uid, mode exactly `0700`; otherwise refuse with
@@ -328,7 +315,7 @@ the peer check, the socket mode) and Windows has a named pipe instead: §4.6.2.*
   function `accept_peer(peer_euid: Option<u32>, my_euid: u32) -> bool`: credentials that cannot
   be read and another uid both mean no. A refused peer is closed before anything is read or
   sent, so it learns nothing: it reads end-of-file, or on Linux `ECONNRESET` when something it had
-  sent was still unread (call); `Refused` is only the answer to a
+  sent was still unread; `Refused` is only the answer to a
   protocol mismatch (§4.4) **[spike: implemented and exercised with the same uid; the refusal
   path itself was not exercised, needs a second user — unverified, hand check L1]**.
 - Every message is validated: pane ids must exist, sizes are clamped to 2..=1000, strings are
@@ -336,7 +323,7 @@ the peer check, the socket mode) and Windows has a named pipe instead: §4.6.2.*
   tags close the connection.
 - No TCP, no abstract-namespace socket (abstract sockets have no file permissions).
 
-**Trust boundary (call, R26).** The endpoint authenticates a **user**, not a process. Every
+**Trust boundary (R26).** The endpoint authenticates a **user**, not a process. Every
 program that runs as that user can open it, and that includes the agents inside the panes: an
 agent can attach, read the other panes' screens, type into another agent's pane (and so answer
 its permission prompt), open panes or end the daemon. This is the model of `tmux` and `screen`.
@@ -349,7 +336,7 @@ step (Q26).
 
 ### 4.3 Lifecycle
 
-- **Autostart (call: the order is fixed so that no client can remove a live socket).**
+- **Autostart (the order is fixed so that no client can remove a live socket).**
   1. The client connects. "Not there yet" is `ENOENT` or `ECONNREFUSED` (Windows:
      `ERROR_FILE_NOT_FOUND`); anything else is an error with the directory in it.
   2. It takes `daemon.lock` (an exclusive lock on `$DIR/daemon.lock`) with `File::try_lock` in a
@@ -358,7 +345,7 @@ step (Q26).
   3. Holding it, the client connects again (another starter may have won), then checks
      `daemon.pid` with `try_lock`: if that lock is **held** and nothing listens, it is given 5 s
      to be let go, since a daemon that is leaving holds it to the last. If it is still held, a
-     daemon is alive whose endpoint is gone (a cleaner removed `sock`, unix-2 in §16), and the
+     daemon is alive whose endpoint is gone (a cleaner removed `sock`), and the
      client stops with `a daemon is running but its socket is gone (<dir>)` instead of starting
      a second one. If it is free, the client releases it at once.
   4. It runs `current_exe() __daemon` with the start-up options of §4.1 through
@@ -377,18 +364,18 @@ step (Q26).
   **[spike]**. `File::lock` and `try_lock` are stable since Rust 1.89, the project's
   `rust-version`: `flock` on Unix, `LockFileEx` on Windows **[src]**, so no locking crate is
   needed. The locks themselves, and a race between two autostarting clients, were not in the
-  spike: **unverified** until the tests of Task 2.9.
+  spike.
 - **Stale socket.** A `sock` whose daemon died answers `ECONNREFUSED`; the pid lock is then
   free, and the new daemon removes the file in its own start-up (above). A `sock` that a cleaner
-  removed under a live daemon is step 3 above: reported, not replaced (call; a daemon that binds
+  removed under a live daemon is step 3 above: reported, not replaced (a daemon that binds
   its endpoint again when it notices is a possible later addition).
 - **Detach.** `Ctrl-] d`, `Ctrl-] q` (§4.1) or the client's terminal going away (`POLLHUP`, kept from v2's
-  `wait_tty`, which moves behind `platform::`, §4.6.4) ends the client only. In the spike, closing the PTY of a client killed it with
-  `SIGHUP` while the daemon and its agent kept running, and a new client re-attached and saw
-  the screen **[spike]**.
+  `wait_tty`, which moves behind `platform::`, §4.6.4) ends the client only. In the spike, closing the PTY of
+  a client killed it with `SIGHUP` while the daemon and its agent kept running, and a new client re-attached
+  and saw the screen **[spike]**.
 - **Exit policy.** The daemon exits when it has no pane and no client (after `linger`, default
   0 s). A pane whose program has exited still counts as a pane: its last screen and exit code
-  stay readable until it is closed (call). The test is made only on a transition (the last
+  stay readable until it is closed. The test is made only on a transition (the last
   client left, the last pane was closed, or the 10 s after start-up are over) and only once a
   first client has attached or 10 s have passed since start-up, so a daemon is never gone
   before the client that started it arrives, and one whose starter died on the way does not
@@ -403,9 +390,9 @@ step (Q26).
   waits up to 2 s outside the `Hub` lock, `SIGKILL`s what is left, removes the socket. In the
   spike, ending the daemon closed the PTY master and the agent (with a background child) died
   with it **[spike]**.
-- **Ending one pane (call).** v2 only calls portable-pty's `kill`, which signals the child's pid,
+- **Ending one pane.** v2 only calls portable-pty's `kill`, which signals the child's pid,
   not its group, and waits about 250 ms (`lib.rs` 340–372 **[src]**). v3 ends a pane's process
-  group through `platform::ProcessTree` (Task 2.10): closing a running pane sends
+  group through `platform::ProcessTree`: closing a running pane sends
   `SIGHUP` to it and, on a background thread outside the `Hub` lock, `SIGKILL` 2 s later
   if anything is left; dropping a `Pane` sends `SIGKILL` to the group at once and never waits
   (the v2 test `writing_to_a_program_that_does_not_read_never_blocks` needs `Drop` under 1 s).
@@ -414,25 +401,24 @@ step (Q26).
   process tree: an interactive shell puts each job in a group of its own, and what has left the
   program's group is not signalled. It gets what the shell passes on when it is hung up and
   otherwise lives on, as when a terminal is closed (`nohup`, `disown`, `setsid`); nothing lists
-  it (ruling P45). The terminal itself closes with the pane, once the pane's program is reaped:
+  it. The terminal itself closes with the pane, once the pane's program is reaped:
   what such a job prints after that fails, and the pane's threads, descriptors and emulator are gone
   from the daemon however long the job lives (`platform::let_go_of_pty`; on macOS not run).
-- **Exit codes without a client (call).** v2 reaps a pane's child and reads its code from the
+- **Exit codes without a client.** v2 reaps a pane's child and reads its code from the
   UI's draw, because the pty hangs up a moment before the program can be reaped. A daemon may
   have no client to draw. So the pane's reader thread, on end-of-file, calls `exit_code()`
   every 20 ms for up to 1 s until it reports (the reap happens there), marks the pane exited
   with the code, and the daemon sends `Panes`.
 - **Windows.** Each pane has a Job Object and the daemon ends it with `TerminateJobObject`
-  (§4.6.5). There is no grace phase there: an agent is ended at once, mid-write or not (call;
-  closing each pseudoconsole first and waiting is a possible later step, and it needs the closer
-  thread of §4.6.3).
+  (§4.6.5). There is no grace phase there: an agent is ended at once, mid-write or not (closing each
+  pseudoconsole first and waiting is a possible later step, and it needs the closer thread of §4.6.3).
 - **Signals to the daemon.** `SIGTERM`/`SIGINT` → the graceful `kill-server` path. `SIGHUP` is
   ignored (it has no terminal). A flag alone cannot do this, because the daemon blocks in
   `accept` and on condvars and signal-hook restarts interrupted calls (`SA_RESTART`,
   `signal-hook-registry` **[src]**): a dedicated thread waits on the signals
-  (`platform::daemon_signals`, Task 2.10) and calls `Daemon::shutdown()`, which sets `closing`,
+  (`platform::daemon_signals`) and calls `Daemon::shutdown()`, which sets `closing`,
   wakes the Reaper and every sender, and wakes the accept thread by connecting to its own
-  endpoint (Task 2.6). The client keeps v2's flag, which its main loop reads. `SIGPIPE` is
+  endpoint. The client keeps v2's flag, which its main loop reads. `SIGPIPE` is
   already ignored by the Rust runtime (`std/src/sys/pal/unix/mod.rs` sets it at start-up
   **[src]**), so a client that vanishes mid-write is an `EPIPE` error on that client only.
   Windows has none of these signals: the `kill-server` request and the pipe closing take their
@@ -441,7 +427,7 @@ step (Q26).
   stats interval: 0 ticks in 3 s with no client in the spike **[spike, no stats thread]**. A test
   pins it (`< 5 %` of one CPU over 3 s in a release build, `< 10 %` in a debug one) with the stats
   thread running on an empty `--home`, measured on a real `stalldeck __daemon` child by its pid,
-  alone in its own test binary, so no other test's work counts (Task 2.9). With no client
+  alone in its own test binary, so no other test's work counts. With no client
   attached the stats interval stays at
   `--interval` (alerts, ntfy and usage need it); the git thread stops polling.
 - **The old orphan bug.** v2 spun at 100 % when crossterm read a hung-up terminal. In v3 the
@@ -457,14 +443,14 @@ step (Q26).
   only: the agents that come back have their costs from their transcripts, and those of the panes
   that were closed before are lost. On start, the daemon reads `panes.json` (the pid, the process
   start time and the command of each of the previous daemon's programs; the start time from
-  `platform::process_start`, Task 2.10); any that is still alive with the same start time (a
+  `platform::process_start`); any that is still alive with the same start time (a
   program that ignores `SIGHUP`) is listed in the alert log with its pid and command, and
   `Ctrl-] K` offers to kill them: each listed program and, when it leads its own group as it did
-  in its pane, what else is in that group, as closing its pane would (ruling P51). Before it
+  in its pane, what else is in that group, as closing its pane would. Before it
   kills, it checks the start time again and shows the
-  command the pid runs now; a pid whose start time differs is a recycled pid and is refused
-  (call). Nothing is killed silently.
-- **Private state (call).** The state directory (`daemon.log`, `panes.json`, from phase 5
+  command the pid runs now; a pid whose start time differs is a recycled pid and is refused. Nothing is killed
+  silently.
+- **Private state.** The state directory (`daemon.log`, `panes.json`, later
   the usage cache) is created `0700` and every file stalldeck writes there or in the config
   directory (`last`, layouts, workspaces) is written `0600` through one helper,
   `platform::write_private` (temporary file, no symlink following, `rename`). An existing config
@@ -505,7 +491,7 @@ the usual way to meet another major). A newer minor on either side is accepted; 
 to the peer are only sent when `minor` says the peer knows them. `proto` starts at 1. `Leaving`
 is the answer of a daemon that has decided to exit (§4.3).
 
-**What may change, and how (call).** postcard has no field tags: it decodes by position and
+**What may change, and how.** postcard has no field tags: it decodes by position and
 ignores trailing bytes, so a newer reader of an older struct runs out of input
 (`postcard` `de/mod.rs` **[src]**). Therefore:
 - `Hello`, the handshake answer (`Welcome | Refused | Leaving`) and `TermCaps` are frozen for
@@ -515,8 +501,8 @@ ignores trailing bytes, so a newer reader of an older struct runs out of input
 - Within a major, no field is added to, removed from or moved in an existing message or struct.
   A change is a new variant at the **end** of an enum, or a new message, sent only to a peer
   whose `minor` knows it.
-- Everything a phase needs on the wire is in the first message set, even where nothing sends
-  it until a later phase (`Limits`, `Clipboard`, `Options`, `ui` in `View`, `others_size` in
+- Everything planned for the wire is in the first message set, even where nothing sends
+  it yet (`Limits`, `Clipboard`, `Options`, `ui` in `View`, `others_size` in
   `Frame`), as was already done for `Limits` (§6.5.8).
 
 **Frame sizes.** Until `Welcome` has gone out, a frame longer than 64 KiB closes the connection
@@ -552,8 +538,8 @@ Daemon → client:
 | `Stats(StatsView)` | the stalltop poll, as stalldeck's own DTOs (below), with the ledger and how loud each session's context warning is |
 | `Alert(LogEntryView)`, `Bell` | as v2's alert log and bell |
 | `Limits(LimitsView)` | the merged limit readings of §6.5, latest-wins like `Stats`; in the first message set, so the dock needs no protocol bump |
-| `Clipboard { pane, text }` | a pane's OSC 52 store, decoded, capped and rate-limited (§3.3); in the first message set, sent from phase 3 |
-| `Usage(UsageView)`, `Git(Vec<(PaneId, GitView)>)` | phase 5 and phase 6 (§15) |
+| `Clipboard { pane, text }` | a pane's OSC 52 store, decoded, capped and rate-limited (§3.3); in the first message set, not sent yet |
+| `Usage(UsageView)`, `Git(Vec<(PaneId, GitView)>)` | §6 and §7; not built |
 | `Reply { id, result: Result<ReplyBody, String> }` | answer to a `Req` |
 | `Bye { reason }` | daemon going away |
 
@@ -568,7 +554,7 @@ encode; typing `hello` at a prompt damaged 2 rows and encoded to 443 bytes **[sp
 are **latest-wins**: a client that reads slowly skips intermediate frames, never accumulates
 them. Control messages (`Reply`, `Alert`, `Panes`) are queued; a client whose control queue
 passes 1 000 messages **or 8 MiB** is disconnected (it can re-attach): a count alone would let
-a client that sends requests and never reads pin a thousand large replies (call). Frames per
+a client that sends requests and never reads pin a thousand large replies. Frames per
 client are capped at 60 per second per pane. `alacritty_terminal`'s own damage tracking is per
 `Term`, not per client, so it is not used for this; row hashes are.
 
@@ -585,7 +571,7 @@ offset of the client that sent it to 0, as typing does in v2.
   picture the client has is then right for the new count too (a program that prints blank lines,
   or the same line again and again, moves the counter and changes no row), and a step that
   arrives later starts from it.
-- *The wire has a step, not an offset (call).* An offset counts back from a screen that moves, so a
+- *The wire has a step, not an offset.* An offset counts back from a screen that moves, so a
   number the client worked out is about an older screen when it arrives, and two sides that
   keep it have to agree on who is right. The daemon adds `Scroll.by` to the offset it has.
 
@@ -610,14 +596,14 @@ not ask again by itself. The daemon therefore drops the hashes again when it can
 frame, and tries another whole one after a second until one fits; while it waits it sends nothing
 of that pane, since a part of a picture the client does not have is of no use to it. A `Resync`
 from the client skips the wait. The pause keeps a picture too large to send from being copied at
-every look (call).
+every look.
 
 **Stats over the wire.** stalltop's `Session` derives `Serialize` but not `Deserialize`
-(`#[derive(Debug, Clone, PartialEq, Serialize)]` in `stalltop/src/model.rs` **[src]**).
+(`#[derive(Debug, Clone, PartialEq, Serialize)]` in `crates/stalltop/src/model.rs` **[src]**).
 stalldeck therefore defines its own `SessionView` (the fields the cards, inspector and costs
 dialog read) in `proto.rs`. This also keeps the wire stable when stalltop changes. The wire
 types mirror the types of stalldeck's own model (`src/model.rs`, §4.6.8), with `From`
-conversions both ways; the UI draws from the model types, never from the wire ones (call).
+conversions both ways; the UI draws from the model types, never from the wire ones.
 
 **Several clients.** Each has its own focus, mode and scroll offsets. A pane's PTY size follows the
 client that last sent input to it or attached showing it: a `View` sets a pane's size only if its
@@ -632,8 +618,8 @@ size to the one, of those that show the pane, that had it last, or else came to 
 none the pane stays as it is. A client never resizes a pane by drawing: it records the size each
 pane's rectangle has and sends a `View` when that list changes. When two clients show one pane at
 different sizes, the other draws the frame clipped or padded, and the pane's bottom border carries a
-faint `size set by another client` title (call). It is left out, not cut, where the border has no
-room for it beside the scrollback, exit and context notes (call). The daemon knows whose size the
+faint `size set by another client` title. It is left out, not cut, where the border has no
+room for it beside the scrollback, exit and context notes. The daemon knows whose size the
 pane has and says it in `Frame.others_size`; the client draws the note when that is set and the
 frame's size is not the one its own rectangle has. A client that only compared sizes would show the
 note for a moment at each resize of its own. Alerts go to every client; `unread` is per client.
@@ -643,7 +629,7 @@ note for a moment at each resize of its own. Alerts go to every client; `unread`
 As v2's `run`, with the PTY and stats channels replaced by one socket reader thread that turns
 messages into an `mpsc` for the main loop and raises `dirty`, and one writer thread with a queue, so
 that a large paste or a slow daemon never blocks the loop. The queue has no limit; the `mpsc` holds 16
-messages (call): a client that does not get to them, because its terminal is stopped, is then a slow
+messages: a client that does not get to them, because its terminal is stopped, is then a slow
 reader to the daemon, which skips frames for it, and does not pile them up itself. The main loop keeps
 `wait_tty`.
 A dropped connection shows `daemon gone — r reconnect · q quit` instead of quitting, so a
@@ -655,14 +641,13 @@ daemon's. Its `deck()` helper therefore returns a harness: the client `Deck`, a 
 in-process daemon's `Hub` through which a test changes state, and `settle()`, which waits until
 the client's mirror shows the `Hub`'s state (or fails after 5 s, saying what differs). The
 `Hub` methods only tests need (setting a pane's kind, for one) are `pub` and `#[doc(hidden)]`,
-because integration tests do not see the library's `#[cfg(test)]` items (call).
+because integration tests do not see the library's `#[cfg(test)]` items.
 
 ### 4.6 Platforms
 
-*Added 2026-12-13, when the author asked for Linux, Windows and macOS. WSL runs the Linux build
-and needs nothing from this section. Everything below was read from sources on a Linux
-machine; nothing was compiled or run for macOS or Windows, so what it says about them is
-**unverified** unless a mark says otherwise. §4.6.9 lists where each point gets checked.*
+*WSL runs the Linux build and needs nothing from this section. Everything below was read from sources on a Linux
+machine, so what it says about macOS and Windows is **unverified** unless a mark says otherwise. §4.6.9 lists where
+each point gets checked.*
 
 **What is already portable.** `ratatui`; `crossterm`, which has a Windows backend
 (`terminal/sys/windows.rs` **[src]**); `alacritty_terminal`'s `Term` and `Processor` (the crate
@@ -675,10 +660,10 @@ and in this design (§4.6.1).
 
 #### 4.6.1 The seam
 
-**(call)** `src/platform/` is the only place that names a system: `mod.rs` declares the portable
+`src/platform/` is the only place that names a system: `mod.rs` declares the portable
 functions and re-exports `unix.rs` (Linux and macOS, with `cfg(target_os = "macos")` inside where
 they differ) or `windows.rs`. Nothing else under `src/` may contain `cfg(unix)`, `cfg(windows)`,
-`cfg(target_os`, the same three inside `cfg_attr(` (call: so `#[cfg_attr(windows, ignore)]`
+`cfg(target_os`, the same three inside `cfg_attr(` (so `#[cfg_attr(windows, ignore)]`
 cannot slip a system into a unit test), `libc::`, `signal_hook`, `windows_sys`,
 `interprocess::os` or a path starting `std::os::` (`std::os::fd` is as Unix-only as
 `std::os::unix`); a unit test in `platform/mod.rs` reads the sources and fails when one appears
@@ -692,9 +677,9 @@ What goes through it, and how each system does it:
 
 | Job | Linux | macOS | Windows |
 |---|---|---|---|
-| Directories: home, config, state, runtime | home `$HOME`; config `$XDG_CONFIG_HOME` else `~/.config`; state `$XDG_STATE_HOME` else `~/.local/state`, each plus `/stalldeck`; runtime: §4.2 | config and state the same, XDG style and not `~/Library` (call, Q21); runtime `<user cache dir>/stalldeck`, the directory `confstr(_CS_DARWIN_USER_CACHE_DIR)` gives, when it is absolute and the longest socket path fits in 103 bytes, else `/tmp/stalldeck-$UID` (call). Not `$TMPDIR`: files there "may be cleaned (removed) by the system if they are not accessed in 3 days", while the cache directory "will not be automatically cleaned" (confstr(3) **[docs]**), and a shell may override `TMPDIR` | home `%USERPROFILE%`; config `%APPDATA%\stalldeck`; state and runtime `%LOCALAPPDATA%\stalldeck` (call) |
+| Directories: home, config, state, runtime | home `$HOME`; config `$XDG_CONFIG_HOME` else `~/.config`; state `$XDG_STATE_HOME` else `~/.local/state`, each plus `/stalldeck`; runtime: §4.2 | config and state the same, XDG style and not `~/Library`; runtime `<user cache dir>/stalldeck`, the directory `confstr(_CS_DARWIN_USER_CACHE_DIR)` gives, when it is absolute and the longest socket path fits in 103 bytes, else `/tmp/stalldeck-$UID`. Not `$TMPDIR`: files there "may be cleaned (removed) by the system if they are not accessed in 3 days", while the cache directory "will not be automatically cleaned" (confstr(3) **[docs]**), and a shell may override `TMPDIR` | home `%USERPROFILE%`; config `%APPDATA%\stalldeck`; state and runtime `%LOCALAPPDATA%\stalldeck` |
 | Socket path limit | `SOCKET_PATH_MAX` = 107 bytes (`sun_path` is 108 with its NUL) | 103 (104) | none |
-| Private directory check | `lstat`: a directory, not a symlink, owner = uid, mode `0700` (§4.2) | the same | create under `%LOCALAPPDATA%`, whose default ACL keeps other users out (**unverified**); refuse a reparse point (symlink or junction); no owner check in v1, so weaker than Unix (call) |
+| Private directory check | `lstat`: a directory, not a symlink, owner = uid, mode `0700` (§4.2) | the same | create under `%LOCALAPPDATA%`, whose default ACL keeps other users out (**unverified**); refuse a reparse point (symlink or junction); no owner check in v1, so weaker than Unix |
 | Private files (state, config, tap) | `platform::create_private_file` and `write_private`: `create_new`, `O_NOFOLLOW`, mode `0600`, then `rename` (§4.3) | the same | `create_new`, refuse a reparse point; the directory's ACL is the protection |
 | Endpoint and same-user check | §4.6.2 | §4.6.2 | §4.6.2 |
 | Detached start | `setsid` in `pre_exec`, stdio on `/dev/null` (§4.3) | the same | §4.6.5 |
@@ -703,7 +688,7 @@ What goes through it, and how each system does it:
 | Shutdown signals, daemon | a signal thread: `SIGTERM`, `SIGINT` → `Daemon::shutdown()`; `SIGHUP` ignored (§4.3) | the same | none: `kill-server` or the last pane and client gone (§4.6.6) |
 | A process's start time (leftover pids, §4.3) | `/proc/<pid>/stat` field 22 | `proc_pidinfo` (**unverified**) | `GetProcessTimes` creation time (**unverified**) |
 | Is the client's terminal gone? | `poll` on `/dev/tty` for `POLLHUP` (v2's `wait_tty`) | `select` on `/dev/tty`, not `poll` (§4.6.4) | not needed (§4.6.4) |
-| Default shell | `$SHELL`, else `/bin/sh` | the same | `pwsh.exe`, else `powershell.exe`, else `%COMSPEC%` (call, Q22) |
+| Default shell | `$SHELL`, else `/bin/sh` | the same | `pwsh.exe`, else `powershell.exe`, else `%COMSPEC%` |
 | Environment allow-list | §4.3 | the Linux list; names that do not exist there are skipped | §4.6.7 |
 | Process table for stalltop | `/proc` | none (§4.6.8) | stalltop not built (§4.6.8) |
 
@@ -720,7 +705,7 @@ on other Unix systems **[src]**.
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Endpoint | `<runtime dir>/sock` | `<runtime dir>/sock` | `\\.\pipe\stalldeck-<SID>` |
-| Born private | `ListenerOptionsExt::mode(0o600)`: an `fchmod` before `bind` and `listen`, no umask change **[src]** | that option returns `Unsupported` on every system but Linux, FreeBSD 14.3+ and OpenBSD **[src]** (`interprocess` dropped its own umask fallback in 2.3.0 as racy), so the daemon binds, then `chmod`s the socket to `0600` and checks the mode again (call). The `0700` directory is the real protection, so the moment between the two is harmless. Not a umask guard: `umask` is process-wide, and the in-process daemons of the tests bind on many threads at once, so a guard would leak `0o177` into unrelated tests or let a socket be born wide | a security descriptor with one entry, the current user's SID read from the process token; `SecurityDescriptor::deserialize` takes the SDDL string form **[src]**; first candidate `D:P(A;;GA;;;<user SID>)` (a protected DACL, one entry, generic-all, which includes the right to create further instances), **unverified** until 2W.3 |
+| Born private | `ListenerOptionsExt::mode(0o600)`: an `fchmod` before `bind` and `listen`, no umask change **[src]** | that option returns `Unsupported` on every system but Linux, FreeBSD 14.3+ and OpenBSD **[src]** (`interprocess` dropped its own umask fallback in 2.3.0 as racy), so the daemon binds, then `chmod`s the socket to `0600` and checks the mode again. The `0700` directory is the real protection, so the moment between the two is harmless. Not a umask guard: `umask` is process-wide, and the in-process daemons of the tests bind on many threads at once, so a guard would leak `0o177` into unrelated tests or let a socket be born wide | a security descriptor with one entry, the current user's SID read from the process token; `SecurityDescriptor::deserialize` takes the SDDL string form **[src]**; first candidate `D:P(A;;GA;;;<user SID>)` (a protected DACL, one entry, generic-all, which includes the right to create further instances), **unverified** |
 | Same-user check | `SO_PEERCRED`, the uid (§4.2) | `LOCAL_PEERCRED` (`xucred`), the uid; `interprocess`'s `peer_creds()` does it on Apple systems and `getpeereid` on the other BSDs **[src]** | the descriptor above is the guarantee: `peer_creds()` returns the **pid only** (the other side's: on a client's stream, the server's) and the crate warns that looking a process up by pid races **[src]**, so "the pid's owner is me" is a second line, not the first |
 | Remote clients | none | none | rejected: `accept_remote` is `false` by default and sets `PIPE_REJECT_REMOTE_CLIENTS` **[src]** |
 | Length limit | `sun_path` is 108 bytes **[src]**; `platform::SOCKET_PATH_MAX` = 107 | 104 bytes **[src]**; `SOCKET_PATH_MAX` = 103. The runtime path is measured before the first bind and the error names the limit, for `--socket PATH` too; `runtime_dir`, the `--socket` override and `bind_listener` all use the one constant | none |
@@ -743,12 +728,11 @@ hold two daemon threads until its process exits. The two systems' calls are not 
   was **[docs: CancelIoEx]**; a thread between two calls would block for good on its next one.
   So `interrupt` there first sets the connection's `dead` flag, which both threads check before
   every read and write, then calls `CancelIoEx(handle, NULL)`, and the `Reaper` repeats the
-  cancel every 50 ms until both threads have reported their exit (call). **Unverified** until
-  the tests of Task 2W.3.
+  cancel every 50 ms until both threads have reported their exit. **Unverified**.
 
 The accept thread is not a stream: `interrupt` does not reach a blocked `accept` on any system.
 `Daemon::shutdown()` sets `closing` and connects to its own endpoint once; the accept thread
-sees `closing` after that `accept` returns and ends (call; tests in Tasks 2.6 and 2W.3). On
+sees `closing` after that `accept` returns and ends. On
 Linux and macOS `peer_is_me` is `accept_peer(peer_creds().euid(), geteuid())` (§4.2).
 
 Windows has one risk Unix does not (R21): pipe names live in **one machine-wide namespace**, so
@@ -757,8 +741,8 @@ another user could create the name first. The daemon creates the first instance 
 **[src]**, and refuses to start when that fails, with `pipe name taken or access denied` (a
 squatter and a second daemon look the same from there). A client checks that the server's
 process belongs to the current user before it sends anything: the pid from `peer_creds()` on
-its own stream, then the owner of that process's token (not written yet, **unverified**, 2W.3).
-**Any error in that check means refuse and disconnect** (call): `OpenProcess` or
+its own stream, then the owner of that process's token (not written, **unverified**).
+**Any error in that check means refuse and disconnect**: `OpenProcess` or
 `OpenProcessToken` failing, a pid that no longer exists, another SID. `Hello` is written only
 after it passes, so a squatting server reads nothing it could act on. (`interprocess` opens the
 client end without a security quality of service **[src: `c_wrappers.rs` 151–171]**; the
@@ -774,16 +758,16 @@ own error says so **[src]**. Three things differ.
 1. **The reader.** v2's reader thread `poll`s a duplicate of the master descriptor so that it
    can wake at a synchronized-update deadline (`CSI ?2026h`). That descriptor does not exist in
    that form on Windows, and `poll` cannot be trusted on a pty or a tty on macOS (§4.6.4).
-   **(call)** The reader becomes portable: one thread per pane does blocking reads and sends
+   The reader becomes portable: one thread per pane does blocking reads and sends
    the chunks into a **bounded** `sync_channel`; the consumer feeds the emulator and waits with
    `recv_timeout` until the deadline. The bound keeps v2's back-pressure (a flood fills the
    kernel's buffer, not memory). The price is one more thread per pane and one allocation per
-   chunk. `pty::tests::sync_update_shows_after_the_deadline` guards it (Task 1a.3).
-   **The end of a pane on Windows (call).** On Unix a pane ends when its output reaches
+   chunk. `pty::tests::sync_update_shows_after_the_deadline` guards it.
+   **The end of a pane on Windows.** On Unix a pane ends when its output reaches
    end-of-file. Before Windows build 26100 a ConPTY's output pipe does not end when the child
    exits: only `ClosePseudoConsole` releases the console, and the program that is first started
    having exited is not enough to tell that the session is over **[docs:
-   ReleasePseudoConsole]** (whether the pipe never reaches EOF there is **unverified**, 2W.0).
+   ReleasePseudoConsole]** (whether the pipe never reaches EOF there is **unverified**, W0).
    So on Windows a thread waits on the child's handle; when it ends, the reader is given about
    200 ms without new bytes to drain, then the pseudoconsole is closed on the closer thread of
    item 3, end-of-file follows, and the pane is marked exited. A Windows pane ends when its first
@@ -795,8 +779,8 @@ own error says so **[src]**. Three things differ.
    not used **[src]**. ConPTY therefore runs in its normal mode, where the Windows console parses
    the program's output and draws it again. Sequences it does not model, such as OSC 52
    (clipboard) and the kitty keyboard protocol, and perhaps the OSC 10/11 colour replies, **may
-   be dropped or rewritten** (**unverified**). That decides what phase 3 can promise on Windows
-   (R19) and is the first thing the Windows spike checks (2W.0). The same redraw may also undo
+   be dropped or rewritten** (**unverified**). That decides what terminal features can be promised on
+   Windows (R19) and is the first thing to check there (W0). The same redraw may also undo
    the emulator's reflow after a resize (R28, **unverified**): the success criterion of §1 holds
    on Windows only if W0 shows it, and otherwise `long_line_reflows_on_resize` has no Windows
    twin and the README says why.
@@ -804,11 +788,11 @@ own error says so **[src]**. Three things differ.
    Microsoft documents that before build 26100 it waits until the output pipe is drained or
    closed, indefinitely, and that it must not be called on the thread that reads that pipe;
    from Windows 11 24H2 (build 26100) it returns at once **[docs: ClosePseudoConsole]**.
-   **(call)** On Windows a pane's master is dropped on a dedicated closer thread, never under
+   On Windows a pane's master is dropped on a dedicated closer thread, never under
    the `Hub` lock or a pane's emulator lock, while the reader keeps reading and discarding
    until end-of-file. Whether `ResizePseudoConsole` can also wait on a full output pipe, and so
    deadlock with `Pane::resize`, which holds the emulator lock across `master.resize`, is
-   **unverified** (2W.0 item 4); only if it hangs does the Windows resize move outside that
+   **unverified** (W0); only if it hangs does the Windows resize move outside that
    lock.
 
    **The 24H2 behaviour is the exception.** The stated minimum, Windows 10 1809, and every
@@ -822,20 +806,20 @@ Programs. `portable-pty` finds a bare program name through `PATH`, but it tries 
 **before** any `PATHEXT` extension, and reads `PATHEXT` with an `expect` on UTF-8
 (`cmdbuilder.rs` 581–607 **[src]**). An npm global install puts `gemini`, `gemini.cmd` and
 `gemini.ps1` side by side; the extensionless one is a POSIX shell script, so `portable-pty`
-would pick it and `CreateProcessW` would fail with a bad-executable error. **(call)** On Windows
-stalldeck resolves the program itself (`platform::resolve_program`, Task 2W.2): for each `PATH`
+would pick it and `CreateProcessW` would fail with a bad-executable error. On Windows
+stalldeck resolves the program itself (`platform::resolve_program`): for each `PATH`
 directory, each `PATHEXT` extension in order, read lossily; an extensionless file is never
 chosen. It passes the absolute path to `portable-pty`. `portable-pty` quotes the command line
 for `CreateProcessW` only **[src]**. A `.cmd` or `.bat` runs through `cmd.exe`, whose parsing
 is not `CreateProcessW`'s (the "BatBadBut" class of injection), and the arguments stalldeck
-builds include `--resume <id>` and the tap's `--settings <path>`. **(call)** When the resolved
+builds include `--resume <id>` and the tap's `--settings <path>`. When the resolved
 file's extension, with trailing dots and spaces removed, is `.cmd` or `.bat` (any case), every
 argument must consist only of ASCII letters, digits, `.`, `_`, `:`, `\`, `/`, space and `-`
 (an allow-list, so `" % ^ & | < > ( ) !`, CR, LF and NUL are all out); one that does not stops the spawn with
-an error naming the character, and nothing is escaped (`platform::cmd_safe_args`, Task 2W.2).
+an error naming the character, and nothing is escaped (`platform::cmd_safe_args`).
 A profile path with `&` or `(x86)` in it therefore cannot be passed to a shim; the tap is off on
-Windows anyway until 2W.7 (§4.6.7). Claude Code, Gemini CLI and Codex may be `.exe` files or npm
-`.cmd` shims on Windows (**unverified**, 2W.0 item 3).
+Windows anyway (§4.6.7). Claude Code, Gemini CLI and Codex may be `.exe` files or npm
+`.cmd` shims on Windows (**unverified**, W0).
 
 #### 4.6.4 Terminal input and hang-up (the client)
 
@@ -850,13 +834,13 @@ Windows anyway until 2W.7 (§4.6.7). Claude Code, Gemini CLI and Codex may be `.
   **[src]**. So the outer terminal gives legacy keys only (Q12 already falls back to them), and
   a paste may reach the deck as a stream of key events instead of one `Paste`: pasted lines
   could land in an agent as separate `Enter` presses (R25, **unverified** in practice).
-  **(call)** The deck never aborts on an `Unsupported` answer to these start-up commands, on any
+  The deck never aborts on an `Unsupported` answer to these start-up commands, on any
   system: it logs it and goes on. Whether to read the console input itself (`windows-sys`, VT
-  input on) to get pastes and richer keys back is decided in 2W.6, after the hand check.
+  input on) to get pastes and richer keys back is decided after hand check W4 (Q25).
 - **macOS.** `wait_tty` calls `libc::poll` on `/dev/tty` and reads `POLLNVAL` as "gone". The
   `filedescriptor` crate's source says macOS has a broken `poll(2)` and goes through `select`
   there **[src]**. If macOS answers `POLLNVAL` for a tty, the deck would quit at start-up
-  (R18, **unverified**, hand check M1). **(call)** `platform::tty_state` uses `select` for
+  (R18, **unverified**, hand check M1). `platform::tty_state` uses `select` for
   readability on macOS and tells input from a hang-up with `ioctl(FIONREAD)`: readable with
   nothing waiting means the terminal is gone. `poll` on a tty or a pty stays only in the Linux
   code.
@@ -868,31 +852,31 @@ Windows anyway until 2W.7 (§4.6.7). Claude Code, Gemini CLI and Codex may be `.
   null device. They differ for what the daemon starts later: a detached process has no console,
   so each console program it runs (`git`, `curl`) may open a window of its own, while
   `CREATE_NO_WINDOW` gives it a hidden console that its children share (**unverified**).
-  **(call)** `CREATE_NO_WINDOW`; every helper process the daemon starts also goes through
-  `platform::quiet(&mut Command)`; 2W.0 confirms that no window flashes.
-- **Leaving the client's job (call).** A child joins its parent's Job Object by default, and a
+  `CREATE_NO_WINDOW`; every helper process the daemon starts also goes through
+  `platform::quiet(&mut Command)`; W0 confirms that no window flashes.
+- **Leaving the client's job.** A child joins its parent's Job Object by default, and a
   job with `KILL_ON_JOB_CLOSE` ends all its processes when it closes **[docs: Job Objects]**. A
   client run from a host that puts it in such a job (for example an SSH session, a task runner
   or an IDE's terminal; which hosts do is **unverified**) would take the daemon and every agent
   with it when the host closes. So the daemon is first started with `CREATE_BREAKAWAY_FROM_JOB`
   as well; on `ERROR_ACCESS_DENIED` (the job does not allow breaking away) it is started again
   without it, and the client checks `IsProcessInJob` and logs a warning that closing the host
-  will end the daemon. The README says so. 2W.0 tests it.
+  will end the daemon. W0 tests it.
 - **Ending a pane.** `portable-pty`'s Windows `kill` is `TerminateProcess` on the child only, so
-  its grandchildren live on **[src]**. **(call)** Each pane gets a Job Object with
+  its grandchildren live on **[src]**. Each pane gets a Job Object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, the child assigned right after the spawn, through
   `windows-sys` with its `Win32_System_JobObjects` feature, the crate the named pipe needs
   anyway (`win32job` 2.1.0 was the other option, but it brings the `windows` 0.62 crate and
   `thiserror` 1.0, a third set of Windows bindings, **[src]**). Closing a pane, `kill-server`
   and a daemon crash then all end the whole tree, which is more than the Unix process group
   reaches (§4.3). A grandchild started before the assignment escapes it (R20); whether the assignment
-  works when the daemon itself runs inside another job is **unverified** (2W.0).
+  works when the daemon itself runs inside another job is **unverified** (W0).
 
 #### 4.6.6 Signals and the console
 
 - Unix: §4.3 for the daemon, v2 for the client.
 - Windows, daemon: no signals. It leaves through `kill-server` (§4.3) or when its last pane
-  and client are gone. It registers no console handler (call): `CTRL_LOGOFF_EVENT` and
+  and client are gone. It registers no console handler: `CTRL_LOGOFF_EVENT` and
   `CTRL_SHUTDOWN_EVENT` reach only services, and interactive applications are simply
   terminated at logoff **[docs: HandlerRoutine]**. **Logging off ends the daemon and its
   agents** without the graceful path; the README says so.
@@ -903,20 +887,20 @@ Windows anyway until 2W.7 (§4.6.7). Claude Code, Gemini CLI and Codex may be `.
 
 #### 4.6.7 Shell, environment, the tap command
 
-- **Environment allow-list (call).** Windows: `PATH` (the name is case-insensitive there),
+- **Environment allow-list.** Windows: `PATH` (the name is case-insensitive there),
   `PATHEXT`, `VIRTUAL_ENV`, `LANG`. A pane also needs `SystemRoot`, `COMSPEC`, `USERPROFILE`,
   `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP`; those are the same for every client of one user,
   so the daemon's own are kept. macOS: the Linux list.
 - **The tap (§6.5.5).** Its settings file holds `'<exe>' __statusline '<limits dir>'`, quoted for
   `sh`. Which shell Claude Code runs a status-line command with on Windows is **unverified**:
   Git Bash, `cmd.exe` and PowerShell quote differently, and a path with a space or an `&`
-  breaks the wrong one. **(call)** Until 2W.7 settles it, `claude_tap = auto` means *off* on
+  breaks the wrong one. Until that is settled (W2), `auto` means *off* on
   Windows: the Claude rows of the dock say `no data`, and Codex, the session status and the
   screen still work. On macOS the tap is as on Linux (**unverified** there, hand check M4).
 
 #### 4.6.8 stalltop, and the degraded mode
 
-stalltop (`../stalltop`, the author's own path dependency) reads the process table from
+stalltop (`crates/stalltop`) reads the process table from
 `/proc` behind the `ProcessTable` trait (`LinuxProcs`, and `FakeProcs` for tests; `procfs.rs`
 **[src]**). It also uses `std::os::unix::fs::MetadataExt::ino` (`tail.rs:5`) and `$HOME` for its
 default roots (`providers/mod.rs:47`) **[src]**. So **on Windows stalltop does not compile**, and
@@ -924,38 +908,32 @@ on macOS it compiles and sees no processes (there is no `/proc`) (R22). `ProcInf
 compared for equality (`claude.rs:449` and the `proc_start` fields) **[src]**, so any stable
 per-process token will do on another system.
 
-**Decided (ruling of 2026-12-17): `../stalltop` is not edited.** Of the two ways the first
-version of this section offered, A (a `ProcessTable` over `sysinfo` 0.38, a portable fallback
-for `ino`, `USERPROFILE` home resolution, all inside stalltop) is therefore out. B stays, but
-it is larger than that version said. stalltop's types are not confined to the stats thread:
-`model::{Agent, Status, Session, EventKind}`, `ui::format` and `providers::clip` are named in
-ten files today (`pty.rs`, `app.rs`, `context.rs`, `link.rs`, `stats.rs`, `ui/{mod, pane,
-sidebar, overlay, theme}.rs` **[src]**), and phase 1b builds the Codex reader on stalltop's
-`providers` and `tail::JsonlTail` (the module that does not compile on Windows) and the Claude
-screen parser on `limits::parse_limit`. And `chrono`'s `serde` feature is on today only
-because stalltop turns it on.
+**stalltop stays as it is.** Making it portable would mean a `ProcessTable` over `sysinfo`, a fallback for `ino` and
+`USERPROFILE` home resolution. Instead stalldeck owns its model and stalltop is optional. stalltop's types were not
+confined to the stats thread: `model::{Agent, Status, Session, EventKind}`, `ui::format` and `providers::clip` were
+named in ten files, the Codex reader is built on its `providers` and `tail::JsonlTail` (the module that does not
+compile on Windows), and the Claude screen parser on `limits::parse_limit`.
 
-**(call) How B is done.**
-1. **stalldeck's own model** (`src/model.rs`, Task 1a.7): `Agent`, `Status`, `EventKind`, the
+1. **stalldeck's own model** (`src/model.rs`): `Agent`, `Status`, `EventKind`, the
    session fields the cards, inspector and costs dialog read, and the formatting helpers the UI
    uses (`format`, `clip`, `project_name`), copied as small functions. Everything in stalldeck
    names these, never stalltop's. One module, `src/stats.rs`'s stalltop source, converts
    stalltop's values into them.
-2. **stalltop is optional and Unix-only** (Task 1a.8): in `Cargo.toml` it is declared under
+2. **stalltop is optional and Unix-only**: in `Cargo.toml` it is declared under
    `[target.'cfg(unix)'.dependencies]` with `optional = true`, and a default feature `stalltop`
    turns it on. A `build.rs` emits `cfg(stalltop)` only when the feature is on **and** the
    target is Unix (and declares it with `cargo::rustc-check-cfg`), so a plain `cargo build`
    works on Windows without flags. Code that names stalltop is behind `#[cfg(stalltop)]` in
    these modules only: the stats source in `stats.rs`, `link.rs` (it needs stalltop's process
    table), `limits/codex.rs`, the Claude part of `limits/banner.rs`, the Codex field of
-   `limits/collect.rs`, phase 5's `usage/`, and the `mod` lines that declare them (`lib.rs`,
+   `limits/collect.rs`, `usage/`, and the `mod` lines that declare them (`lib.rs`,
    `limits/mod.rs`). The seam test checks that list.
 3. **A `StatsSource` trait** in `stats.rs`: `StalltopStats` (behind `cfg(stalltop)`) and
    `NullStats`, which returns no sessions and says it has no process data. The stats thread,
    and the limits collector that runs on it, exist in both builds.
 4. **Checked here.** `cargo test --no-default-features` on Linux builds exactly the
    configuration Windows gets for this crate (no stalltop), so the degraded build is compiled
-   and tested on this machine although no Windows target is installed.
+   and tested on Linux.
 
 **The degraded mode, per system.** Without a process table a pane cannot be linked to its
 session, and alerts, desktop notifications and the bell are raised only for linked sessions
@@ -964,63 +942,50 @@ dead ones **[src]**).
 - **macOS** (stalltop built, no `/proc`): panes, the daemon, search, broadcast and git work;
   the cards lose tokens, cost, context and session status; alerts, desktop notifications and
   the bell do not fire; the sidebar says `no process data on this system`. The limits dock has
-  the tap, the Codex log and every screen message; it has no `Session` readings. Usage (phase 5)
-  works, from transcripts.
+  the tap, the Codex log and every screen message; it has no `Session` readings. Usage (§6) works, from transcripts.
 - **Windows** (stalltop not built): the same, and also no Codex-log reader, no Claude screen
-  message (it needs `parse_limit`) and no usage, budgets or estimates (phase 5 prices through
-  stalltop). The dock has Codex's and Gemini's screen messages, and the Claude tap once Task
-  2W.7 turns it on; until then the Claude row says `no data`.
+  message (it needs `parse_limit`) and no usage, budgets or estimates (§6 prices through
+  stalltop). The dock has Codex's and Gemini's screen messages, and, once its quoting is settled, the Claude
+  tap; until then the Claude row says `no data`.
 
-macOS full support, with cards data, needs a process table that stalltop does not have there;
-it stays degraded unless stalltop changes upstream, outside this design.
+Full support on macOS needs a process table that stalltop does not have there.
 
 #### 4.6.9 What is checked where
 
 | ID | System | Check | Settled by |
 |---|---|---|---|
-| L1 | Linux | the peer check refuses another user: with a throwaway daemon on `--socket` in a directory opened to that user for the check (the `0700` rule would otherwise stop them first), `sudo -u other stalldeck ls --socket …` is refused (end-of-file, or a reset connection) | by hand, after Task 2.9 |
-| L2 | Linux and macOS | remove `sock` under a live daemon, then run `stalldeck`: it says the daemon is running but its socket is gone, and starts no second daemon | by hand, after Task 2.9 (also a test) |
-| M1 | macOS | the deck starts and stays up in Terminal.app and one other terminal; closing the window ends the client and not the daemon (§4.6.4) | by hand, after Task 1a.2 |
-| M2 | macOS | the socket path under the user cache directory fits in 103 bytes; the same user is accepted; the socket is `0600` after the `chmod` | Phase 2 tests and by hand |
-| M3 | macOS | which colour depth and keyboard protocol Terminal.app supports (24-bit colour from macOS 26, not before **[web]**, to be seen); `--color 256` and `--color 16` exist for the chrome, and the panes follow them from Task 3.4 | by hand |
+| L1 | Linux | the peer check refuses another user: with a throwaway daemon on `--socket` in a directory opened to that user for the check (the `0700` rule would otherwise stop them first), `sudo -u other stalldeck ls --socket …` is refused (end-of-file, or a reset connection) | by hand; not run |
+| L2 | Linux and macOS | remove `sock` under a live daemon, then run `stalldeck`: it says the daemon is running but its socket is gone, and starts no second daemon | by hand on Linux, and a test |
+| M1 | macOS | the deck starts and stays up in Terminal.app and one other terminal; closing the window ends the client and not the daemon (§4.6.4) | by hand |
+| M2 | macOS | the socket path under the user cache directory fits in 103 bytes; the same user is accepted; the socket is `0600` after the `chmod` | tests and by hand |
+| M3 | macOS | which colour depth and keyboard protocol Terminal.app supports (24-bit colour from macOS 26, not before **[web]**, to be seen); `--color 256` and `--color 16` exist for the chrome, not yet for the panes (§3.2) | by hand |
 | M4 | macOS | the tap works as §6.5.11 G1–G7 say (no desktop notification is expected: alerts need process data, §4.6.8) | by hand |
-| W0 | Windows | ConPTY with the three agents: output, resize, reflow after a resize, `Ctrl-C`, truecolor, OSC 52, kitty keys, OSC 10/11; npm shims (a directory with `name`, `name.cmd` and `name.ps1`); closing a pane under heavy output; a resize under heavy output; whether output reaches end-of-file after the child exits; tree kill; no console window flashing; the daemon started from a process inside a kill-on-close job survives that job closing. At least one run on a build below 26100 (§4.6.3), with the build number recorded | spike 2W.0, by hand (needs the real agents) |
-| W1 | Windows | the pipe refuses another user (needs a second account) and a remote client; a squatter that creates the pipe name first is refused by the client before it sends anything | by hand, 2W.3 |
-| W2 | Windows | the tap command's quoting under the shell Claude uses | 2W.7 |
+| W0 | Windows | ConPTY with the three agents: output, resize, reflow after a resize, `Ctrl-C`, truecolor, OSC 52, kitty keys, OSC 10/11; npm shims (a directory with `name`, `name.cmd` and `name.ps1`); closing a pane under heavy output; a resize under heavy output; whether output reaches end-of-file after the child exits; tree kill; no console window flashing; the daemon started from a process inside a kill-on-close job survives that job closing. At least one run on a build below 26100 (§4.6.3), with the build number recorded | by hand, with the real agents |
+| W1 | Windows | the pipe refuses another user (needs a second account) and a remote client; a squatter that creates the pipe name first is refused by the client before it sends anything | by hand |
+| W2 | Windows | the tap command's quoting under the shell Claude uses | by hand |
 | W3 | Windows | closing the console ends the client and leaves the daemon | by hand |
-| W4 | Windows | a three-line paste into each agent arrives as one paste, not as three `Enter` presses; `Shift+Enter`, `Ctrl+Arrow` and `Alt+key` reach the agent as they would in a plain terminal (§4.6.4, R25) | by hand, 2W.6 |
+| W4 | Windows | a three-line paste into each agent arrives as one paste, not as three `Enter` presses; `Shift+Enter`, `Ctrl+Arrow` and `Alt+key` reach the agent as they would in a plain terminal (§4.6.4, R25) | by hand |
 
-Nobody has run any of these yet. Q20 asks whether the author has the machines; if not, the
-macOS and Windows jobs stay "builds in CI, hand check pending" and the docs say so.
-
-**What this machine can and cannot check (2026-12-17).** Only the Linux target is installed,
-and no other is added (Q23: no). There is no remote (Q19), so the CI files are written and
-checked for YAML syntax only. Here: every Linux test; the macOS branches that the plan compiles
-on every Unix system (`select` and `poll` both, the macOS directory rule over a fake value, Task
-1a.2 and 1a.6); and the stalltop-less build that Windows uses, through
-`--no-default-features` (§4.6.8). Not here: compiling or running anything for macOS or Windows
-(a compile-only `cargo check --target` for macOS could not pass anyway: stalltop's
-`notify-rust` pulls `mac-notification-sys`, whose build script compiles Objective-C against
-Apple's SDK **[src]**), every `cfg(windows)` and `cfg(target_os = "macos")` line, the CI jobs,
-and the hand checks above other than L1 and L2.
+M1 to M4 and W0 to W4 have not been run. On Linux alone, `--no-default-features` builds the stalltop-less
+configuration that Windows would use (§4.6.8).
 
 ## 5. Migration of v2 modules
 
 | v2 | v3 |
 |---|---|
-| `keys.rs` | unchanged API; moves to the daemon side of input; phase 3 adds `encode_kitty(key, flags)` |
-| `pty.rs` | `Pane` keeps spawn, writer queue, kill; the parser becomes `Emulator`; the reader waits for sync deadlines (phase 1a replaces its `poll` with a reader thread and a bounded channel, §4.6.3); ending a pane goes through `platform::ProcessTree` (a process group on Unix from Task 2.10, a Job Object on Windows from Task 2W.4, §4.3, §4.6.5). Phase 1b adds `rev()` / `try_scan_text()` for the screen scan (§6.5.7); `spawn_command` itself stays free of the limits tap, so a test that spawns through it never writes to the runtime directory (§6.5.5) |
-| `link.rs`, `context.rs`, `stats.rs` | run in the daemon; `stats.rs` also runs the limits collector (§6.5.8). Phase 1a: `context.rs` and the UI read stalldeck's own model; `stats.rs` gets the `StatsSource` trait; `link.rs` and the stalltop source go behind `cfg(stalltop)` (§4.6.8) |
-| `model.rs` | new in phase 1a (Task 1a.7): stalldeck's own `Agent`, `Status`, `EventKind`, session fields and formatting helpers (§4.6.8) |
-| `layout.rs` | unchanged format v1 still readable; phase 4 adds workspace files (`version: 2`) and reads v1 as one workspace |
-| `app.rs` | split: `hub.rs` (daemon state: panes, ledger, log, ctx levels, layouts) and `app.rs` (client `Deck`: modes, keys, dialogs, now sending `Request`s). Phase 1b: `Deck` decides a Claude pane's launch arguments in one helper that its two spawn sites (`add_pane_with_args`, `respawn`) share (§6.5.5), keeps the screen readings and builds the dock's data; phase 2 moves the first two into `Hub` |
+| `keys.rs` | unchanged API; moves to the daemon side of input; a kitty encoder would go here |
+| `pty.rs` | `Pane` keeps spawn, writer queue, kill; the parser becomes `Emulator`; the reader waits for sync deadlines (a reader thread and a bounded channel, §4.6.3); ending a pane goes through `platform::ProcessTree` (a process group on Unix, a Job Object on Windows, §4.3, §4.6.5). `rev()` and `try_scan_text()` serve the screen scan (§6.5.7); `spawn_command` itself stays free of the limits tap, so a test that spawns through it never writes to the runtime directory (§6.5.5) |
+| `link.rs`, `context.rs`, `stats.rs` | run in the daemon; `stats.rs` also runs the limits collector (§6.5.8). `context.rs` and the UI read stalldeck's own model; `stats.rs` gets the `StatsSource` trait; `link.rs` and the stalltop source go behind `cfg(stalltop)` (§4.6.8) |
+| `model.rs` | new: stalldeck's own `Agent`, `Status`, `EventKind`, session fields and formatting helpers (§4.6.8) |
+| `layout.rs` | unchanged format v1 still readable; workspace files (§9.1) would be `version: 2` |
+| `app.rs` | split: `hub.rs` (daemon state: panes, ledger, log, ctx levels, layouts) and `app.rs` (client `Deck`: modes, keys, dialogs, now sending `Request`s). `Hub` also has the screen readings and the dock's data |
 | `ui/*` | unchanged look; `ui/pane.rs` draws `Frame`; `ui::infos` reads `PaneMeta` + `SessionView` instead of `Pane` + `Session` |
 | `ui/theme.rs` | unchanged, client only |
-| `limits/*`, `ui/limits.rs` | new in phase 1b (§6.5): snapshot and merge, tap, Codex reader, screen messages, collector; the dock is drawn from `Limits(LimitsView)` in the client |
-| `main.rs` | subcommands: (none) attach-or-start, `attach`, `ls`, `kill-server`, `__daemon`, and `__statusline` (hidden, phase 1b, §6.5.5); v2 flags kept, with the meanings of §4.1 "Commands under a running daemon" (SPECs open panes in the daemon, then attach; `-l` and `--last` refused while the daemon has panes; start-up options forwarded to `__daemon`). Phase 1a moves `wait_tty`, the signal set-up and the `HOME`/`XDG_*` lookups behind `platform::` (§4.6.1) |
-| `platform/{mod,unix,windows}.rs` | new in phase 1a (`mod` and `unix`) and phase 2W (`windows`): directories, private-directory and peer checks, detached start, ending a pane's program, shutdown signals, the terminal hang-up check, the default shell, the environment allow-list (§4.6.1); the only module that names a system |
-| `tests/ui.rs` | renders a client `Deck` fed by an in-process daemon on a temp socket, real shells as before; state is changed through the harness of §4.5 ("Tests of the client"), so the tests that poke the `Deck` today are rewritten in Tasks 2.4 and 2.8; the shell comes from one test helper, `/bin/sh` on Unix and `cmd.exe` on Windows, and temp paths from `std::env::temp_dir()` (§12) |
-| `tests/signals.rs` | the client restores the terminal on signals; closing the client's PTY leaves the daemon and its panes running; `kill-server` ends them. Unix only (`#![cfg(unix)]`); Windows gets its own checks in phase 2W (§4.6.9) |
+| `limits/*`, `ui/limits.rs` | new (§6.5): snapshot and merge, tap, Codex reader, screen messages, collector; the dock is drawn from `Limits(LimitsView)` in the client |
+| `main.rs` | subcommands: (none) attach-or-start, `attach`, `ls`, `kill-server`, `__daemon`, and `__statusline` (hidden, §6.5.5); v2 flags kept, with the meanings of §4.1 "Commands under a running daemon" (SPECs open panes in the daemon, then attach; `-l` and `--last` refused while the daemon has panes; start-up options forwarded to `__daemon`). `wait_tty`, the signal set-up and the `HOME`/`XDG_*` lookups are behind `platform::` (§4.6.1) |
+| `platform/{mod,unix,windows}.rs` | new (`windows` is not written): directories, private-directory and peer checks, detached start, ending a pane's program, shutdown signals, the terminal hang-up check, the default shell, the environment allow-list (§4.6.1); the only module that names a system |
+| `tests/ui.rs` | renders a client `Deck` fed by an in-process daemon on a temp socket, real shells as before; state is changed through the harness of §4.5 ("Tests of the client"); the shell comes from one test helper, `/bin/sh` on Unix and `cmd.exe` on Windows, and temp paths from `std::env::temp_dir()` (§12) |
+| `tests/signals.rs` | the client restores the terminal on signals; closing the client's PTY leaves the daemon and its panes running; `kill-server` ends them. Unix only (`#![cfg(unix)]`); Windows would need its own (§4.6.9) |
 
 ### 5.6 Upgrades
 
@@ -1039,8 +1004,8 @@ new process (`SCM_RIGHTS`) and serializing every emulator: out of scope (Q3).
 - **Not known from transcripts**: Anthropic's 5-hour window and weekly cap. They are not in the
   transcripts. The only ground truth that reaches the disk there is the limit message, which
   stalltop already parses: `You've hit your session limit · resets 2:40am (Europe/Rome)` →
-  `LimitHit { kind, reset_at }` (`stalltop/src/limits.rs`) **[src]**.
-- **Reported by the agents** (added 2026-12-12, §6.5): Claude Code hands its status-line command
+  `LimitHit { kind, reset_at }` (`crates/stalltop/src/limits.rs`) **[src]**.
+- **Reported by the agents** (§6.5): Claude Code hands its status-line command
   `rate_limits.five_hour` and `.seven_day` (`used_percentage`, `resets_at`) **[web]** **[bin]**;
   Codex writes `rate_limits` (`used_percent`, `window_minutes`, `resets_at`) into its session
   log (shape from stalltop's fixture **[src]**, never seen in a real log); every agent prints a
@@ -1048,13 +1013,9 @@ new process (`SCM_RIGHTS`) and serializing every emulator: out of scope (Q3).
   estimates, and they are shown as such (§6.5.4). Only what stalldeck works out from transcripts
   (§6.2) stays an estimate.
 - stalltop reads only transcripts touched **today** plus live sessions (`scan_today`,
-  `stalltop/src/providers/claude.rs`) **[src]**, and `Session` exposes only cumulative
+  `crates/stalltop/src/providers/claude.rs`) **[src]**, and `Session` exposes only cumulative
   totals and the last 60 minutes per minute. A weekly view needs seven days of per-message
-  records: **stalltop needs a new API** (Task 5.0, in the stalltop repository, needs the
-  author's go-ahead; this design does not touch it). Fallback if that is refused: a
-  stalldeck-side reader of Claude's JSONL `message.usage` only (Q6). Under the ruling of
-  2026-12-17 (`../stalltop` is not edited) Task 5.0 stays gated and phase 5 is planned on
-  the fallback, Task 5.0b; 5.0 replaces it only on the author's explicit go-ahead.
+  records, so stalldeck has a reader of its own for Claude's JSONL `message.usage` (`src/usage/claude_reader.rs`, Q6).
 
 ### 6.2 Model
 
@@ -1111,23 +1072,15 @@ No budget blocks anything.
 
 ### 6.5 Limits dock
 
-*Added 2026-12-12. The author, looking at a screenshot of the sidebar, asked for it: "in basso a
-sinistra si potrebbe mettere tipo i limiti di utilizzo dei vari modelli, quando si resettano e
-via dicendo" (bottom left, something like the usage limits of the various models, when they
-reset, and so on). Asked where the numbers should come from, the author chose **A + B** below.
-Everything else in this section is the design's call, marked **(call)** and gathered in
-§6.5.13.*
-
 #### 6.5.1 Intent, goals, non-goals
 
-**Intent.** With several agents running, the author wants to see, in a corner of the screen, how
+**Intent.** With several agents running, the user wants to see, in a corner of the screen, how
 much of each account's usage limit is gone and when it comes back, without opening a dialog or
 leaving the pane. The header chips and the Usage dialog (§6.4) answer "what did it cost"; the
 dock answers "how long can I keep going".
 
-**"Models" means agents (call).** The author wrote "i vari modelli". Limits belong to an
-account, and Claude Code's status-line data has no per-model figure **[web]**, so the dock has one
-entry per agent kind (Claude, Codex, Gemini). A per-model table is a non-goal.
+The dock has one entry per agent kind (Claude, Codex, Gemini), not one per model: limits belong to an
+account, and Claude Code's status-line data has no per-model figure **[web]**.
 
 **Goals**
 - For every agent kind with a pane open, show how much of its 5-hour and weekly limits is used
@@ -1141,7 +1094,7 @@ entry per agent kind (Claude, Codex, Gemini). A per-model table is a non-goal.
 **Non-goals**
 - Per-model quota tables, spend limits and credits, "time to limit" prediction.
 - Showing, restyling or replacing the user's own Claude status line (§6.5.5).
-- The header chips and the Usage dialog: unchanged here; phase 5 reads the same data (§6.4).
+- The header chips and the Usage dialog: unchanged here; they read the same data (§6.4).
 - Gemini quota figures: they need its login and the network (Q17). Gemini shows `limit reached`
   and a time, from the screen.
 - Accounts that no pane or session on this machine uses.
@@ -1157,23 +1110,22 @@ entry per agent kind (Claude, Codex, Gemini). A per-model table is a non-goal.
 | | What it does | What it gives | Trade-offs | Outcome |
 |---|---|---|---|---|
 | **A** Read what the agents already leave locally | Codex's session log, the session status stalltop already derives, limit messages on a pane's screen | Codex: both windows with a percentage (shape unverified live, G8). All three: a hit with its reset time. Gemini: the dialog only | Claude shows nothing before it is hit (or near its limit); the screen is a weak source | **Chosen** |
-| **B** Tap Claude's status line | Launch `claude` with `--settings` naming a status-line command, our own binary, which keeps the `rate_limits` Claude hands it | Claude's real `used_percentage` and `resets_at` for both windows, the numbers `/usage` shows, while it runs | Changes how `claude` is launched; a managed or higher-precedence `statusLine` wins; the workspace-trust dialog may hide it; the user's own `statusLine` conflicts | **Chosen**, without chaining the user's own line in v1 (call) |
-| **C** Ask the provider | Anthropic's usage endpoint with the stored login; Gemini's quota call | Everything, even for an idle account | Reads a credential file and uses the network; private endpoints that can change | Not chosen by the author; not done here and not kept as a fallback |
+| **B** Tap Claude's status line | Launch `claude` with `--settings` naming a status-line command, our own binary, which keeps the `rate_limits` Claude hands it | Claude's real `used_percentage` and `resets_at` for both windows, the numbers `/usage` shows, while it runs | Changes how `claude` is launched; a managed or higher-precedence `statusLine` wins; the workspace-trust dialog may hide it; the user's own `statusLine` conflicts | **Chosen**, without chaining the user's own line in v1 |
+| **C** Ask the provider | Anthropic's usage endpoint with the stored login; Gemini's quota call | Everything, even for an idle account | Reads a credential file and uses the network; private endpoints that can change | **Rejected**: no credential file is read and no network used, not even as a fallback |
 
-**Where B differs from what the author was shown (call).** B was put to the author as also
-running their own `statusLine`. v1 does not: it looks for a user or project `statusLine` and, if
-there is one, leaves that pane untapped with one alert (§6.5.5), because running two
-status-line commands means parsing, re-printing and timing someone else's output inside Claude's
-redraw. The author has no `statusLine` today **[local]**, so nothing is lost now (Q15).
+**The user's own status line.** The tap could also run the user's `statusLine` and show its output. v1 does not: it
+looks for a user or project `statusLine` and, if there is one, leaves that pane untapped with one alert (§6.5.5),
+because running two status-line commands means parsing, re-printing and timing someone else's output inside Claude's
+redraw (Q15).
 
 #### 6.5.3 What each agent offers
 
 | Agent | Source | What it gives | Checked |
 |---|---|---|---|
 | Claude | **Tap** (B): the JSON Claude Code pipes to its status-line command | `rate_limits.five_hour` and `.seven_day`, each with `used_percentage` (0–100) and `resets_at` (Unix seconds). Only on Pro, Max and Ultra accounts, only after the first reply of a session; each window can be missing on its own | **[web]** (status-line docs), **[bin]** (field names in 2.1.346); never run against a real Claude (G1) |
-| Claude | **Session status**: stalltop's `Status::RateLimited { kind, reset_at }` on the account's sessions, already in every `Update` | A hit: `kind` "5-hour" or "session" → the 5-hour window, "weekly" → the weekly window, at 100 %; other kinds ("monthly spend", …) are not shown in the dock (call) | **[src]** `stalltop/src/model.rs`; the cards already use it |
-| Claude | **Screen**: the hit line `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`; the banner `You've used 96% of your 5-hour limit · resets 3:10pm (Europe/Rome) · /upgrade to keep using Claude Code` | A hit; the percentage when near the limit | hit line **[local]** (the author's transcripts); banner: in the author's own screenshot of 2026-12-12 |
-| Codex | **Session log** (`rollout-*.jsonl`): an `event_msg` with `payload.type = "token_count"` and `rate_limits.primary` / `.secondary` = `{used_percent, window_minutes, resets_at}` | Both windows with a percentage, told apart by `window_minutes` (300 = 5 h, 10080 = weekly) | shape from stalltop's test fixture **[src]**; never seen in a real log (G8). On this machine Codex is a snap: sessions are in `~/snap/codex/current/sessions` and `~/.codex` has none **[local]** |
+| Claude | **Session status**: stalltop's `Status::RateLimited { kind, reset_at }` on the account's sessions, already in every `Update` | A hit: `kind` "5-hour" or "session" → the 5-hour window, "weekly" → the weekly window, at 100 %; other kinds ("monthly spend", …) are not shown in the dock | **[src]** `crates/stalltop/src/model.rs`; the cards already use it |
+| Claude | **Screen**: the hit line `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`; the banner `You've used 96% of your 5-hour limit · resets 3:10pm (Europe/Rome) · /upgrade to keep using Claude Code` | A hit; the percentage when near the limit | hit line **[local]** (transcripts); banner: seen on screen |
+| Codex | **Session log** (`rollout-*.jsonl`): an `event_msg` with `payload.type = "token_count"` and `rate_limits.primary` / `.secondary` = `{used_percent, window_minutes, resets_at}` | Both windows with a percentage, told apart by `window_minutes` (300 = 5 h, 10080 = weekly) | shape from stalltop's test fixture **[src]**; never seen in a real log (G8). The snap package keeps its sessions in `~/snap/codex/current/sessions` **[local]** |
 | Codex | Session status (as Claude) and **Screen**: `You've hit your usage limit. … or try again at 3:45 PM.` | A hit with its time | **[src]** fixtures; never seen live |
 | Gemini | **Screen** only: the dialog `Usage limit reached for all Pro models.` and `Access resets at 3:42 PM PST.` | One fact: limit reached, until a time | strings in the installed Gemini CLI 0.73.0 bundle **[local]**; never seen on screen (G9). Nothing on disk: its quota is fetched live **[local]** |
 
@@ -1185,7 +1137,7 @@ source is `StatusLine` (the tap), `Rollout` (Codex's log), `Session` (stalltop's
 `Screen` (a message on a pane). `observed_at` is when stalldeck last saw the figure; `resets_at`
 can be missing.
 
-**`est.` marks only what stalldeck computes (call).** The earlier rule, "`est.` on every limit
+**`est.` marks only what stalldeck computes.** The earlier rule, "`est.` on every limit
 figure" (§6.1, R8), is narrowed. `block_5h`, `week` and the budgets are stalldeck's own
 arithmetic over transcripts and keep `est.`; a reading from any of the four sources is the
 agent's own figure: shown without `est.`, with its source and age. A reported reading replaces
@@ -1239,20 +1191,20 @@ executable's path can change after `cargo install`, and holds only
 The directory travels in the command, so the pane's environment is not touched. A `--settings`
 already in the arguments (`--settings X` or `--settings=X`) wins: stalldeck adds nothing.
 
-**The user's own status line (call).** Before launching, stalldeck looks, read-only, for the
+**The user's own status line.** Before launching, stalldeck looks, read-only, for the
 key `statusLine`, and nothing else, in the Claude root's `settings.json` (`CLAUDE_CONFIG_DIR`, else
 `~/.claude`; stalldeck resolves this itself, by the same rule as stalltop, so the tap does not
 need stalltop), `<pane cwd>/.claude/settings.json` and `<pane cwd>/.claude/settings.local.json`.
 The pane's directory may be a hostile repository, so each of these files is read only if
 `symlink_metadata` says it is a regular file of at most 1 MiB, opened without following a
 symlink and without blocking (a FIFO), and read through a 1 MiB cap
-(`platform::read_regular_capped`); anything else counts as absent (call). In phase 2 this runs
-in the daemon, where a blocked open would stall every client. If one has it, that pane is not tapped and the deck raises one alert ("limits: your Claude
-status line is set, tap skipped") in the alert log. `STALLDECK_CLAUDE_TAP=always` taps anyway
-(replacing the user's line in stalldeck panes only, because `--settings` outranks the user and
-project files **[web]**); `never` never taps; the default is `auto` (the later `[limits] claude_tap`,
-Task 4.1, takes the same three values). A managed (enterprise) `statusLine` outranks `--settings`
-**[web]** and cannot be detected from here: the dock then says `no data`.
+(`platform::read_regular_capped`); anything else counts as absent. This runs in the
+daemon, where a blocked open would stall every client. If one has it, that pane is not tapped and the deck
+raises one alert ("limits: your Claude status line is set, tap skipped") in the alert log.
+`STALLDECK_CLAUDE_TAP=always` taps anyway (replacing the user's line in stalldeck panes only, because
+`--settings` outranks the user and project files **[web]**); `never` never taps; the default is `auto` (a
+later `[limits] claude_tap` would take the same three values). A managed (enterprise) `statusLine` outranks
+`--settings` **[web]** and cannot be detected from here: the dock then says `no data`.
 
 **The command** `stalldeck __statusline [LIMITS_DIR]` is a hidden entry of the same binary,
 handled from the raw arguments before clap and before the "stdout is a terminal" refusal. It:
@@ -1271,26 +1223,25 @@ handled from the raw arguments before clap and before the "stdout is a terminal"
   it never touches the network, a credential file or the transcript.
 
 `<limits dir>` is the argument the settings file passes; without one (a hand-run command) it is
-`STALLDECK_LIMITS_DIR`, else `<runtime dir>/limits` (§4.2, Task 1a.6), and that same rule is what
+`STALLDECK_LIMITS_DIR`, else `<runtime dir>/limits` (§4.2), and that same rule is what
 the deck uses when it writes the settings file. It is created 0700 with the owner/mode/
 not-a-symlink checks of `runtime::ensure_dir`; a directory that fails them is not used and the
 tap does nothing (the deck, which checks it first, skips the tap with an alert instead). The deck checks the
 directory above it too, since whoever can write there can put another limits directory in its place, with a
 settings file that names the program Claude runs: stalldeck's own runtime directory has to pass the same
-checks, one the user chose has to be one where no other user can swap a file (as for `--socket`, §4.2). There is one file per Claude session, so an idle
-pane's older numbers cannot overwrite a newer pane's; the collector reads them all and `merge`
-chooses. The collector deletes files whose `observed_at` is more than 24 hours old (regular files
-inside its own directory only, symlinks never followed, that directory and the limits directory
+checks, one the user chose has to be one where no other user can swap a file (as for `--socket`, §4.2). There
+is one file per Claude session, so an idle pane's older numbers cannot overwrite a newer pane's; the collector
+reads them all and `merge` chooses. The collector deletes files whose `observed_at` is more than 24 hours old
+(regular files inside its own directory only, symlinks never followed, that directory and the limits directory
 included: either one that is not private is left alone) and ignores names that start with a dot.
 
 The tap is our own binary, started by Claude with the user's privileges: it starts nothing, reads
-no transcript and keeps nothing but percentages and times. **No `refreshInterval`** (call): it
+no transcript and keeps nothing but percentages and times. **No `refreshInterval`**: it
 would wake Claude and the tap every N seconds while idle (§4.3, idle CPU); a figure is as fresh as Claude's
-last redraw and the age label says so. No `STALLDECK_PANE` either (call): limits are per account,
+last redraw and the age label says so. No `STALLDECK_PANE` either: limits are per account,
 not per pane.
 
-**Daemon (phase 2).** The daemon spawns the agents, so `Hub` makes the same launch decision
-through the same helper (its own settings file, the same `--settings`); `STALLDECK_*` stays out
+**Daemon.** The daemon spawns the agents, so `Hub` makes the launch decision; `STALLDECK_*` stays out
 of the client's environment allow-list (Q5), so what the daemon reads is the daemon's own
 environment.
 
@@ -1301,7 +1252,7 @@ stalldeck reads the percentages itself, with stalltop's public pieces and no cha
 (so the reader exists only where stalltop is built, `cfg(stalltop)`, §4.6.8: not on Windows):
 `providers::Roots::resolve` for the Codex home (with `--home H` that is `H/.codex` and
 `CODEX_HOME` is ignored, so tests with `--home /nonexistent` see nothing), one extra root,
-`<home>/snap/codex/current` (the snap's home on this machine **[local]**), `providers::local_day`
+`<home>/snap/codex/current` (the home of Codex's snap package **[local]**), `providers::local_day`
 and `providers::codex::day_dir` for today's and yesterday's `rollout-*.jsonl`, and
 `tail::JsonlTail` to read each file incrementally (a half-written last line waits for the next
 poll).
@@ -1344,11 +1295,10 @@ the UI; the scan must not add to it.)
   sentence `You've hit your … limit · resets …` is rebuilt from the banner's own words and only
   the instant is read back.
 - Codex: `You've hit your usage limit.` with `or try again at <time>.`; Gemini:
-  `Usage limit reached for …` with `Access resets at <time>.`. Both are `Quota` readings
-  **(call)**: neither message says which window ended (and Gemini has no 5-hour or weekly
-  window), so each is shown as a hit on the agent, not on a row (§6.5.9). A time without a zone
-  is the machine's local time, a time without a date means its next occurrence, and Gemini's
-  zone abbreviation is ignored.
+  `Usage limit reached for …` with `Access resets at <time>.`. Both are `Quota` readings: neither message says
+  which window ended (and Gemini has no 5-hour or weekly window), so each is shown as a hit on the agent, not
+  on a row (§6.5.9). A time without a zone is the machine's local time, a time without a date means its next
+  occurrence, and Gemini's zone abbreviation is ignored.
 - A message without a reset time is ignored (the card already says `limited`), and so is a reset
   time in the past.
 - A hit is a reading of 100 %. A later scan that finds the same reading keeps its first
@@ -1359,13 +1309,13 @@ No new crate: matching is plain string search, as in stalltop.
 
 #### 6.5.8 Where it runs
 
-- **Phase 1b (one process, before the daemon).** `limits::Collector` runs on the existing stats
+- **First, in one process.** `limits::Collector` runs on the existing stats
   thread right after `collect`, at the existing interval (1 s by default): it reads the tap
   files that changed, the Codex logs (incrementally) and derives `Session` readings from
   `Update.sessions`, and returns them as `Update.limits`. A panic in it is caught
   (`catch_unwind`) and costs only that update. No new thread or timer. The screen scan runs on
   the UI thread (§6.5.7) and its readings live on the `Deck`; `merge` runs at draw time.
-- **Phase 2.** The collector and the scan move into the daemon's hub, which owns the stats
+- **With the daemon.** The collector and the scan move into the daemon's hub, which owns the stats
   thread and the emulators. It sends the merged `Limits(LimitsView)` (latest-wins like `Stats`,
   in the first message set, so no protocol bump); a client only draws. The tap files and the
   launch change stay as they are.
@@ -1374,7 +1324,7 @@ No new crate: matching is plain string search, as in stalltop.
 
 At the bottom of the sidebar (32 columns, 30 inside), one entry per agent kind that has a pane
 open, in the order Claude, Codex, Gemini. The dock uses all 30 inner columns, the first of them
-a blank margin as below; no line it builds is wider than 30 (call; the cards use 28 because of
+a blank margin as below; no line it builds is wider than 30 (the cards use 28 because of
 their own padding):
 
 ```
@@ -1391,7 +1341,7 @@ their own padding):
   agent with none at all shows `no data` on its first row.
 - A `Quota` reading (a Codex or Gemini hit) replaces the agent's first row with
   `limit reached · <reset>`; Codex's second row stays as the log reports it.
-- Colour by value (call): a row's colour is the theme's fill colour (good below 60 %, warn
+- Colour by value: a row's colour is the theme's fill colour (good below 60 %, warn
   below 85 %, else bad, the `theme::fill` rule) for the **rounded percentage it prints**, so
   `85%` is never drawn in the warn colour; a hit is a 100 % reading in `bad`. The bar has its own
   glyphs, `█` filled and `░` empty, at least 3 cells (`GAUGE_MIN_DOCK`; the cards' minimum is
@@ -1400,10 +1350,10 @@ their own padding):
   can build them in any palette. Without colour (`Mono`, `NO_COLOR`): bold from 85 % and `!` at
   100 %.
 - Reset text: under 24 h a countdown (`1h40m`, `35m`), later the weekday and time (`Wed 09:00`),
-  on a 24-hour local clock (call; Claude prints 12-hour times).
+  on a 24-hour local clock (Claude prints 12-hour times).
 - The dock ignores the mouse.
 
-**Cards first (call, Q16).** The dock takes the rows the cards leave free, in three forms:
+**Cards first.** The dock takes the rows the cards leave free, in three forms:
 
 | Free rows under the last card | Dock |
 |---|---|
@@ -1419,7 +1369,7 @@ rows" are the sidebar's height minus the bottom of the last card, counted after 
 chosen between their full and compact forms, and 0 when the `+N more` line is drawn. That makes
 the ladder jump: at 22 sidebar rows, three agent cards in full form leave 1 row (one line), and
 a fourth pane turns every card compact and leaves about 10 (the full dock). The jump is
-accepted (call): it follows the cards, which keep their own rule.
+accepted: it follows the cards, which keep their own rule.
 
 #### 6.5.10 Tests
 
@@ -1464,7 +1414,7 @@ None starts a real agent, touches the network or reads the real `~/.claude`.
 #### 6.5.11 Unverified: to check by hand
 
 None of this has been run against a real Claude Code, Codex or Gemini CLI: the tests never start
-them (§12). Task 1b.12 is a checklist for the author, as Task 1.9b is for phase 1.
+them (§12). This is what to look at by hand.
 - **G1** The tap runs: start a Claude pane on a Pro or Max account and send one message; a file
   appears in `<limits dir>/claude/` with both windows. If not, the dock says `no data` and
   nothing else is wrong.
@@ -1480,14 +1430,14 @@ them (§12). Task 1b.12 is a checklist for the author, as Task 1.9b is for phase
 - **G6** Precedence: with a throwaway `CLAUDE_CONFIG_DIR` that has a `statusLine`, stalldeck
   skips the tap and alerts once; with `STALLDECK_CLAUDE_TAP=always` the tap replaces it in that
   pane only (inference from the precedence list **[web]**).
-- **G7** If the author uses Claude's vim mode, its indicator still shows with the tap on
+- **G7** With Claude's vim mode, its indicator still shows with the tap on
   (inference).
 - **G8** Codex: the first real `token_count` carries `rate_limits` shaped as the fixture says
   (`window_minutes` 300 and 10080, `resets_at` in seconds), and the snap directory is read.
 - **G9** Gemini: on a real quota stop, the dialog's words, the time and its zone are as the
   bundle says.
 
-#### 6.5.12 Left to the builder
+#### 6.5.12 Details left open
 
 Glyphs and exact strings (gauge cells, separators, the hit row: `claude  LIMIT HIT · back 15:10`
 would be 31 columns, so cut at 30); the gauge width (it shrinks, to a minimum of 3 cells, to fit
@@ -1497,12 +1447,11 @@ a large Codex log the first read takes (for example its last 256 KiB); the numbe
 history rows (about 200 proposed); file names inside the limits directory; the exact stale (5
 min) and expiry (30 min) constants.
 
-#### 6.5.13 Calls to check
+#### 6.5.13 In short
 
-1. "Models" read as agents, one entry each.
-2. The user's own `statusLine` is skipped with an alert, not chained: narrower than B as put to
-   the author (Q15).
-3. `est.` is narrowed to what stalldeck computes; reported figures carry source and age.
+1. One entry per agent, not per model.
+2. The user's own `statusLine` is skipped with an alert, not chained (Q15).
+3. `est.` marks only what stalldeck computes; reported figures carry source and age.
 4. Merge: the newest window wins; within 2 minutes the higher use wins; a screen reading never
    wins alone; plausibility bounds of 5 h 10 min and 7 d 1 h.
 5. From stalltop's status: "5-hour" and "session" mean the 5-hour window, "weekly" the weekly
@@ -1512,8 +1461,7 @@ min) and expiry (30 min) constants.
 7. Cards first, the dock takes what is left, in three forms, and ignores the mouse (Q16).
 8. A 24-hour local clock for reset times.
 9. No `refreshInterval`, no `STALLDECK_PANE`.
-10. Phase 1b comes before the daemon and moves into it later.
-11. Stale after 5 minutes; a reading without a reset expires after 30; tap files are swept after
+10. Stale after 5 minutes; a reading without a reset expires after 30; tap files are swept after
     24 hours.
 
 ## 7. Git per pane, worktrees
@@ -1523,7 +1471,7 @@ min) and expiry (30 min) constants.
   --show-toplevel`, then `git status --porcelain=v2 --branch -z` and `git diff --shortstat HEAD`,
   with `GIT_OPTIONAL_LOCKS=0`, a 2 s timeout, and `kill` on timeout. Output on the format
   checked on git 2.51.0 (`# branch.oid`, `# branch.head`) **[src: ran it]**.
-- **A repository's own config runs nothing (call, R27).** git honours the repository's
+- **A repository's own config runs nothing (R27).** git honours the repository's
   `.git/config`, and `core.fsmonitor` there names a command that `status` and `diff` run
   (githooks(5) **[web]**). A planted or copied `.git`, or a config an agent wrote, would then run
   a program in the daemon every 5 s, outside every agent's permission prompts. So `run_git`
@@ -1590,7 +1538,7 @@ bold. Every action of the prefix map is in it, with its key shown, so the palett
 the keys. Actions that change things (close, kill-server, worktree, broadcast) still go
 through their confirmation.
 
-## 10. Optional, late phases
+## 10. Optional, later
 
 ### 10.1 ntfy
 
@@ -1600,7 +1548,7 @@ user or hits a limit, and no client is attached or the user has been idle for `i
 (default 120 s), the daemon runs `curl` (no shell) with only `-fsS -K -` and the
 `--max-time 10 --proto =https --max-redirs 0` options on its command line, and writes the URL,
 the `Title` header, the `Authorization` header when there is a token, and the body as
-`data-raw` into curl's standard input as a config (call). Nothing secret and no user text is
+`data-raw` into curl's standard input as a config. Nothing secret and no user text is
 then in the process list, where another local user could read a token for up to 10 s, and a
 text that starts with `@` is never read as a file name (which `-d` would do). An `http://` or
 other non-`https` URL in the config is refused with a message. Control characters are stripped
@@ -1628,9 +1576,6 @@ Nothing is written to disk unless `--out FILE` is given.
 
 ### 10.4 Tray client and an «app»
 
-*Added 2026-12-13, after the author asked whether this could also be an app. Optional, after
-phase 2; nothing in v3 depends on it. Everything here is the design's proposal (call).*
-
 A terminal program stays a terminal program: it is a tool for people who live in a terminal, it
 works over SSH, and it is the same thing on three systems. A GUI terminal of its own would need
 its own font rendering, input methods, selection, clipboard and accessibility, which is a
@@ -1647,16 +1592,13 @@ property. So the ladder is:
    the dock's figures, a badge for "needs you" and a click that opens the terminal. It sends
    nothing but `Hello` and `Attach` as a read-only client. Linux caveat: GNOME hides tray icons
    unless an AppIndicator extension is installed.
-3. **A full GUI client only if the author wants one.** The wire protocol sends structured rows,
-   not ANSI (§4.4), so such a client is possible without changing the core; it is the biggest
-   piece and is left alone until the first two are used.
-
-Q24 asks which step the author wants.
+3. **A full GUI client.** The wire protocol sends structured rows,
+   not ANSI (§4.4), so such a client is possible without changing the core. This is what was built, as
+   `stalldeck-app` (`gui/`): the same deck and drawing code, with its own letters, keyboard, mouse and clipboard.
 
 ## 11. Spike results (de-risking)
 
-All three ran on this machine (rustc 1.99.1, release builds) in a scratch directory outside the
-repository; nothing from them is committed.
+All three ran on Linux (rustc 1.99.1, release builds); nothing from them is committed.
 
 1. **alacritty_terminal as a library** (`alacritty_terminal 0.26.0` + `portable-pty 0.9.0`):
    real PTY output fed through `Processor::advance`; reflow 40→80→20 columns re-wrapped a
@@ -1676,7 +1618,7 @@ repository; nothing from them is committed.
    to build and encode; after typing 5 characters only 2 rows changed (443 bytes).
 
 Not spiked, and therefore unverified: a real Claude Code, Gemini CLI or Codex session inside
-`alacritty_terminal` (tests must not start them; to be checked by hand in phase 1, §13 R2);
+`alacritty_terminal` (tests must not start them, §13 R2);
 `File::lock` races between two autostarting clients; the `SO_PEERCRED` refusal of another uid;
 scanning seven days of real transcripts (time and memory). Nothing at all ran on macOS or
 Windows (§4.6): ConPTY with the three agents, the named pipe's access list and the client's
@@ -1714,31 +1656,27 @@ checks what.
   (`stalldeck __statusline`, §6.5.5), never the real agents and never the process-wide
   environment.
 - **Platforms (§4.6).** CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings` and `cargo test` on Linux and macOS from phase 1a, the same with
-  `--no-default-features` on Linux from Task 1a.8, and on Windows from phase 2W; none of it has
-  run, because there is no remote (Q19). On this machine the Linux checks and the
-  `--no-default-features` build run before every commit (§4.6.9 lists what cannot run here).
+  warnings` and `cargo test` on Linux, there also with
+  `--no-default-features`; macOS and Windows join when they work.
   The test helpers do not name a system: the shell comes from one `shell()`
   (`platform::testing::shell()` for unit tests, `common::shell()` for `tests/`: `/bin/sh` on
   Unix, `cmd.exe` on Windows) and a script from `script(unix, windows)`, which answers `None`
   where a test has no Windows twin; paths from `std::env::temp_dir()`; and a socket or pipe
   name is random per test (`endpoint()`, whose whole path stays under 90 bytes so that macOS's
   long temporary directory cannot push it over the limit). Tests that check Unix behaviour (process groups,
-  `SIGHUP`, `0700`/`0600` modes, `SO_PEERCRED`) are `#[cfg(unix)]`, each with a Windows twin in
-  phase 2W where the behaviour has an equivalent (a Job Object kills the tree; the pipe refuses
-  a second instance of its name). A unit test fails when `cfg(unix)`, `cfg(windows)`,
-  `cfg(target_os` (also inside `cfg_attr(`), `libc::`, `signal_hook`, `windows_sys`,
-  `interprocess::os` or a path starting `std::os::` appears under `src/` outside
-  `src/platform/`, or `cfg(stalltop)` outside the modules of §4.6.8 (§4.6.1). CI proves that a
-  system builds and that the tests pass; it proves nothing about real agents: that is the
-  hand-check list of §4.6.9.
+  `SIGHUP`, `0700`/`0600` modes, `SO_PEERCRED`) are `#[cfg(unix)]`, each to get a Windows twin where the
+  behaviour has an equivalent (a Job Object kills the tree; the pipe refuses a second instance of its name). A
+  unit test fails when `cfg(unix)`, `cfg(windows)`, `cfg(target_os` (also inside `cfg_attr(`), `libc::`,
+  `signal_hook`, `windows_sys`, `interprocess::os` or a path starting `std::os::` appears under `src/` outside
+  `src/platform/`, or `cfg(stalltop)` outside the modules of §4.6.8 (§4.6.1). CI proves that a system builds
+  and that the tests pass; it proves nothing about real agents: that is the hand-check list of §4.6.9.
 
 ## 13. Risks
 
 | # | Risk | Likelihood / impact | Mitigation |
 |---|---|---|---|
 | R1 | `alacritty_terminal` is 0.x; its API changes between minors (Zed carries a fork) | high / medium | exact pin `=0.26.0`; only `emu.rs` imports it; upgrade = one file + its tests |
-| R2 | The agents' TUIs behave differently under the new emulator (sync updates, colour queries, kitty keys) — not testable automatically | medium / high | phase 1 ends with a manual checklist on real Claude Code, Gemini CLI, Codex; kitty stays off until phase 3; `--emulator vt100` is **not** kept (two code paths), so phase 1 is merged only after the checklist |
+| R2 | The agents' TUIs behave differently under the new emulator (sync updates, colour queries, kitty keys) — not testable automatically | medium / high | checks by hand on the real Claude Code, Gemini CLI and Codex; kitty stays off; `--emulator vt100` is **not** kept (two code paths) |
 | R3 | A daemon crash loses every running agent (PTY masters close); a panic under the `Hub` lock leaves a daemon that is up but serves nothing | low / high | `catch_unwind` per client; a poisoned `Hub` lock recovered and logged, nothing slow under it (§4.1); no `unwrap` on socket input; `last` saved on every change (the costs of closed panes are lost); `--last --resume`; leftover pids reported, checked by start time |
 | R4 | Old daemon, new client after an upgrade | certain over time / low | proto major check with a clear message; minor-compatible additions |
 | R5 | Daemon environment differs from the shell the user is in (PATH, venv, agent auth) | medium / medium | client sends cwd + allow-listed env with each new pane (Q5) |
@@ -1746,22 +1684,20 @@ checks what.
 | R7 | Search or frame building holding an emulator lock starves the reader | medium / medium | searches bounded to ~1 000 lines per lock; frames built from one lock per pane per send |
 | R8 | Limit estimates are wrong and users trust them | high / medium | `est.` on every figure stalldeck computes (a figure an agent reported is not an estimate and is shown with its source and age, §6.5.4); thresholds only from the user; calibration from real `LimitHit`s; README explains |
 | R9 | Broadcast sends something to the wrong agent | low / high | explicit marks, confirmation token checked by the daemon, red banner, paste re-confirmation, never "all" |
-| R10 | Prompt queue types into a permission prompt | medium / high | off by default, Claude only, idle-for-10 s + quiet screen; phase is optional |
+| R10 | Prompt queue types into a permission prompt | medium / high | off by default, Claude only, idle-for-10 s + quiet screen; optional |
 | R11 | Git status interferes with an agent's own git commands | low / medium | `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, read-only commands, timeouts (and R27) |
-| R12 | stalltop changes needed (history API; nothing else) in a repository whose `main` is unpublished and 12 commits ahead of its origin (vault note), and which is not edited (ruling of 2026-12-17) | certain / medium | Task 5.0 stays gated; phase 5 is planned on the fallback reader, Task 5.0b (Q6) |
 | R13 | Two clients at different sizes make a pane reflow back and forth | medium / low | "last input wins" size policy; no resize on mere focus |
 | R14 | Licences: Apache-2.0 (`alacritty_terminal`), MPL-2.0 (`nucleo-matcher`) in an MIT project | low / low | both permit it; ship their licence texts; no modification of MPL files |
 | R15 | The Claude tap (`--settings` with a `statusLine`) changes how `claude` starts: a managed or higher-precedence `statusLine` overrides it, the workspace-trust dialog may hide it, a user's own `statusLine` could be replaced | medium / medium | the tap is skipped, with one alert, when a user or project `statusLine` is found; `STALLDECK_CLAUDE_TAP=never` turns it off; the dock says `no data` instead of guessing; the by-hand checks G1–G7 of §6.5.11 |
 | R16 | A limit message on screen is a false positive (quoted in a diff, a log, a chat) or is mis-parsed (wrong date) and lights the dock | medium / medium | only non-shell panes; the last occurrence; the parsed reset must be in the future and within the window's length; ignored when a "limit reset" line follows; quoted lines and `>` rows rejected; negative fixtures; the screen is the weakest source and never beats another one on its own (§6.5.4) |
 | R17 | Claude Code changes the status-line JSON (`rate_limits`) or Codex changes its log shape | medium / low | tolerant parsers (unknown fields ignored, each window optional); the tap file is written even with no windows so a silent break shows as `no data` and fails gate G1; the format is versioned (`"v": 1`) |
 | R18 | On macOS `poll(2)` on a tty or a pty is unreliable: `wait_tty` could read `POLLNVAL` as "terminal gone" and quit at start-up, or miss a hang-up (§4.6.4) | medium / high on macOS | `select` plus `FIONREAD` on macOS, `poll` only in the Linux code; the PTY reader no longer polls (§4.6.3); hand check M1 before macOS is called supported |
-| R19 | ConPTY in normal mode re-renders the program's output and may drop or rewrite OSC 52 (clipboard), the kitty keyboard protocol and the OSC 10/11 colour replies; `portable-pty` does not expose pass-through mode (§4.6.3) | high / medium on Windows | the Windows spike (W0) tests each; phase 3 states per system what works; if it matters, patch `portable-pty` or call ConPTY through `windows-sys` ourselves; nothing in v3 requires these on Windows |
-| R20 | A grandchild started before the Job Object assignment escapes it; nesting inside another job may fail (§4.6.5) | low / medium on Windows | assign right after the spawn; the spike (2W.0) measures both cases and decides whether anything more is needed |
+| R19 | ConPTY in normal mode re-renders the program's output and may drop or rewrite OSC 52 (clipboard), the kitty keyboard protocol and the OSC 10/11 colour replies; `portable-pty` does not expose pass-through mode (§4.6.3) | high / medium on Windows | W0 tests each; the docs state per system what works; if it matters, patch `portable-pty` or call ConPTY through `windows-sys` ourselves; nothing in v3 requires these on Windows |
+| R20 | A grandchild started before the Job Object assignment escapes it; nesting inside another job may fail (§4.6.5) | low / medium on Windows | assign right after the spawn; W0 measures both cases and decides whether anything more is needed |
 | R21 | The Windows pipe namespace is machine-wide: another user could create the pipe name first, or connect to it if the access list is wrong (§4.6.2) | low / high on Windows | current-user-only descriptor, first-instance flag, `accept_remote = false`, the client checks the server's process owner before it sends; hand check W1 with a second account |
-| R22 | stalltop does not compile on Windows and sees no processes on macOS (`/proc`, `MetadataExt::ino`, `$HOME`) (§4.6.8); and parts of the limits dock (the Codex log, Claude's screen message) are built on stalltop | certain / medium | stalldeck's own model and stalltop as an optional, Unix-only dependency from phase 1a (Tasks 1a.7, 1a.8); the degraded mode of §4.6.8, which lists what each system loses, the dock's sources included; the stalltop-less build is compiled and tested here with `--no-default-features` |
-| R23 | There is no macOS or Windows machine for the hand checks, and no GitHub remote for CI (§4.6.9) | certain for now / medium | CI files written, not run; the docs mark each system *unverified* until its CI job and hand check have run; the Windows configuration of the crate is built here without stalltop; WSL runs the Linux build meanwhile |
-| R24 | Windows runs agents as `.cmd` shims, whose arguments `cmd.exe` parses differently from `CreateProcessW` (§4.6.3); `portable-pty` picks an npm package's extensionless script over its `.cmd`; and the tap command is quoted for a shell that may not be the one Claude uses (§4.6.7) | medium / medium on Windows | stalldeck resolves the program itself, never the extensionless file; arguments to a `.cmd` or `.bat` pass an allow-list or the spawn is refused (`platform::windows::tests::cmd_safe_args_*`, Task 2W.2); the tap is off on Windows until 2W.7 settles the quoting |
-| R25 | On Windows crossterm cannot enable the kitty keyboard protocol or read a bracketed paste (§4.6.4), so a multi-line paste may reach an agent as separate `Enter` presses and modified keys stay legacy | medium / medium on Windows | start-up commands that answer `Unsupported` are logged, not fatal; hand check W4 pastes three lines into each agent; 2W.6 decides whether to read the console input ourselves |
+| R22 | stalltop does not compile on Windows and sees no processes on macOS (`/proc`, `MetadataExt::ino`, `$HOME`) (§4.6.8); and parts of the limits dock (the Codex log, Claude's screen message) are built on stalltop | certain / medium | stalldeck's own model and stalltop as an optional, Unix-only dependency; the degraded mode of §4.6.8, which lists what each system loses, the dock's sources included; the stalltop-less build is compiled and tested on Linux with `--no-default-features` |
+| R24 | Windows runs agents as `.cmd` shims, whose arguments `cmd.exe` parses differently from `CreateProcessW` (§4.6.3); `portable-pty` picks an npm package's extensionless script over its `.cmd`; and the tap command is quoted for a shell that may not be the one Claude uses (§4.6.7) | medium / medium on Windows | stalldeck resolves the program itself, never the extensionless file; arguments to a `.cmd` or `.bat` pass an allow-list or the spawn is refused (`platform::windows::tests::cmd_safe_args_*`); the tap is off on Windows until the quoting is settled (W2) |
+| R25 | On Windows crossterm cannot enable the kitty keyboard protocol or read a bracketed paste (§4.6.4), so a multi-line paste may reach an agent as separate `Enter` presses and modified keys stay legacy | medium / medium on Windows | start-up commands that answer `Unsupported` are logged, not fatal; hand check W4 pastes three lines into each agent; Q25 is whether to read the console input ourselves |
 | R26 | Any process of the user, an agent in a pane included, can open the endpoint and read or type into every pane (§4.2, trust boundary) | medium / high | stated in the README; the same model as `tmux`; an agent sandbox must deny `connect` to the runtime directory; a per-client token is Q26 |
 | R27 | The daemon's git status runs a command a repository's own config names (`core.fsmonitor`) in every pane directory (§7) | low / high | `run_git` overrides `core.fsmonitor`, the pager, external diff and textconv on every call; test `git::tests::a_repo_with_core_fsmonitor_runs_nothing` |
 | R28 | On Windows the panes' behaviour depends on the build: before 26100 `ClosePseudoConsole` blocks and output may not end when the child exits; ConPTY's redraw may undo reflow (§4.6.3). A CI image on 26100 or later shows none of it (**unverified**: the reflow part could not be judged from here) | high / medium on Windows | closer thread, child-wait exit path; CI on `windows-2022` as well; W0 run once below 26100; the reflow criterion holds on Windows only if W0 shows it |
@@ -1777,7 +1713,7 @@ checks what.
 | Q3 | Hot daemon upgrade keeping agents (fd passing + emulator state)? | No. Refuse on major mismatch; document `kill-server` + `--last --resume` |
 | Q4 | Should the daemon outlive the last client when panes are open? | Yes, always (that is the point); exits only with no panes and no clients, an exited pane still counting as a pane (§4.3) |
 | Q5 | Which environment does a new pane get? | Daemon env + client's cwd + allow-list (`PATH`, `VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `LANG`, `LC_*`); that is the Linux list, macOS uses it, and Windows has its own (§4.6.7) |
-| Q6 | stalltop history API (Task 5.0) or a stalldeck-only Claude reader? | stalltop API (one parser, as v2 decided) if the author ever approves Task 5.0; until then, and under the ruling of 2026-12-17 that `../stalltop` is not edited, phase 5 is planned on the stalldeck-only reader (Task 5.0b) |
+| Q6 | A history API in stalltop, or a Claude reader in stalldeck? | A reader in stalldeck (§6.1) |
 | Q7 | Default thresholds for the 5 h window and the weekly cap? | None for the estimates: show used amounts until the user sets them or calibrates from a `LimitHit`. Reported percentages (§6.5) need no threshold |
 | Q8 | What to answer to colour queries (`OSC 10/11`)? | A fixed dark default (ink `e6e6e6` on `000000`) in every pane. The two colours in `Hello` (`TermCaps`) are placeholders at minor 0, and the daemon does not use them. The theme's would be no better: every theme is dark, and a pane's default background is the terminal's own. The cure is that the deck asks its own terminal (`OSC 10/11`) before its input reader starts and sends the answer with a raised minor; the daemon believes it only from that minor on |
 | Q9 | Mouse forwarding to programs (now possible: the daemon knows the mouse mode)? | Off; `Ctrl-] M` toggles per pane; the deck keeps the wheel when the program has no mouse mode |
@@ -1785,93 +1721,31 @@ checks what.
 | Q11 | Where does the end-of-day summary go? | Dialog and stdout only; no file unless `--out` |
 | Q12 | Kitty keyboard to the outer terminal (client) when it supports it? | Yes, with crossterm 0.29's `PushKeyboardEnhancementFlags` when `terminal::supports_keyboard_enhancement()` says so (both exist **[src]**); otherwise legacy keys (the protocol to the panes still works from what legacy keys can express) |
 | Q13 | Keep `vt100` behind a flag during the transition? | No; one emulator, merged after the manual checklist |
-| Q14 | Name: still `stalldeck`? | Unchanged until the author decides (vault note: the name is provisional) |
-| Q15 | When the user has their own Claude `statusLine`, skip the tap or chain it (run the user's command too and show its output)? | Skip and say so once (§6.5.5); chaining is a later task. This is narrower than the author's first sketch (A+B including the user's line), so it is the first call to check |
+| Q15 | When the user has their own Claude `statusLine`, skip the tap or chain it (run the user's command too and show its output)? | Skip and say so once (§6.5.5) |
 | Q16 | Dock or cards when the sidebar is short? | Cards first; the dock takes what is left, in three steps (§6.5.9) |
-| Q17 | Show Gemini's quota figures (needs its login and the network = option C, which the author did not choose)? | No: Gemini shows only `limit reached` with a time, from the screen; no figure |
-| Q18 | How do macOS and Windows get stalltop's process data (§4.6.8)? | **Decided 2026-12-17**: they do not. `../stalltop` is not edited, so option A is out; B as §4.6.8 now describes it (stalldeck's own model, stalltop optional and Unix-only, `NullStats`), built in phase 1a, so Windows builds and macOS and Windows run in the degraded mode. (The first default, "neither yet", would have left Windows without a build at all) |
-| Q19 | Is a GitHub remote for stalldeck (and for stalltop as a path dependency) wanted, so that CI can run the macOS and Windows jobs? | Yes, a private one; **for now there is none and nothing is pushed** (ruling of 2026-12-17), so the jobs are written but not run. The workflow checks stalltop out beside stalldeck with a read-only deploy key or a fine-grained token held as a secret, never a classic personal token, or the dependency becomes a git one |
-| Q20 | Does the author have a Mac and a Windows machine for the hand checks of §4.6.9? | Unknown. Without them, those systems are "builds in CI, hand check pending" and the docs say so. Phase 2W is blocked until a Windows build can run somewhere (a remote for CI, or a machine): its tasks stay written as the design of record, and the ones after 2W.0 are revised from W0's results before any of them starts (call) |
+| Q17 | Show Gemini's quota figures (needs its login and the network, option C of §6.5.2)? | No: Gemini shows only `limit reached` with a time, from the screen; no figure |
+| Q18 | How do macOS and Windows get stalltop's process data (§4.6.8)? | They do not: stalltop is optional and Unix-only, and both systems run in the degraded mode |
 | Q21 | macOS config and state directories: XDG style (`~/.config/stalldeck`) or `~/Library/Application Support/stalldeck`? | XDG style: one documented path for Linux and macOS, and the layouts the user keeps by hand are in a dotfile-friendly place |
 | Q22 | Windows default shell for a plain pane? | `pwsh.exe` if on `PATH`, else `powershell.exe`, else `%COMSPEC%`; `--shell` or the config overrides |
-| Q23 | May `rustup target add` install the Windows and macOS targets here, for compile-only `cargo check --target …` before CI exists? | **Decided 2026-12-17: no**; no target is added. (A macOS check could not pass here anyway: `mac-notification-sys`, through stalltop's `notify-rust`, compiles Objective-C against Apple's SDK.) The stalltop-less configuration is checked with `--no-default-features` instead (§4.6.9) |
-| Q24 | Which step of §10.4's ladder does the author want: packaging and launchers, the read-only tray client, or a full GUI client? | Packaging and launchers with the platform phases; the tray client after phase 2; no GUI client until the first two are used |
-| Q25 | If hand check W4 fails (a three-line paste arrives as three `Enter`s, or modified keys are lost on Windows, R25), does Windows get its own console reader (`ENABLE_VIRTUAL_TERMINAL_INPUT` and a parser of our own, several hundred lines with tests), or does it ship with the keys crossterm gives and the limit documented? | Decide after W4 has a result. Until then the second: crossterm's keys, the limit written in the README. The reader is written only if the author wants Windows as a full target |
-| Q26 | Should only clients started from a terminal reach the daemon (a per-session token the daemon hands to clients, so an agent in a pane cannot attach, R26)? | No for v3: the same-user model of `tmux`, stated in the README (§4.2, call). Revisit if an agent sandbox needs it |
+| Q24 | Which step of §10.4's ladder? | The launcher and the window were built; the tray client was not |
+| Q25 | If hand check W4 fails (a three-line paste arrives as three `Enter`s, or modified keys are lost on Windows, R25), does Windows get its own console reader (`ENABLE_VIRTUAL_TERMINAL_INPUT` and a parser of our own, several hundred lines with tests), or does it ship with the keys crossterm gives and the limit documented? | Decide after W4 has a result. Until then the second: crossterm's keys, the limit written in the README. The reader is written only if Windows becomes a full target |
+| Q26 | Should only clients started from a terminal reach the daemon (a per-session token the daemon hands to clients, so an agent in a pane cannot attach, R26)? | No for v3: the same-user model of `tmux`, stated in the README (§4.2). Revisit if an agent sandbox needs it |
 
-## 15. Phases
+## 15. What was built
 
-*Added 2026-12-17.* The plan's numbered phases, in the order they are built. "Full check" is
-`cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` on Linux, and
-from Task 1a.8 the same clippy and tests with `--no-default-features`.
-
-| Phase | Contents | Depends on | Exit check |
-|---|---|---|---|
-| 0 | baseline | – | 142 tests pass, full check |
-| 1 | emulator swap (§3) | 0 | full check; Task 1.9a (stand-in agents) done; Task 1.9b (the three real agents) gates phase 2 and the merge to `main` |
-| 1a | platform seam, CI files, runtime paths, stalldeck's own model, stalltop optional (§4.6) | 1 | full check; CI files parse as YAML |
-| 1b | limits dock (§6.5) | 1a | full check; Task 1b.12 (G1–G9 by hand) gates phase 2 |
-| 2 | daemon and client (§4, §5) | 1b, 1.9b, 1b.12 | full check; by hand: L1, L2, and M1, M2, M4 when a Mac is at hand |
-| 2W | Windows (§4.6) | 2, and a place where a Windows build runs (Q19, Q20) | Windows CI green on `windows-2022` and `windows-2025`; W0–W4 recorded |
-| 3 | terminal fidelity: kitty keyboard, key releases, OSC 52 store (§3.3) and mouse forwarding, pane colours by depth (§3.2) | 2 | full check |
-| 4 | config file, command palette, workspaces (§9) | 3 | full check |
-| 5 | usage, limit estimates, budgets (§6) | 4 (thresholds and budgets live in the config) | full check |
-| 6 | git per pane, worktrees (§7) | 4 (palette entries) | full check |
-| 7 | broadcast and search (§8) | 4 | full check |
-| 8 (optional) | ntfy (§10.1) | 4 | full check |
-| 9 (optional) | prompt queue (§10.2) | 2 | full check |
-| 10 (optional) | end-of-day summary (§10.3) | 5 | full check |
-| 11 (optional) | release builds, launchers, read-only tray client (§10.4) | 1a (release builds, launchers), 2 (tray), Q24 | YAML parses; launcher file tests |
-
-Phases 3 and later do not wait for phase 2W. OSC 52 forwarding is part of v3, in phase 3, under
-the rules of §3.3.
-
-## 16. Calls made when the review was applied (2026-12-17)
-
-The design review of 2026-12-13 (79 findings and five questions for the builder; the summary is
-in the author's vault) was applied on 2026-12-17. Where a finding or a question was left to the
-author, the design made the call below, choosing the default that is safest and easiest to undo.
-The finding ids are the review's. Each is also marked **(call)** where it is written.
-
-| Call | Where | From |
+| Part | Sections | State |
 |---|---|---|
-| `../stalltop` is not edited; stalldeck owns its model; stalltop is optional and Unix-only behind `cfg(stalltop)`; Windows and macOS run degraded, as listed per system | §2, §4.6.8, Q18 | builder question 1, critic-1, sequence-1, sequence-2 |
-| No `rustup target add`; the stalltop-less configuration is checked here with `--no-default-features`; macOS and Windows are unchecked until CI or a machine | §4.6.9, Q23 | builder question 2, unix-1 |
-| Phase 2W stays written but is blocked until a Windows build can run; tasks after 2W.0 are revised from W0 | Q20 | builder question 2 |
-| `Ctrl-] q` detaches without asking; no prefix key ends the daemon; `-l`/`--last` refused while panes are open; start-up options forwarded and compared | §4.1 | builder question 3, failure-8 |
-| An exited pane keeps the daemon alive | §4.3, Q4 | builder question 3 |
-| `focus`, `grid`, `sidebar` reported in `View` and kept by the daemon per workspace | §4.1, §4.4 | builder question 4 |
-| The phase map of §15; OSC 52 is in v3, phase 3 | §15 | builder question 5 |
-| The endpoint trusts the user, not the process; no ancestry walk or environment token; Q26 left open | §4.2, R26, Q26 | security-1 |
-| `run_git` neutralises `core.fsmonitor`, the pager, external diff and textconv | §7, R27 | security-2 |
-| OSC 52 off by default, `ask`/`on`, 64 KiB, one per second, re-encoded by the client | §3.3, R29 | security-3 |
-| Arguments to a `.cmd`/`.bat` pass an allow-list or the spawn is refused | §4.6.3, R24 | security-4, critic-4, windows-1 |
-| ntfy through `curl -K -`, https only, no redirects, stripped and capped text | §10.1 | security-5 |
-| State directory `0700`, state and config files `0600` through `write_private`; an existing config directory is left alone; `daemon.log` holds no pane content | §4.1, §4.3 | security-6 |
-| Project `.claude/settings*.json` read only as small regular files | §6.5.5 | security-7 |
-| Windows client: any error in the server-owner check refuses; `Hello` only after it; SDDL candidate | §4.6.2 | security-8, windows-8 |
-| A refused peer is closed in silence; `accept_peer` treats unreadable credentials as another user | §4.2 | security-9, critic-6 |
-| Leftover pids carry their start time; a changed start time is refused | §4.3 | security-10 |
-| Release jobs: read permission to build, write only to upload; actions pinned by commit; stalltop checkout by deploy key or fine-grained token | Q19; plan Tasks 1a.5, 11.1 | security-11 |
-| macOS runtime directory under the user cache directory; Linux tries `/run/user/$UID` before `/tmp`; messages print the directory | §4.2, §4.6.1, R30 | unix-2, unix-3 |
-| A missing socket under a live daemon is reported, not replaced; the client never unlinks | §4.3 | unix-2, failure-1 |
-| macOS socket mode by `chmod` after `bind`, not a umask guard | §4.2, §4.6.2 | unix-4, failure-14, critic-8 |
-| Daemon exit only on a transition, after a first client or 10 s; `Leaving` answer; pid lock retried 5 s | §4.3, §4.4 | failure-2 |
-| Daemon signals on a dedicated thread; `Daemon::shutdown()` wakes `accept` by a self-connect | §4.3, §4.6.2 | failure-3, windows-7, sequence-6 |
-| `Hub` lock: poison recovered, lock order, nothing slow under it | §4.1 | failure-5 |
-| Frozen handshake, no field changes within a major, everything for later phases in the first message set | §4.4 | failure-10, builder question 4 |
-| Control queue bounded by 1 000 messages and 8 MiB; 64 KiB frames before `Welcome` | §4.4 | failure-12, failure-13 |
-| Windows `interrupt`: a `dead` flag and a cancel repeated every 50 ms | §4.6.2 | failure-4 |
-| A pane's process group ended through `ProcessTree`; `Drop` kills at once; a reaped group is never signalled; Windows has no grace phase | §4.3 | critic-3, sequence-3, failure-11, windows-11 |
-| The pane's reader reaps the child and records the exit code, so no client is needed | §4.3 | failure-7 |
-| Windows: the program resolved by stalldeck; a pane ends when its first process ends; pseudoconsoles closed on a closer thread | §4.6.3 | windows-1, windows-2, windows-3 |
-| Windows CI also on `windows-2022`; W0 once below build 26100 | §4.6.3, §4.6.9 | windows-4 |
-| The daemon tries to break away from the client's job | §4.6.5 | windows-5 |
-| No daemon console handler on Windows; logoff ends the daemon | §4.6.6 | windows-10, critic-12 |
-| `windows-sys` for Job Objects, not `win32job` | §4.6.5 | sequence-9 |
-| The scan also bans `cfg_attr(` with a system; POSIX-only unit tests skip through `script()` | §4.6.1 | critic-2, repo-10 |
-| Dock: 30 columns, own glyphs, colour by the printed percentage, the ladder's jump accepted | §6.5.9 | repo-6, repo-7, repo-8 |
-| Pane colours follow the client's depth from Task 3.4 | §3.2 | unix-6 |
-| The UI draws from stalldeck's model types; the wire types convert both ways | §4.4 | sequence-5 |
-| The other client's size note is the pane's bottom border title | §4.4 | repo-3 |
-| Test-only `Hub` methods are `pub` and `#[doc(hidden)]` | §4.5 | repo-1 |
+| Emulator swap | §3.1, §3.2 | built |
+| Platform seam, stalldeck's own model, stalltop optional | §4.6.1, §4.6.8 | built for Linux |
+| Limits dock | §6.5 | built, with another look than §6.5.9 |
+| Daemon and client | §4 | built |
+| Window client | §10.4 | built, for Wayland |
+| Usage, estimates, budgets | §6.1 to §6.4 | the reader and the arithmetic exist (`src/usage/`); nothing calls them |
+| Command palette | §9.2 | the ranking exists (`src/palette.rs`); nothing calls it |
+| Kitty keyboard, OSC 52, pane colours by depth | §3.2, §3.3 | not built; of the mouse, the wheel is forwarded |
+| Configuration file, workspaces | §9.1 | not built; layouts are |
+| Git per pane, worktrees | §7 | not built |
+| Broadcast and search | §8 | not built |
+| Phone notifications, prompt queue, end-of-day summary | §10.1 to §10.3 | not built |
+| macOS | §4.6 | compiles; not finished |
+| Windows | §4.6 | not built |
