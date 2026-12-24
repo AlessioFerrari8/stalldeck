@@ -545,10 +545,16 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
 
 /// Starts `command` as a program that outlives this one and its terminal: at the head of a session of
 /// its own, so that no hang-up and no Ctrl-C of the terminal reaches it, and with nothing to read from
-/// or to write to.
+/// or to write to, nor anything else open that this program was itself given.
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
-    let lead_a_session = || {
+    let inherited = open_descriptors();
+    let on_its_own = move || {
+        for &fd in &inherited {
+            // SAFETY: `fcntl` takes numbers here, and may be called between `fork` and `exec`. It fails for a
+            // descriptor that was closed since, which is as well.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         // SAFETY: `setsid` takes nothing, and may be called between `fork` and `exec`.
         if unsafe { libc::setsid() } == -1 {
             return Err(io::Error::last_os_error());
@@ -556,9 +562,17 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         Ok(())
     };
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: the closure makes one system call, allocates nothing and takes no lock.
-    unsafe { command.pre_exec(lead_a_session) };
+    // SAFETY: the closure only makes system calls that are allowed there. It allocates nothing, the list was
+    // made before, and takes no lock.
+    unsafe { command.pre_exec(on_its_own) };
     command.spawn()
+}
+
+/// What this program has open beside its input and its two outputs. Empty when the system does not say.
+fn open_descriptors() -> Vec<RawFd> {
+    let entries = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    let numbers = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    numbers.filter(|&fd: &RawFd| fd > libc::STDERR_FILENO).collect()
 }
 
 /// Has whoever waits in a read or a write on `master` come back, once the pane of that terminal is gone: the
@@ -958,6 +972,31 @@ mod tests {
         let session = |pid| unsafe { libc::getsid(pid) };
         assert_eq!(session(pid), pid);
         assert_ne!(session(0), pid);
+    }
+
+    /// Whoever started this program may have left something open for it, a pipe that they wait to be closed for
+    /// example, and a program that goes on for days is not to hold on to it.
+    #[test]
+    fn a_detached_child_has_nothing_of_ours_open() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let dir = crate::platform::testing::TempDir::new("detached-open");
+        let file = File::create(dir.path().join("ours")).unwrap();
+        // SAFETY: `dup` takes a descriptor, which `file` keeps open. The new one is owned from here on, and is
+        // handed down to programs, as `file` is not.
+        let ours = unsafe { OwnedFd::from_raw_fd(libc::dup(file.as_raw_fd())) };
+        let found = |name: &str, start: fn(&mut Command) -> io::Result<Child>| {
+            let found = dir.path().join(name);
+            let look = format!(
+                "[ -e /dev/fd/{} ] && echo open > '{found}' || echo closed > '{found}'",
+                ours.as_raw_fd(),
+                found = found.display()
+            );
+            let child = start(Command::new(super::testing::shell()).args(["-c", &look])).unwrap();
+            assert!(Ended(child).0.wait().unwrap().success());
+            std::fs::read_to_string(found).unwrap()
+        };
+        assert_eq!(found("another", Command::spawn), "open\n");
+        assert_eq!(found("detached", spawn_detached), "closed\n");
     }
 
     #[test]

@@ -188,7 +188,8 @@ socket named other than `sock` they are `<name>.lock` and `<name>.pid`.
 3. It connects again, since another starter may have won. If `daemon.pid` is held but nothing
    listens, a daemon that is leaving gets 5 s to be gone; if the lock is still held the client
    stops with `a daemon is running but its socket is gone` and starts nothing.
-4. It runs itself as `__daemon` with `setsid` and tries to connect every 25 ms, for at most 3 s.
+4. It runs itself as `__daemon` with `setsid`, leaving it none of its own open files, and tries to
+   connect every 25 ms, for at most 3 s.
 
 The daemon takes `daemon.pid` (waiting up to 5 s for a leaving one), and only then removes a
 left-over socket, and only if nothing answers there; then it listens. **A client removes
