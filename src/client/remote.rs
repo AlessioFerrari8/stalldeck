@@ -33,6 +33,8 @@ pub enum Effect {
     /// The text of what was selected in `pane`, and whether some of it is missing (see
     /// [`DaemonMsg::Copied`]).
     Copied { pane: PaneId, text: String, cut: bool },
+    /// The daemon has dropped the marks that held the view of `pane`: its screen is another one.
+    Unmarked(PaneId),
     /// The answer to a request made with [`Remote::request`], which comes once. The error is for the
     /// user to read.
     Reply { id: u32, result: Result<ReplyBody, String> },
@@ -171,6 +173,7 @@ impl Remote {
             DaemonMsg::Clipboard { pane, text } => return Some(Effect::Clipboard { pane, text }),
             DaemonMsg::Found { pane, at, of } => return Some(Effect::Found { pane, at, of }),
             DaemonMsg::Copied { pane, text, cut } => return Some(Effect::Copied { pane, text, cut }),
+            DaemonMsg::Unmarked { pane } => return Some(Effect::Unmarked(pane)),
             DaemonMsg::Reply { id, result } => {
                 // The error is read on a terminal, as the reasons of a refusal and a goodbye are.
                 let result = result.map_err(|e| plain(&e, PRE_WELCOME_MAX));

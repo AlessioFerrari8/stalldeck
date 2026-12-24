@@ -136,6 +136,7 @@ impl Shared {
             return Err(Why::OtherProtocol);
         }
         decode::<Hello>(&hello).map_err(|_| Why::BadMessage)?;
+        client.view().speaks(theirs.1);
 
         // Before `Welcome` goes out: a daemon that is ending welcomes nobody.
         if !self.attach(client, theirs.1) {

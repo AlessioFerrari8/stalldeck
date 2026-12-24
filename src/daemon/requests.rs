@@ -179,12 +179,13 @@ impl Shared {
         let Some(screen) = self.with_hub(|hub, _| hub.pane(pane).map(|p| p.screen().clone())) else {
             return;
         };
-        let said = {
+        let (gone, said) = {
             let mut view = client.view();
-            screen.read(|emu| view.mark(pane, op, emu))
+            let said = screen.read(|emu| view.mark(pane, op, emu));
+            (view.unmarked(pane), said.flatten())
         };
-        if let Some(said) = said.flatten() {
-            client.send(Arc::new(said));
+        for msg in gone.into_iter().chain(said) {
+            client.send(Arc::new(msg));
         }
         client.look_again();
     }

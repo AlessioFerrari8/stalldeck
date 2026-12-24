@@ -608,6 +608,7 @@ Daemon → client:
 | `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does or has finished unseen (§3.4), the whole list; a reported state also stands in the linked session of `Stats`, which is all that an older client sees of it |
 | `Found { pane, at, of }` | since 2.4: which match a search is at, counted from the newest, of how many (§8.2) |
 | `Copied { pane, text, cut }` | since 2.4: the text of a selection, at most 1 MiB, to the client that asked for it (§8.3) |
+| `Unmarked { pane }` | since 2.5: the marks that held this client's view went with the screen they were made on (§8.2) |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds
@@ -1672,7 +1673,9 @@ Built for the focused pane (2.4). Search over all panes, with a dialog of hits, 
   the newest, and 1 KiB of pattern. The emulator is held for one whole search (5,000 lines by default).
 - The match is marked by inverting its cells in that client's frames: no client has to know of marks, and the
   others see none. While there is one the view is pinned to its line and does not move with new output; a match
-  outside the view comes to its middle. A resize, or the program changing screens, drops the marks.
+  outside the view comes to its middle. A resize, or the program changing screens, drops the marks; a
+  client whose view they held is told (`Unmarked`), starts them anew where its mode still needs them, and keeps the
+  keys meanwhile.
 
 ### 8.3 Selection and copy
 

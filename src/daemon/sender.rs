@@ -14,6 +14,7 @@ use crate::screen::Screen;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long to leave a pane alone whose emulator was busy. Nobody tells when it is free again. Less
@@ -167,13 +168,13 @@ impl<'a> Sender<'a> {
             return Look::Same;
         }
         let now = Instant::now();
-        let mut view = self.client.view();
-        match view.due(shown.pane, shown.glance, now) {
+        let mut views = self.client.view();
+        match views.due(shown.pane, shown.glance, now) {
             None => return Look::Same,
             Some(at) if at > now => return Look::Later(at),
             Some(_) => {}
         }
-        let view = &mut *view;
+        let view = &mut *views;
         let look = shown.screen.try_read(move |emu| {
             #[cfg(test)]
             self.shared.hooks.look(self.client.id, shown.pane);
@@ -186,7 +187,13 @@ impl<'a> Sender<'a> {
         };
         #[cfg(test)]
         self.shared.hooks.looked(self.client.id, shown.pane);
-        look.diff(now).map_or(Look::Same, Look::New)
+        let new = look.diff(now);
+        let gone = views.unmarked(shown.pane);
+        drop(views);
+        if let Some(gone) = gone {
+            self.client.send(Arc::new(gone));
+        }
+        new.map_or(Look::Same, Look::New)
     }
 
     /// Writes `frame`. One that is too large is dropped, and the client taken to have it: made again

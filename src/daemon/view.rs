@@ -11,7 +11,7 @@
 use crate::emu::Emulator;
 use crate::frame::{Frame, Row};
 use crate::marks::Marks;
-use crate::proto::{DaemonMsg, FrameMsg, MarkOp, PaneId};
+use crate::proto::{DaemonMsg, FrameMsg, MarkOp, PaneId, UNMARKED_MINOR};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -44,6 +44,8 @@ pub struct Glance {
 #[derive(Default)]
 pub struct ClientView {
     panes: HashMap<PaneId, PaneView>,
+    /// The minor of the protocol the client speaks.
+    minor: u16,
 }
 
 #[derive(Default)]
@@ -63,6 +65,20 @@ struct PaneView {
     marks: Option<Marks>,
     /// The marks have changed since the last look.
     marked: bool,
+    /// Marks that held the view went with their screen, and the client has not been told.
+    lost: bool,
+}
+
+impl PaneView {
+    /// Drops marks whose screen is gone. A view that they held goes back to the live screen.
+    fn drop_stale(&mut self, emu: &Emulator) {
+        if let Some(marks) = self.marks.take_if(|marks| marks.stale(emu))
+            && marks.held()
+        {
+            (self.offset, self.counted) = (0, None);
+            self.lost = true;
+        }
+    }
 }
 
 /// The last look at a pane. The client has exactly this picture: either it was sent, or it was
@@ -88,6 +104,18 @@ struct Rest {
 }
 
 impl ClientView {
+    /// Takes note of the minor of the protocol the client speaks, which it has said in its `Hello`.
+    pub fn speaks(&mut self, minor: u16) {
+        self.minor = minor;
+    }
+
+    /// The message that tells the client of marks in `pane` that are gone, when it is due one. To be asked after
+    /// each [`ClientView::mark`] and [`ClientView::look`], which drop them.
+    pub fn unmarked(&mut self, pane: PaneId) -> Option<DaemonMsg> {
+        let lost = std::mem::take(&mut self.panes.get_mut(&pane)?.lost);
+        (lost && self.minor >= UNMARKED_MINOR).then_some(DaemonMsg::Unmarked { pane })
+    }
+
     /// Moves the client's view of a pane by a step of [`crate::proto::ClientMsg::Scroll`]. The
     /// step is about the picture the client has, so the next look adds to it what the program
     /// has printed since.
@@ -132,6 +160,7 @@ impl ClientView {
             return None;
         }
         let view = self.panes.entry(pane).or_default();
+        view.drop_stale(emu);
         // New marks begin where the client's picture is. Ones that do not hold the view are over: what
         // is asked now is about what the client sees now.
         // Whether that is the live screen is also what the client has seen, however much was printed since.
@@ -139,7 +168,16 @@ impl ClientView {
             Some(last) => (last.pushed as i64 - i64::from(last.rest.offset), last.rest.offset == 0),
             None => (emu.pushed() as i64 - i64::from(view.offset), view.offset == 0),
         };
-        view.marks.take_if(|marks| !marks.held() || marks.stale(emu));
+        view.marks.take_if(|marks| !marks.held());
+        // What goes on with marks that are gone, done on new ones, would copy what was not chosen.
+        let begins = matches!(op, MarkOp::Find { .. } | MarkOp::Cursor | MarkOp::Press { .. });
+        if view.marks.is_none() && !begins {
+            return (op == MarkOp::Copy).then(|| DaemonMsg::Copied {
+                pane,
+                text: String::new(),
+                cut: false,
+            });
+        }
         let marks = view.marks.get_or_insert_with(|| Marks::new(emu, top, live));
         view.marked = true;
         match op {
@@ -228,10 +266,7 @@ impl ClientView {
         let view = self.panes.entry(pane).or_default();
         let pushed = emu.pushed();
         let history = u32::try_from(emu.history()).unwrap_or(u32::MAX);
-        if view.marks.as_ref().is_some_and(|marks| marks.stale(emu)) {
-            view.marks = None;
-            view.offset = 0;
-        }
+        view.drop_stale(emu);
         let holding = view.marks.as_mut().filter(|marks| marks.held());
         let offset = match (holding, &view.last) {
             (Some(marks), _) => u32::try_from(marks.offset(emu)).unwrap_or(u32::MAX),
@@ -353,7 +388,7 @@ fn row_hash(row: &Row) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::PickUnit;
+    use crate::proto::{Motion, PROTO_MINOR, PickUnit};
     use crate::screen::Screen;
 
     const PANE: PaneId = 7;
@@ -918,5 +953,71 @@ mod tests {
         client.view.mark(PANE, MarkOp::Clear, &emu);
         print(&mut emu, 39..=41);
         assert_eq!(client.diff(&emu).unwrap().offset, 10);
+    }
+
+    /// What a copy asked for now gives.
+    fn copy_of(client: &mut Client, emu: &Emulator) -> String {
+        match client.view.mark(PANE, MarkOp::Copy, emu) {
+            Some(DaemonMsg::Copied { text, .. }) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A client of protocol 2.`minor` with a selection of the two lines above the cursor.
+    fn selecting(minor: u16, emu: &Emulator) -> Client {
+        let mut client = Client::new();
+        client.view.speaks(minor);
+        client.diff(emu).unwrap();
+        for op in [
+            MarkOp::Move(Motion::Up),
+            MarkOp::Select { lines: true },
+            MarkOp::Move(Motion::Up),
+        ] {
+            client.view.mark(PANE, MarkOp::Cursor, emu);
+            client.view.mark(PANE, op, emu);
+        }
+        assert_eq!(copy_of(&mut client, emu), "line 29\nline 30");
+        client
+    }
+
+    #[test]
+    fn marks_dropped_with_their_screen_are_told_once_and_not_gone_on_with() {
+        let mut emu = numbered(30, 100);
+        let mut client = selecting(PROTO_MINOR, &emu);
+        assert_eq!(client.view.unmarked(PANE), None);
+        emu.resize(4, 22);
+        client.diff(&emu).unwrap();
+        let gone = Some(DaemonMsg::Unmarked { pane: PANE });
+        assert_eq!(client.view.unmarked(PANE), gone, "noticed at a look");
+        assert_eq!(client.view.unmarked(PANE), None);
+        // What was on its way goes on with nothing, and copies no other line.
+        client.view.mark(PANE, MarkOp::Move(Motion::Up), &emu);
+        client.view.mark(PANE, MarkOp::Select { lines: false }, &emu);
+        assert_eq!(copy_of(&mut client, &emu), "");
+        assert!(client.diff(&emu).is_none_or(|frame| frame.cursor.is_none()));
+        // New ones are begun as ever.
+        client.view.mark(PANE, MarkOp::Cursor, &emu);
+        client.view.mark(PANE, MarkOp::Move(Motion::Up), &emu);
+        assert_eq!(copy_of(&mut client, &emu), "line 30");
+
+        // Noticed by what comes before any look, too.
+        emu.resize(4, 20);
+        assert_eq!(copy_of(&mut client, &emu), "");
+        assert_eq!(client.view.unmarked(PANE), gone);
+    }
+
+    #[test]
+    fn an_older_client_is_not_told_and_nobody_of_a_mark_that_holds_nothing() {
+        let mut emu = numbered(30, 100);
+        let mut older = selecting(UNMARKED_MINOR - 1, &emu);
+        let mut mouse = Client::new();
+        mouse.view.speaks(PROTO_MINOR);
+        mouse.diff(&emu).unwrap();
+        drag_and_copy(&mut mouse, &emu);
+        emu.resize(4, 22);
+        for client in [&mut older, &mut mouse] {
+            client.diff(&emu).unwrap();
+            assert_eq!(client.view.unmarked(PANE), None);
+        }
     }
 }

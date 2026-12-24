@@ -716,6 +716,7 @@ impl Deck {
                 }
             }
             Some(Effect::Copied { text, cut, .. }) => self.copy_came(text, cut),
+            Some(Effect::Unmarked(pane)) => self.marks_dropped(pane),
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
                     self.answered(asked, result);
@@ -1715,6 +1716,50 @@ impl Deck {
             pattern,
             found,
         };
+    }
+
+    /// The daemon has dropped the marks in `pane`, whose screen is another one. A mode that is about them keeps
+    /// the keys, which would else reach the program, and begins them anew, with nothing selected.
+    fn marks_dropped(&mut self, pane: PaneId) {
+        let dragged = self.grip.take_if(|grip| grip.pane == pane && grip.started).is_some();
+        let anew = match &mut self.mode {
+            Mode::Copy {
+                pane: of,
+                selecting,
+                found,
+                ..
+            } if *of == pane => {
+                (*selecting, *found) = (None, None);
+                Some(MarkOp::Cursor)
+            }
+            Mode::Search {
+                pane: of,
+                from_copy: Some(selecting),
+                ..
+            } if *of == pane => {
+                *selecting = None;
+                Some(MarkOp::Cursor)
+            }
+            Mode::Found {
+                pane: of,
+                pattern,
+                found,
+            } if *of == pane => {
+                *found = None;
+                Some(MarkOp::Find {
+                    pattern: pattern.clone(),
+                    older: true,
+                })
+            }
+            _ if dragged => None,
+            _ => return,
+        };
+        // What was asked for between the two, which may have begun marks of its own, goes as well.
+        self.mark(pane, MarkOp::Clear);
+        if let Some(op) = anew {
+            self.mark(pane, op);
+        }
+        self.flash("the pane's screen changed: what was marked is gone");
     }
 
     fn find(&mut self, pane: PaneId, pattern: &str, older: bool) {
@@ -3924,6 +3969,52 @@ mod tests {
             });
             assert_eq!(d.current_flash(), Some(said));
         }
+    }
+
+    #[test]
+    fn marks_the_daemon_dropped_are_begun_anew_and_no_key_reaches_the_program() {
+        let mut d = searching();
+        let gone = |pane| DaemonMsg::Unmarked { pane };
+        d.command(KeyCode::Char('v'));
+        d.on_key(key('V'));
+        d.take_outgoing();
+        d.hears(gone(2));
+        assert_eq!(d.take_outgoing(), [], "of another pane");
+        d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear), mark(1, MarkOp::Cursor)]);
+        assert!(d.draw(100, 24).contains("Copy   v select"), "nothing is selected");
+        assert!(d.current_flash().is_some_and(|said| said.contains("screen changed")));
+        // A search line that goes back to the cursor.
+        d.on_key(key('v'));
+        d.on_key(key('/'));
+        d.take_outgoing();
+        d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear), mark(1, MarkOp::Cursor)]);
+        d.on_key(KeyCode::Esc.into());
+        assert!(matches!(d.mode, Mode::Copy { selecting: None, .. }), "{:?}", d.mode);
+        d.on_key(key('q'));
+
+        d.command(KeyCode::Char('/'));
+        typing(&mut d, "ab");
+        d.on_key(KeyCode::Enter.into());
+        d.take_outgoing();
+        d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear), find(1, "ab", true)]);
+        assert!(matches!(d.mode, Mode::Found { .. }), "{:?}", d.mode);
+        d.on_key(key('q'));
+        d.take_outgoing();
+
+        // A drag is over, and its release copies nothing.
+        d.press(0, (2, 3));
+        d.drag(2, 6);
+        d.take_outgoing();
+        d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear)]);
+        d.release();
+        assert_eq!(d.take_outgoing(), []);
+        // With nothing marked there is nothing to do.
+        d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), []);
     }
 
     #[test]

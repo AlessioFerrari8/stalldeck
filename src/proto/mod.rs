@@ -31,7 +31,7 @@ mod handshake;
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
     Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR, TermCaps,
-    WHEEL_MINOR, check_hello, decode_hello_prefix,
+    UNMARKED_MINOR, WHEEL_MINOR, check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -95,7 +95,8 @@ pub enum ClientMsg {
     Mark { pane: PaneId, op: MarkOp },
 }
 
-/// What [`ClientMsg::Mark`] asks for. New ones go at the end.
+/// What [`ClientMsg::Mark`] asks for. [`MarkOp::Find`], [`MarkOp::Cursor`] and [`MarkOp::Press`] begin marks;
+/// the others go on with those there are, and do nothing when there are none. New ones go at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkOp {
     /// Goes to the next match of `pattern` that is older than the one before, or newer. Answered with
@@ -311,6 +312,11 @@ pub enum DaemonMsg {
         pane: PaneId,
         text: String,
         cut: bool,
+    },
+    /// The daemon has dropped the marks that held this client's view of `pane`, whose screen is another one: it
+    /// was resized, or its program changed screens. Since [`UNMARKED_MINOR`].
+    Unmarked {
+        pane: PaneId,
     },
 }
 
@@ -1131,6 +1137,7 @@ pub(crate) mod tests {
                 text: "two\nlines".into(),
                 cut: true,
             },
+            DaemonMsg::Unmarked { pane: 7 },
         ]
     }
 

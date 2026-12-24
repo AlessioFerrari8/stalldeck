@@ -2587,6 +2587,26 @@ fn what_is_selected_with_the_keys_or_the_mouse_is_marked_and_sent_back_as_text()
 }
 
 #[test]
+fn a_client_is_told_when_a_resize_drops_its_selection() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("printf 'ready '; exec cat") else {
+        return;
+    };
+    daemon.prints(pane, "ready");
+    shows(&mut client, pane, (20, 60));
+    let mark = |client: &TestClient, op| client.send(&ClientMsg::Mark { pane, op });
+    mark(&client, MarkOp::Cursor);
+    mark(&client, MarkOp::Select { lines: true });
+    client.picture_until(pane, "the line marked", |p| marked(p)[0].starts_with("[ready "));
+    client.show(&[pane], (20, 50));
+    client.recv_until("word that the marks are gone", |msg| {
+        (msg == DaemonMsg::Unmarked { pane }).then_some(())
+    });
+    assert_eq!(copied(&mut client, pane), "");
+}
+
+#[test]
 fn a_pane_that_asked_for_the_kitty_protocol_is_typed_to_in_it() {
     let daemon = daemon();
     let mut client = TestClient::attach(&daemon);
