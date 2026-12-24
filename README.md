@@ -65,7 +65,23 @@ they are tested against stand-ins, not against the real agents: [where each come
 
 ## Install
 
-You need Linux and [Rust](https://rustup.rs) 1.89 or newer.
+Linux only.
+
+### From a release
+
+Download `stalldeck-<version>-x86_64-linux.tar.gz` from
+[Releases](https://github.com/AlessioFerrari8/stalldeck/releases) (built for x86_64 with glibc 2.35 or newer),
+then:
+
+```sh
+tar xzf stalldeck-*-x86_64-linux.tar.gz
+install -m 755 stalldeck-*-x86_64-linux/stalldeck stalldeck-*-x86_64-linux/stalldeck-app ~/.local/bin/
+stalldeck-app --install                # an entry in your app menu (optional)
+```
+
+### From source
+
+You need [Rust](https://rustup.rs) 1.89 or newer.
 
 ```sh
 git clone https://github.com/AlessioFerrari8/stalldeck
