@@ -405,12 +405,12 @@ the mouse handler calls the same code to find what was clicked.
   amber, before the rest of its right end; opening the log clears it.
 - **The footer** lists the chords as chips, with no label; `ZOOM` in the focused agent's colour or
   `EXITED` in red (with the restart chords) comes first when that holds. A left click on one does it
-  (`footer_key`). After the prefix and while scrolling it starts with `PREFIX` in amber or `SCROLL`
+  (`footer_key`), and so does one on the chip of the alert bar. After the prefix and while scrolling it starts with `PREFIX` in amber or `SCROLL`
   in green and lists the keys of that mode. Each hint carries a priority; `fit_hints` drops the
   lowest (the rightmost first) until the rest fit, keeping their order. An alert or error replaces
   the row for eight seconds as an amber
-  bar, with a `Alt+J jump` chip while some pane waits; in the prefix and scroll modes the
-  keys win over the alert.
+  bar, with a `Alt+J jump` chip while some pane waits and no dialog is open; in the prefix and scroll
+  modes the keys win over the alert.
 - **Cards** have a column of padding inside each side. An agent's card is seven rows (a border
   around five lines: status, project, doing now, context gauge, cost and sparkline; the model
   and the session's age sit in the top border), a shell's is four (running or exited with its
@@ -603,9 +603,16 @@ open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
 
-A few commands also are one chord (`app::chord`), which in `Normal` and `Prefix` is handled before
+A few commands also are one chord (`app::chord`), which in `Normal` and `Scroll` is handled before
 the key is looked at: `Alt` with `n`, `↑`, `↓`, `w`, `z`, `j`, `r`, `⇧R`, `s`, `h`, `q` or a digit.
 Every other key, Ctrl with Alt included, still reaches the program, and a dialog keeps them all.
+After the prefix a chord is sent to the program, for the ones it uses itself.
+
+`Alt+W` on a running program only asks (`Mode::Close`, for that pane's id): a terminal sends it as
+`Esc` and `w`, which can be two keys typed at once, and a held key repeats. `y` closes, once the
+question has been drawn; the chord again keeps asking; any other key, or a click, keeps the pane.
+An `Alt+W` that was held while the panes changed is dropped. An exited pane closes at once, as
+does `x` after the prefix.
 
 A command that changes the panes (new, restart, load, close) is a request, and the answer takes
 a moment. What is typed meanwhile is held, and goes to the panes as they are after it: a key

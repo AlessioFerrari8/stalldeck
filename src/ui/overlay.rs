@@ -7,7 +7,7 @@ use crate::app::{self, Deck, Ending, Mode};
 use crate::hub::LogLevel;
 use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
-use crate::proto::{Leftover, WireLeftoverEnd};
+use crate::proto::{Leftover, PaneId, WireLeftoverEnd};
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
@@ -257,8 +257,39 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         }
         Mode::Leftovers { left, listed, ending } => leftovers(f, area, left, *listed, ending),
         Mode::Help => help(f, area, deck),
+        Mode::Close { pane, .. } => close(f, area, infos, deck, *pane),
         _ => {}
     }
+}
+
+/// Asks before `pane`'s program is ended.
+fn close(f: &mut Frame, area: Rect, infos: &[Info], deck: &Deck, pane: PaneId) {
+    let t = theme::t();
+    let Some(info) = deck
+        .remote
+        .panes
+        .iter()
+        .position(|p| p.state.id == pane)
+        .and_then(|i| infos.get(i))
+    else {
+        return;
+    };
+    let ask = format!("close {} {}?", info.number, info.kind.label());
+    let lines = vec![
+        Line::from(Span::styled(ask, theme::bold())),
+        Line::from(Span::styled(
+            "its program is still running and ends with it",
+            theme::muted(),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            key("y"),
+            Span::styled(" closes it   any other key keeps it", theme::muted()),
+        ]),
+    ];
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let inner = dialog(f, area, width, lines.len() as u16, t.warn, "close pane");
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// How many choices the new pane dialog lists under its input.
@@ -727,7 +758,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             ("Alt+1..9", "go to pane", true),
             ("Alt+J", "jump to whoever waits", true),
             ("Alt+R / Alt+⇧R", "restart an exited pane / resume its session", true),
-            ("Alt+W", "close the pane", true),
+            ("Alt+W", "close the pane (y if it still runs)", true),
             ("Alt+Z / Alt+S", "one pane or all / hide or show the sidebar", true),
             // Whoever reads this already knows the key.
             ("Alt+H", "this help", false),
@@ -745,7 +776,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             ("!", "alert log; Enter goes to the pane", true),
             ("i", "inspect the focused pane", true),
             ("K", "end programs left running", true),
-            (&p, "(twice) send the prefix key itself", true),
+            (&p, "then itself or a chord: the program gets it", true),
         ],
     ];
     // Every chip gets the width of the widest, so the descriptions form one column.

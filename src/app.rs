@@ -61,6 +61,12 @@ pub enum Mode {
         ending: Ending,
     },
     Help,
+    /// Asking before the program of this pane, still running, is ended by closing it. `seen` once the question
+    /// is on the screen: only then does `y` count.
+    Close {
+        pane: PaneId,
+        seen: bool,
+    },
 }
 
 /// How far the dialog of the programs left running is.
@@ -173,7 +179,8 @@ fn is_detach(key: &KeyEvent) -> bool {
 }
 
 /// What the chord `key` does, as the key that follows the prefix for it. These are all the deck takes from the
-/// pane's program, which gets every other key: Ctrl with Alt too, which is how AltGr can arrive.
+/// pane's program, which gets every other key: Ctrl with Alt too, which is how AltGr can arrive. It gets these
+/// as well when they follow the prefix.
 fn chord(key: &KeyEvent) -> Option<KeyCode> {
     let alt = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT;
     match key.code {
@@ -187,6 +194,16 @@ fn chord(key: &KeyEvent) -> Option<KeyCode> {
         },
         _ => None,
     }
+}
+
+/// Whether `key` says yes to what a dialog asks before it ends a program.
+fn is_yes(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('y' | 'Y')) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Whether `key` is the chord that closes a pane, which is `x` after the prefix.
+fn closes(key: &KeyEvent) -> bool {
+    chord(key) == Some(KeyCode::Char('x'))
 }
 
 /// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]) before the user is
@@ -440,7 +457,11 @@ impl Deck {
     /// Keeps `typed` until the panes have changed. Only leaving does not wait for that.
     fn hold(&mut self, typed: Typed) -> Action {
         let prefixed = self.held_prefix();
-        let leaves = |key: &KeyEvent| chord(key) == Some(KeyCode::Char('q')) || prefixed && is_detach(key);
+        // After the prefix a chord is for the program, so it does not leave.
+        let leaves = |key: &KeyEvent| match chord(key) {
+            Some(command) => !prefixed && command == KeyCode::Char('q'),
+            None => prefixed && is_detach(key),
+        };
         if matches!(&typed, Typed::Key(key) if leaves(key)) {
             // A prefix that waits was part of leaving, and is not typing that is lost.
             if prefixed {
@@ -472,6 +493,9 @@ impl Deck {
             && let Some(typed) = held.next()
         {
             match typed {
+                // It was pressed on the pane that was focused then, and most likely is a repeat of the press
+                // that changed the panes: it never closes another one.
+                Typed::Key(key) if self.mode != Mode::Prefix && closes(&key) => {}
                 // Not all that leaves is known to when it is typed: the first prefix after `?` closes the help.
                 Typed::Key(key) => self.pending_detach = self.on_key(key) == Action::Detach,
                 Typed::Paste(text) => self.on_paste(&text),
@@ -645,6 +669,11 @@ impl Deck {
         }
         // These are about a pane.
         if self.remote.panes.is_empty() && matches!(self.mode, Mode::Scroll | Mode::Inspect | Mode::Rename { .. }) {
+            self.mode = Mode::Normal;
+        }
+        if let Mode::Close { pane, .. } = self.mode
+            && !self.remote.panes.iter().any(|p| p.state.id == pane)
+        {
             self.mode = Mode::Normal;
         }
     }
@@ -846,12 +875,23 @@ impl Deck {
         if self.holds_input() {
             return self.hold(Typed::Key(key));
         }
-        // A chord acts where the prefix would, and after it: not where a dialog takes the keys.
-        if matches!(self.mode, Mode::Normal | Mode::Prefix)
-            && let Some(command) = chord(&key)
-        {
-            self.mode = Mode::Normal;
-            return self.on_chord(command);
+        // A chord acts where the prefix would, and while scrolling: not where a dialog takes the keys. After
+        // the prefix it is for the program, as the prefix twice is.
+        if let Some(command) = chord(&key) {
+            match self.mode {
+                Mode::Normal => return self.on_chord(command),
+                Mode::Prefix => {
+                    self.mode = Mode::Normal;
+                    self.send_key(key);
+                    return Action::None;
+                }
+                Mode::Scroll => {
+                    // Back to the live screen first, as `Esc` does.
+                    self.on_scroll_key(KeyCode::Esc.into());
+                    return self.on_chord(command);
+                }
+                _ => {}
+            }
         }
         match self.mode.clone() {
             Mode::Normal => {
@@ -966,14 +1006,23 @@ impl Deck {
                 self.mode = Mode::Normal;
                 Action::None
             }
+            Mode::Close { pane, seen } => {
+                // The chord again keeps asking: a key that is held down cannot be told from one pressed twice.
+                if !closes(&key) {
+                    self.mode = Mode::Normal;
+                    if seen && is_yes(&key) {
+                        self.ask(Asked::Panes, Request::Close { pane });
+                    }
+                }
+                Action::None
+            }
         }
     }
 
     /// The dialog of the programs left running: `y` ends those on the screen, once, and any other key
     /// closes it.
     fn on_leftovers_key(&mut self, key: KeyEvent) {
-        let yes = matches!(key.code, KeyCode::Char('y' | 'Y'))
-            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let yes = is_yes(&key);
         match &mut self.mode {
             Mode::Leftovers {
                 left,
@@ -1112,6 +1161,16 @@ impl Deck {
             self.zoom = false;
             return Action::None;
         }
+        // One chord is too easily pressed, or read from an `Esc` and the key after it, to end a program.
+        if command == KeyCode::Char('x')
+            && let Some(pane) = self.focused_pane().filter(|p| !p.exited)
+        {
+            self.mode = Mode::Close {
+                pane: pane.id,
+                seen: false,
+            };
+            return Action::None;
+        }
         self.on_command(KeyEvent::new(command, KeyModifiers::NONE))
     }
 
@@ -1219,6 +1278,10 @@ impl Deck {
     fn point_at(&mut self, index: usize) {
         let was = self.focus;
         self.focus_index(index);
+        // The question was about the pane that was focused.
+        if matches!(self.mode, Mode::Close { .. }) {
+            self.mode = Mode::Normal;
+        }
         if self.focus != was && self.held.is_empty() {
             for (asked, _) in self.asked.values_mut() {
                 if *asked == (Asked::NewPane { focus: true }) {
@@ -2126,7 +2189,209 @@ mod tests {
         assert!(d.take_outgoing().is_empty(), "none of them reaches the program");
         assert_eq!(d.on_key(alt_key('q')), Action::Detach);
         d.on_key(alt_key('w'));
+        d.draw(120, 30);
+        d.on_key(key('y'));
         assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Close { pane: 2 });
+    }
+
+    #[test]
+    fn alt_w_asks_before_it_ends_a_running_program() {
+        let mut d = deck_with(&[1, 2]);
+        d.on_key(alt_key('w'));
+        assert!(d.take_outgoing().is_empty(), "nothing is closed yet");
+        let screen = d.draw(100, 24);
+        assert!(screen.contains("close 1 shell?"), "{screen}");
+        d.on_key(key('y'));
+        assert_eq!(d.answer(Ok(ReplyBody::Done)), Request::Close { pane: 1 });
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn holding_alt_w_closes_nothing() {
+        let mut d = deck_with(&[1, 2]);
+        for _ in 0..20 {
+            d.on_key(alt_key('w'));
+            d.draw(100, 24);
+        }
+        assert!(d.take_outgoing().is_empty());
+        d.on_key(key('y'));
+        assert_eq!(
+            d.answer(Ok(ReplyBody::Done)),
+            Request::Close { pane: 1 },
+            "it still asks"
+        );
+    }
+
+    #[test]
+    fn any_other_key_than_y_keeps_the_pane() {
+        for other in [
+            key('n'),
+            key(' '),
+            alt_key('y'),
+            ctrl('y'),
+            KeyEvent::from(KeyCode::Enter),
+        ] {
+            let mut d = deck_with(&[1]);
+            d.on_key(alt_key('w'));
+            d.draw(100, 24);
+            d.on_key(other);
+            assert_eq!(d.mode, Mode::Normal, "{other:?}");
+            d.on_key(key('y'));
+            let sent = d.take_outgoing();
+            assert!(
+                matches!(sent.as_slice(), [ClientMsg::Key { pane: 1, .. }]),
+                "the question is gone, and only the `y` after it is typed: {other:?} {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_yes_typed_before_the_question_is_on_the_screen_closes_nothing() {
+        let mut d = deck_with(&[1]);
+        d.on_key(alt_key('w'));
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty());
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_question_goes_with_its_pane_and_with_a_click() {
+        let mut d = deck_with(&[1, 2]);
+        d.on_key(alt_key('w'));
+        d.draw(100, 24);
+        d.list(&[2]);
+        assert_eq!(d.mode, Mode::Normal, "another client closed it");
+        d.list(&[2, 3]);
+        d.on_key(alt_key('w'));
+        d.draw(100, 24);
+        d.click(1);
+        assert_eq!(
+            d.mode,
+            Mode::Normal,
+            "what is typed now is for the pane that was clicked"
+        );
+    }
+
+    #[test]
+    fn alt_w_closes_an_exited_pane_at_once() {
+        let mut d = deck_with_an_exited_pane();
+        d.on_key(alt_key('w'));
+        assert!(matches!(d.request().1, Request::Close { .. }));
+    }
+
+    #[test]
+    fn an_alt_w_held_while_the_panes_change_is_dropped() {
+        let mut d = deck_with_an_exited_pane();
+        d.on_key(alt_key('w'));
+        let (id, _) = d.request();
+        for _ in 0..3 {
+            d.on_key(alt_key('w'));
+        }
+        types(&mut d, "a");
+        // The pane that takes its place has exited too: a repeat would close it at once.
+        let mut next = meta(2);
+        next.exited = true;
+        d.hears(DaemonMsg::Panes(vec![next]));
+        d.hears(DaemonMsg::Reply {
+            id,
+            result: Ok(ReplyBody::Done),
+        });
+        let sent = d.take_outgoing();
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Req { .. })),
+            "it was pressed on the other pane: {sent:?}"
+        );
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_prefix_and_then_a_chord_sends_the_chord_to_the_program() {
+        let mut d = deck_with(&[1, 2]);
+        let mut chords: Vec<KeyEvent> = "nwjhzrsq1".chars().map(alt_key).collect();
+        chords.extend([KeyCode::Up, KeyCode::Down].map(alt));
+        chords.push(KeyEvent::new(
+            KeyCode::Char('R'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        for chord in chords {
+            d.on_key(ctrl('b'));
+            assert_eq!(d.on_key(chord), Action::None, "{chord:?}");
+            let sent = d.take_outgoing();
+            assert!(
+                matches!(sent.as_slice(), [ClientMsg::Key { pane: 1, key }] if *key == chord.into()),
+                "{chord:?}: {sent:?}"
+            );
+            assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 0), "{chord:?}");
+        }
+    }
+
+    #[test]
+    fn a_chord_for_the_program_waits_for_its_pane() {
+        let mut d = deck_with(&[1]);
+        d.open_pane(Kind::Shell, Path::new("/tmp"), None, true).unwrap();
+        let (id, _) = d.request();
+        for chord in [alt_key('q'), alt_key('w')] {
+            d.on_key(ctrl('b'));
+            assert_eq!(
+                d.on_key(chord),
+                Action::None,
+                "{chord:?} is for the program, not the deck"
+            );
+        }
+        d.list(&[1, 2]);
+        d.hears(DaemonMsg::Reply {
+            id,
+            result: Ok(ReplyBody::Pane(2)),
+        });
+        let sent = d.take_outgoing();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientMsg::Key { pane: 2, key: q }, ClientMsg::Key { pane: 2, key: w }]
+                    if *q == alt_key('q').into() && *w == alt_key('w').into()
+            ),
+            "{sent:?}"
+        );
+        assert!(!d.pending_detach);
+    }
+
+    #[test]
+    fn the_chords_are_taken_while_scrolling_too() {
+        let mut d = deck_with(&[1, 2]);
+        d.mode = Mode::Scroll;
+        d.on_key(alt(KeyCode::Down));
+        assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 1));
+        let sent = d.take_outgoing();
+        assert!(
+            matches!(sent.as_slice(), [ClientMsg::Scroll { pane: 1, by: i32::MIN }]),
+            "the pane that was scrolled is back on its live screen: {sent:?}"
+        );
+        d.mode = Mode::Scroll;
+        assert_eq!(d.on_key(alt_key('q')), Action::Detach);
+    }
+
+    #[test]
+    fn a_click_on_the_jump_chip_of_the_alert_bar_jumps() {
+        let mut d = deck_with(&[1, 2]);
+        d.hears(needs_you(2));
+        d.flash("claude: needs a permission");
+        let screen = d.draw(100, 24);
+        let footer = screen.lines().last().unwrap().trim_matches('"');
+        let column = |needle: &str| footer[..footer.find(needle).unwrap()].chars().count() as u16;
+        for needle in ["Alt+J", "jump"] {
+            let chip = crate::ui::footer_key(&d, 100, column(needle));
+            assert_eq!(
+                chip.map(|k| (k.code, k.modifiers)),
+                Some((KeyCode::Char('j'), KeyModifiers::ALT))
+            );
+        }
+        assert_eq!(crate::ui::footer_key(&d, 100, column("permission")), None, "the text");
+        assert_eq!(crate::ui::footer_key(&d, 100, 99), None, "after the chip");
+        // A dialog takes the chord as text, so there is no chip to click.
+        d.mode = Mode::Rename { input: String::new() };
+        let screen = d.draw(100, 24);
+        assert!(!screen.lines().last().unwrap().contains("jump"), "{screen}");
+        assert_eq!(crate::ui::footer_key(&d, 100, column("Alt+J")), None);
     }
 
     #[test]
@@ -2178,10 +2443,6 @@ mod tests {
         d.mode = Mode::Rename { input: String::new() };
         assert_eq!(d.on_key(alt_key('q')), Action::None);
         assert!(matches!(d.mode, Mode::Rename { .. }));
-        // After the prefix they are the commands they always are.
-        d.mode = Mode::Prefix;
-        d.on_key(alt_key('n'));
-        assert_eq!(d.mode, Mode::NewKind);
     }
 
     #[test]

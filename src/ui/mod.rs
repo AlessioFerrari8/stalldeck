@@ -479,6 +479,10 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     {
         *listed = overlay::leftovers_listed(f.area(), left.len());
     }
+    // The question to close a pane is drawn by this frame: a `y` from now on answers it.
+    if let Mode::Close { seen, .. } = &mut deck.mode {
+        *seen = true;
+    }
     let tick = (now.timestamp_millis() / 100) as u64;
     let infos = infos(deck);
 
@@ -654,6 +658,7 @@ const HINTS_NEW_DIR: &[Hint] = &[
 const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
 const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
 const HINTS_ANY_KEY: &[Hint] = &[("any key", "close", 9)];
+const HINTS_CLOSE: &[Hint] = &[("y", "close it", 9), ("Esc", "keep it", 9)];
 const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9)];
 
 /// While a dialog is open it takes every key, so the footer names the dialog and lists its
@@ -669,6 +674,7 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
         Mode::Costs => (" COSTS ", HINTS_ANY_KEY),
         Mode::Inspect => (" INSPECT ", HINTS_ANY_KEY),
         Mode::Help => (" HELP ", HINTS_ANY_KEY),
+        Mode::Close { .. } => (" CLOSE ", HINTS_CLOSE),
         Mode::Leftovers {
             ending: Ending::Offered,
             ..
@@ -734,16 +740,12 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         f.render_widget(Paragraph::new(line).style(style), area);
         return;
     }
-    let in_command = matches!(deck.mode, Mode::Prefix | Mode::Scroll);
-    if let Some(text) = deck.current_flash().filter(|_| !in_command) {
+    if let Some((text, chip)) = alert_bar(deck, width) {
         let style = theme::label(t.warn);
-        let chip = (!deck.remote.waiting().is_empty()).then_some("Alt+J");
-        let chip_w = chip.map_or(0, |c| cells(c) + 2 + cells(" jump "));
-        let room = width.saturating_sub(chip_w + 4);
-        let mut spans = vec![Span::styled(format!(" ▲ {} ", clip(text, room)), style)];
-        if let Some(c) = chip {
-            spans.push(overlay::key(c));
-            spans.push(Span::styled(" jump ", style));
+        let mut spans = vec![Span::styled(text, style)];
+        if chip.is_some() {
+            spans.push(overlay::key(JUMP));
+            spans.push(Span::styled(JUMP_WORD, style));
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
         return;
@@ -769,6 +771,30 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     }
     spans.extend(hint_spans(&hints));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The chip of the alert bar and the word after it.
+const JUMP: &str = "Alt+J";
+const JUMP_WORD: &str = " jump ";
+
+/// Cells the chip and its word take: a chip has a space on either side.
+fn jump_width() -> usize {
+    cells(JUMP) + 2 + cells(JUMP_WORD)
+}
+
+/// The alert that has the footer of `width` cells, as it is written there, and the column where the chip to
+/// jump starts: there is one while some pane waits and the chord is taken, which a dialog does not do. None
+/// while no alert has the row: the keys of the prefix and scroll modes win over it.
+fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
+    if deck.lost.is_some() || matches!(deck.mode, Mode::Prefix | Mode::Scroll) {
+        return None;
+    }
+    let text = deck.current_flash()?;
+    let jumps = deck.mode == Mode::Normal && !deck.remote.waiting().is_empty();
+    let chip_w = if jumps { jump_width() } else { 0 };
+    let text = format!(" ▲ {} ", clip(text, width.saturating_sub(chip_w + 4)));
+    let chip = jumps.then(|| cells(&text));
+    Some((text, chip))
 }
 
 /// What the footer says first about the mode, and in which colour.
@@ -804,8 +830,13 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static H
 
 /// The chord that a left click at column `x` of a footer `width` cells wide stands for.
 pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
+    let x = usize::from(x);
+    if let Some((_, chip)) = alert_bar(deck, width.into()) {
+        let on_chip = chip.is_some_and(|at| (at..at + jump_width()).contains(&x));
+        return on_chip.then(|| clicked(JUMP, 0));
+    }
     let (label, hints) = chord_row(deck, width.into())?;
-    let (x, mut at) = (usize::from(x), label_width(label));
+    let mut at = label_width(label);
     for hint in hints {
         // Without the three spaces before the next.
         if (at..at + hint_width(hint) - 3).contains(&x) {

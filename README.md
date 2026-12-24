@@ -47,8 +47,11 @@ cargo install --path .
 The agents you want to run (`claude`, `gemini`, `codex`, `agy`, `opencode`) must be on your `PATH`. The welcome
 screen ticks the ones it found, and the new pane dialog greys out the others.
 
-A daemon that is already running stays the old program after an install: end it with
-`stalldeck kill-server` when its panes can go.
+**End a running daemon before you install or rebuild**: it stays the old program. Finish what the
+panes are doing, run `stalldeck kill-server`, install, and `stalldeck --last --resume` opens the
+panes again, as new programs. An update that changes the protocol between the two leaves the new
+`stalldeck` refused by the old daemon, `ls`, `attach` and `kill-server` included: then only the old
+binary, or `kill <pid>` with the pid the refusal names, can end it, and its panes with it.
 
 ## First minute
 
@@ -80,7 +83,7 @@ The common commands are one chord:
 | `Alt+↑` `Alt+↓` | previous / next pane |
 | `Alt+1`-`9` | focus that pane (many terminals keep these for their own tabs) |
 | `Alt+J` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones |
-| `Alt+W` | close the focused pane (ends its program) |
+| `Alt+W` | close the focused pane. While its program runs it asks first: `y` ends it, any other key keeps it |
 | `Alt+Z` | one pane ↔ all panes tiled |
 | `Alt+R` | restart an exited pane: same slot, kind and directory |
 | `Alt+Shift+R` | the same, resuming the agent's last session |
@@ -89,13 +92,14 @@ The common commands are one chord:
 | `Alt+Q` | detach: leave the deck, every pane goes on running |
 
 Everything else you type goes to the focused pane, every other Alt chord included. The chords are
-not taken while a dialog is open.
+not taken while a dialog is open. For a program that uses one of them itself (nano's `Alt+W`, an
+agent's `Alt+↑`), press the prefix and then the chord: the program gets it.
 
 `Ctrl-]`, the **prefix**, still works: press it, then one key. The commands without a chord need it.
 
 | Key after the prefix | Action |
 |---|---|
-| `n` / `c`, `1`-`9`, `x`, `z`, `r`, `R`, `s`, `?`, `q` / `d` | as the chords above (`x` closes, `?` is the help) |
+| `n` / `c`, `1`-`9`, `x`, `z`, `r`, `R`, `s`, `?`, `q` / `d` | as the chords above (`x` closes without asking, `?` is the help) |
 | `Space` / `a` | focus the pane that waits |
 | `Tab` `→` `↓` `l` `j` | next pane |
 | `⇧Tab` `←` `↑` `h` `k` | previous pane |
@@ -108,6 +112,7 @@ not taken while a dialog is open.
 | `i` | inspect the focused pane: session, tokens by kind, tools, files written, recent events |
 | `K` | list the programs a daemon that died left running; `y` ends them |
 | `Ctrl-]` again | send `Ctrl-]` itself to the program |
+| any of the chords above | send that chord to the program |
 
 A click on a tab, a pane or a card focuses it; a click on a chord in the footer does it; the
 wheel scrolls the history of the pane under the pointer.
@@ -117,7 +122,7 @@ wheel scrolls the history of the pane under the pointer.
 | What happens | The programs in the panes |
 |---|---|
 | `Alt+Q`, or the terminal window closes | go on. The next `stalldeck` shows their screens and history, the alert log (with what was raised meanwhile) and the costs |
-| `Alt+W` | that pane's program is hung up, and killed if it is still there 2 s later |
+| `Alt+W` then `y`, or `Ctrl-]` `x` | that pane's program is hung up, and killed if it is still there 2 s later |
 | `stalldeck kill-server`, or `SIGTERM` to the daemon | the same, for every pane |
 | the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. A pane's program that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it. `stalldeck --last --resume` opens the panes again |
 | reboot | everything ends; `stalldeck --last` opens new programs in the same directories |
@@ -169,7 +174,8 @@ stalldeck -l work shell:~/logs      # the layout, plus one more pane
 `-l` and `--last` are refused while the daemon has panes. Without `--resume` every agent starts
 a new session; with it, `claude --resume <id>`, `codex resume <id>` or
 `gemini --resume latest`; `agy` and `opencode` have no id to keep, so `Alt+Shift+R` on their pane runs
-`--continue` and `-l` starts them fresh. A pane whose directory is gone is skipped with an entry in the alert
+`--continue` and `-l` starts them fresh. `--continue` takes up the conversation the program used
+last, which with two such panes can be the other one's. A pane whose directory is gone is skipped with an entry in the alert
 log, **and `last` is then written without it**, session id included; a layout saved with `w`
 is not rewritten. For the same reason `Alt+R` is refused when the pane's directory no
 longer exists.
@@ -286,6 +292,9 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 
 ## Limits, honestly
 
+- **`Esc` and a key typed at once can be read as a chord.** A terminal sends `Alt+J` as `Esc` and `j`,
+  so over ssh, or in a tmux with a long `escape-time`, `Esc` then `j` in vim may run the deck's
+  command. In tmux, `set -sg escape-time 10` helps.
 - **Selecting text needs Shift.** The deck captures the mouse, so hold Shift to select with
   your terminal's own selection.
 - **Cost is API-equivalent.** It is what the tokens would cost at API list prices; on a
