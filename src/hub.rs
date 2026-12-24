@@ -1008,7 +1008,7 @@ impl Hub {
         self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let scan = |pane: &Pane| {
-            let agent = LimitAgent::of(pane.kind).filter(|_| !pane.exited())?;
+            let agent = LimitAgent::of(pane.kind).filter(|&a| banner::reads(a) && !pane.exited())?;
             let rev = pane.rev();
             let waits = |&(last, at): &(u64, Instant)| last == rev || now.saturating_duration_since(at) < SCAN_EVERY;
             if self.scans.get(&pane.id).is_some_and(waits) {
@@ -1067,7 +1067,7 @@ impl Hub {
     /// changed too soon after its last scan, or was busy when its turn came. `now` means at once, and
     /// `None` not before some screen changes.
     pub fn scan_due(&self, now: Instant) -> Option<Instant> {
-        let scanned = |p: &&Pane| LimitAgent::of(p.kind).is_some() && !p.exited();
+        let scanned = |p: &&Pane| LimitAgent::of(p.kind).is_some_and(banner::reads) && !p.exited();
         let due = |p: &Pane| match self.scans.get(&p.id) {
             Some(&(rev, _)) if rev == p.rev() => None,
             Some(&(_, at)) => Some(at + SCAN_EVERY),
@@ -3331,6 +3331,27 @@ mod tests {
         scanned(&mut h, t0 + Duration::from_secs(4), after(2));
         assert_eq!(used(&h), [(40.0, after(2))]);
         h.scan_screens(t0 + Duration::from_secs(6), after(33), rome());
+        assert!(h.screen.is_empty(), "{:?}", h.screen);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_passed_time_of_opencodes_is_not_tomorrows_when_the_day_changes() {
+        let mut h = hub();
+        let script = "printf \"   You've used today's free messages. They reset at 3:00 PM.\\n   \\
+                      Upgrade to OpenCode Go\\n\"; read x; echo more; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Opencode, script) else {
+            return;
+        };
+        shows(&h, i, "Upgrade");
+        let t0 = Instant::now();
+        // 16:00 in Rome: it has passed.
+        scanned(&mut h, t0, at("2026-12-10T15:00:00Z"));
+        assert!(h.screen.is_empty(), "{:?}", h.screen);
+        h.panes[i].write(b"\r");
+        shows(&h, i, "more");
+        // 10:00 the next morning, the same words still on the screen.
+        scanned(&mut h, t0 + Duration::from_secs(2), at("2026-12-11T09:00:00Z"));
         assert!(h.screen.is_empty(), "{:?}", h.screen);
         stop(&mut h);
     }

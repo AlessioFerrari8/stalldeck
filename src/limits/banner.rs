@@ -3,7 +3,7 @@
 
 use super::LimitAgent;
 use super::snapshot::{Reading, Source, Window};
-use chrono::{DateTime, Days, FixedOffset, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use unicode_width::UnicodeWidthStr;
 
 /// Claude's hit line: `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`.
@@ -16,6 +16,11 @@ const CODEX_AT: &str = "try again at ";
 /// Gemini's dialog, whose time follows `Access resets at`.
 const GEMINI_HIT: &str = "Usage limit reached for ";
 const GEMINI_AT: &str = "Access resets at ";
+/// opencode's message at its free limit, as its session draws it (spec §6.5.16): the hit, the time,
+/// and the line under them.
+const OPENCODE_HIT: &str = "You've used today's free messages.";
+const OPENCODE_AT: &str = "They reset at ";
+const OPENCODE_NEXT: &str = "Upgrade to OpenCode Go";
 /// The header of the quota in Gemini's footer, and two of the others by which a row is known for the
 /// footer's.
 const QUOTA: &str = "quota";
@@ -33,13 +38,20 @@ fn openings(agent: LimitAgent) -> &'static [&'static str] {
         LimitAgent::Claude => &[CLAUDE_HIT, CLAUDE_NEAR],
         LimitAgent::Codex => &[CODEX_HIT],
         LimitAgent::Gemini => &[GEMINI_HIT],
-        LimitAgent::Agy | LimitAgent::Opencode => &[],
+        LimitAgent::Opencode => &[OPENCODE_HIT],
+        LimitAgent::Agy => &[],
     }
+}
+
+/// Whether anything is read off the screen of `agent`'s panes.
+pub fn reads(agent: LimitAgent) -> bool {
+    !openings(agent).is_empty()
 }
 
 /// The readings in a pane's text: at most one per window, from its last occurrence. A figure
 /// read off the screen is source `Screen`, observed `now`; a time without a zone is in `local`.
-/// Gemini's daily quota has no reset time.
+/// Gemini's daily quota has no reset time. A time of opencode's that has passed today is returned
+/// too, for who remembers what was read: the same words are not tomorrow's time.
 pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffset) -> Vec<Reading> {
     // Every unquoted occurrence, in order: `Some(phrase)` opens a message, `None` is a reset.
     let mut marks: Vec<(usize, Option<&str>)> = openings(agent)
@@ -64,13 +76,17 @@ pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffse
         let found = match phrase {
             CLAUDE_HIT | CLAUDE_NEAR => claude(&message, now),
             CODEX_HIT => quota(&message, CODEX_AT, false, now, local).map(|t| (Window::Quota, 100.0, t)),
+            // Its own message begins its row: behind a border are the user's words or a tool's.
+            OPENCODE_HIT => opencode(&message, now, local)
+                .filter(|_| begins_row(text, at))
+                .map(|t| (Window::Quota, 100.0, t)),
             _ => quota(&message, GEMINI_AT, true, now, local).map(|t| (Window::Quota, 100.0, t)),
         };
         let Some((window, used_pct, reset)) = found else {
             continue;
         };
         // A reset in the past (a dated one rolled into next year) or too far ahead is a mis-read.
-        if reset <= now || reset - now > window.max_ahead() {
+        if (reset <= now && phrase != OPENCODE_HIT) || reset - now > window.max_ahead() {
             continue;
         }
         if let Some(reading) = Reading::new(agent, window, used_pct, Some(reset), Source::Screen, now) {
@@ -180,6 +196,59 @@ fn collapse(rows: &str) -> String {
     rows.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether only blanks come before `at` on its row.
+fn begins_row(text: &str, at: usize) -> bool {
+    let before = text[..at].trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+    before.is_empty() || before.ends_with('\n')
+}
+
+/// The instant opencode's message names. A time alone is today's, passed or not; one on another day
+/// comes with its date, written as the machine's locale writes it.
+fn opencode(message: &str, now: DateTime<Utc>, local: FixedOffset) -> Option<DateTime<Utc>> {
+    let after = message.strip_prefix(OPENCODE_HIT)?.trim_start();
+    let after = after.strip_prefix(OPENCODE_AT)?;
+    let (time, rest) = clock(after).or_else(|| clock_24(after))?;
+    let (dated, rest) = match rest.strip_prefix(" · ") {
+        Some(rest) => {
+            let other = |c: char| !(c.is_ascii_digit() || ['/', '.', '-'].contains(&c));
+            let end = rest.find(other).unwrap_or(rest.len());
+            (Some(dates(rest[..end].strip_suffix('.')?)), &rest[end..])
+        }
+        None => (None, rest.strip_prefix('.')?),
+    };
+    if !rest.trim_start().starts_with(OPENCODE_NEXT) {
+        return None;
+    }
+    let on = |date: NaiveDate| {
+        let at = local.from_local_datetime(&date.and_time(time)).single()?;
+        Some(at.with_timezone(&Utc))
+    };
+    match dated {
+        None => on(now.with_timezone(&local).date_naive()),
+        // Day and month change places from one locale to another: the two readings are weeks apart,
+        // so at most one is within a limit's reach.
+        Some(dates) => {
+            let ahead = |&at: &DateTime<Utc>| at > now && at - now <= Window::Quota.max_ahead();
+            dates.into_iter().flatten().filter_map(on).find(ahead)
+        }
+    }
+}
+
+/// The days that `12/11/2026`, `11.12.2026` or `2026-12-11` can mean.
+fn dates(text: &str) -> [Option<NaiveDate>; 2] {
+    let parts: Vec<&str> = text.split(['/', '.', '-']).collect();
+    let [a, b, c] = parts[..] else { return [None; 2] };
+    let date = |year: &str, month: &str, day: &str| {
+        let year = year.parse().ok().filter(|_| year.len() == 4)?;
+        NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
+    };
+    if a.len() == 4 {
+        [date(a, b, c), None]
+    } else {
+        [date(c, a, b), date(c, b, a)]
+    }
+}
+
 /// Claude's hit line or near-limit banner: its window, its use and its reset. The time is read
 /// by stalltop's `parse_limit`, given a hit line rebuilt from the message's own words.
 #[cfg(stalltop)]
@@ -236,8 +305,8 @@ fn quota(message: &str, marker: &str, zone: bool, now: DateTime<Utc>, local: Fix
     next_local(time, now, local)
 }
 
-/// `h:mm AM` / `h:mm PM` (either case, the space optional) at the start of `s`, and what follows.
-fn clock(s: &str) -> Option<(NaiveTime, &str)> {
+/// The `h:mm` at the start of `s`, and what follows.
+fn hour_minute(s: &str) -> Option<(u32, u32, &str)> {
     let (hour, rest) = s.split_once(':')?;
     if hour.is_empty() || hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -246,7 +315,19 @@ fn clock(s: &str) -> Option<(NaiveTime, &str)> {
     if !minute.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let rest = rest[2..].strip_prefix(' ').unwrap_or(&rest[2..]);
+    Some((hour.parse().ok()?, minute.parse().ok()?, &rest[2..]))
+}
+
+/// `h:mm` on a 24-hour clock at the start of `s`, and what follows.
+fn clock_24(s: &str) -> Option<(NaiveTime, &str)> {
+    let (hour, minute, rest) = hour_minute(s)?;
+    Some((NaiveTime::from_hms_opt(hour, minute, 0)?, rest))
+}
+
+/// `h:mm AM` / `h:mm PM` (either case, the space optional) at the start of `s`, and what follows.
+fn clock(s: &str) -> Option<(NaiveTime, &str)> {
+    let (hour, minute, rest) = hour_minute(s)?;
+    let rest = rest.strip_prefix(' ').unwrap_or(rest);
     let meridiem = rest.get(..2)?;
     let pm = if meridiem.eq_ignore_ascii_case("am") {
         false
@@ -259,11 +340,10 @@ fn clock(s: &str) -> Option<(NaiveTime, &str)> {
     if rest.starts_with(|c: char| c.is_alphanumeric()) {
         return None;
     }
-    let hour: u32 = hour.parse().ok()?;
     if !(1..=12).contains(&hour) {
         return None;
     }
-    let time = NaiveTime::from_hms_opt(hour % 12 + if pm { 12 } else { 0 }, minute.parse().ok()?, 0)?;
+    let time = NaiveTime::from_hms_opt(hour % 12 + if pm { 12 } else { 0 }, minute, 0)?;
     Some((time, rest))
 }
 
@@ -596,6 +676,92 @@ mod tests {
         let readings = scan(LimitAgent::Gemini, &text, utc("2026-12-10T10:00:00Z"), local());
         let windows: Vec<_> = readings.iter().map(|r| r.window).collect();
         assert_eq!(windows, [Window::Quota, Window::Daily]);
+    }
+
+    /// opencode 2.5.0's message as its session draws it, indented, with `when` as the time.
+    fn opencode(when: &str) -> String {
+        format!(
+            "   You've used today's free messages. They reset at {when}.
+   Upgrade to OpenCode Go → /connect · Switch model → /models"
+        )
+    }
+
+    fn resets(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let readings = scan(LimitAgent::Opencode, text, now, local());
+        assert!(readings.len() <= 1, "{readings:?}");
+        let r = readings.first()?;
+        assert_eq!((r.window, r.used_pct, r.source), (Window::Quota, 100.0, Source::Screen));
+        r.resets_at
+    }
+
+    #[test]
+    fn opencodes_free_limit_is_read_on_either_clock() {
+        let evening = Some(utc("2026-12-10T20:44:00Z"));
+        // The narrow space is what `toLocaleTimeString` puts before PM.
+        for when in ["9:44 PM", "9:44\u{202f}PM", "21:44"] {
+            assert_eq!(resets(&opencode(when), now()), evening, "{when}");
+        }
+        let narrow = "  You've used today's free messages. They
+  reset at 9:44 PM.
+  Upgrade to OpenCode Go → /connect ·";
+        assert_eq!(resets(narrow, now()), evening);
+    }
+
+    /// The time is told alone only when it is today's: one that has passed is not tomorrow's. It is
+    /// still handed on, so that it is not taken for a new one when the day has changed.
+    #[test]
+    fn a_time_of_opencodes_that_has_passed_today_stays_passed() {
+        let passed = resets(&opencode("3:00 PM"), now());
+        assert_eq!(passed, Some(utc("2026-12-10T14:00:00Z")));
+        assert_eq!(resets(&opencode("16:00"), now()), Some(now()));
+    }
+
+    #[test]
+    fn opencodes_reset_on_another_day_is_read_by_its_date() {
+        // 23:30 on the 10th in Rome.
+        let late = utc("2026-12-10T22:30:00Z");
+        let after_midnight = Some(utc("2026-12-10T23:40:00Z"));
+        for when in [
+            "12:40 AM · 12/11/2026",
+            "00:40 · 11/12/2026",
+            "00:40 · 11.12.2026",
+            "00:40 · 2026-12-11",
+        ] {
+            assert_eq!(resets(&opencode(when), late), after_midnight, "{when}");
+        }
+        // Neither reading of these is within a week ahead, or it cannot be read.
+        for when in [
+            "00:40 · 3/4/2027",
+            "00:40 · 12/9/2026",
+            "00:40 · 11/12",
+            "00:40 · Dec 11, 2026",
+            "00:40 · 13/13/2026",
+        ] {
+            assert_eq!(resets(&opencode(when), late), None, "{when}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_opencodes_message_is_not_read() {
+        let text = opencode("9:44 PM");
+        let looks = [
+            // The user's own words, behind the border opencode draws them with.
+            text.replace("   You", " ┃ You"),
+            text.replace("   You", "   It says You"),
+            text.replace("   You", "   \"You"),
+            text.replace("   You", " > You"),
+            // Without the line that follows it.
+            text.replace("Upgrade to OpenCode Go", "Something else"),
+            text.replace("They reset at", "Resets at"),
+            text.replace("free messages. They", "free messages. Then they"),
+            opencode("9:44 p.m"),
+            opencode("25:00"),
+            opencode("soon"),
+        ];
+        for look in looks {
+            assert_eq!(resets(&look, now()), None, "{look}");
+        }
+        assert!(scan(LimitAgent::Claude, &text, now(), local()).is_empty());
     }
 
     #[test]

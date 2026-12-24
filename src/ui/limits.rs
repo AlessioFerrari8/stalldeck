@@ -117,6 +117,11 @@ impl Ctx<'_> {
             let at = reset_label(at, self.now, self.zone);
             lines.push(with(short.clone(), format!(" · resets {at}")));
             lines.push(with(short.clone(), format!(" · {at}")));
+            // Of a limit that was hit, when it ends says more than the words for it.
+            if label.is_empty() {
+                let style = self.figure(&most).style;
+                lines.push(with(vec![Span::styled("limit", style)], format!(" · {at}")));
+            }
         }
         lines.push(short);
         lines
@@ -281,7 +286,12 @@ mod tests {
         let mut hit = claude(12.0, 3.0);
         hit.quota = shown(100.0, TimeDelta::minutes(127));
         assert_eq!(texts(vec![hit], 2, 29), ["claude  at its limit · 2h07m"]);
-        assert_eq!(texts(vec![hit], 2, 23), ["claude  at its limit"]);
+        assert_eq!(texts(vec![hit], 2, 23), ["claude  limit · 2h07m"]);
+        assert_eq!(texts(vec![hit], 2, 20), ["claude  at its limit"]);
+        // The longest name leaves the least room, and when it ends is still said.
+        hit.agent = LimitAgent::Opencode;
+        assert_eq!(texts(vec![hit], 2, 29), ["opencode  limit · 2h07m"]);
+        assert_eq!(texts(vec![hit], 2, 23), ["opencode  limit · 2h07m"]);
     }
 
     #[test]
