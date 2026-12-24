@@ -251,7 +251,8 @@ heartbeat and a hung agent would stay "working" for good. While a pane reports, 
 **Notifications** (`src/notices.rs`): `OSC 9` (not ConEmu's numbered commands, progress among them), `OSC 777 ;
 notify` and kitty's `OSC 99`, whose pieces are put together. The question `OSC 99 ; p=?` is **not** answered:
 opencode asks it, and a program that hears an answer sends notifications besides its status, so that each question
-of an agent would be told twice.
+of an agent would be told twice. For the same reason a notification of a pane that reports, arriving within two
+seconds of a "needs you" or "finished" alert of that pane, is logged without bell or desktop notification.
 
 **Finished.** A pane is marked when its agent goes from working to done while nobody looks at it, by a reported
 state or else by the session's files where they record it (Claude's status file, the turns of Codex's log). Never by

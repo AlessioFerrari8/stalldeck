@@ -11,6 +11,8 @@ const BURST: u8 = 3;
 const REFILL: Duration = Duration::from_secs(10);
 /// How often a program can set the clipboard.
 const COPY_EVERY: Duration = Duration::from_secs(1);
+/// How close to an alert for what a program reports a notification of its own is taken to be about the same.
+const SAME_WITHIN: Duration = Duration::from_secs(2);
 
 /// The rate at which what a program prints may become alerts.
 #[derive(Debug)]
@@ -109,6 +111,8 @@ pub struct Watch {
     owed: bool,
     notes: Budget,
     finishes: Budget,
+    /// When an alert for what its program reports was last raised.
+    raised: Option<Instant>,
     /// When a request for the clipboard last went through.
     copied: Option<Instant>,
     /// Requests that did not, since that was last told, and when it was.
@@ -120,6 +124,14 @@ impl Watch {
     /// Takes a change of what the program says of itself. `looked` says whether somebody has the pane before
     /// them. Returns what to alert, when something is to be and may be.
     pub fn hear(&mut self, told: Option<Told>, looked: bool, now: Instant, utc: DateTime<Utc>) -> Option<Heard> {
+        let heard = self.change(told, looked, now, utc);
+        if heard.is_some() {
+            self.raised = Some(now);
+        }
+        heard
+    }
+
+    fn change(&mut self, told: Option<Told>, looked: bool, now: Instant, utc: DateTime<Utc>) -> Option<Heard> {
         let blocked = |told: &Option<Told>| told.as_ref().filter(|t| t.state == State::Blocked).cloned();
         let (before, asked) = (blocked(&self.told), blocked(&told));
         if self.source.take().is_some() {
@@ -151,12 +163,12 @@ impl Watch {
     /// The question it asks now, when that could not be raised as it came and can be at `now`: whoever has
     /// left by then has no other way to learn that the agent waits.
     pub fn owed_question(&mut self, now: Instant) -> Option<Heard> {
-        let asked = self.told.as_ref().filter(|_| self.owed)?;
+        let asked = self.told.clone().filter(|_| self.owed)?;
         if !self.asks.take(now) {
             return None;
         }
-        self.owed = false;
-        Some(question(asked.clone()))
+        (self.owed, self.raised) = (false, Some(now));
+        Some(question(asked))
     }
 
     /// When [`Watch::owed_question`] has something to give, for who does not look all the time.
@@ -254,6 +266,15 @@ impl Watch {
         }
         self.told_dropped = Some(now);
         Some(std::mem::take(&mut self.dropped))
+    }
+
+    /// Whether a notification of the program at `now` is of what it has just reported, and was told with that:
+    /// one that reports can be set to notify as well.
+    pub fn told_already(&self, now: Instant) -> bool {
+        self.reports()
+            && self
+                .raised
+                .is_some_and(|at| now.saturating_duration_since(at) < SAME_WITHIN)
     }
 
     /// Whether a notification of the program may be an alert, which it then is taken as.

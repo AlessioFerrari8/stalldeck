@@ -1028,6 +1028,8 @@ impl Hub {
         self.watches.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let (mut changed, mut reporting_changed) = (false, false);
         let mut alerts = Vec::new();
+        // Notifications that only go to the log: what they say has been told.
+        let mut echoes = Vec::new();
         let mut dropped = Vec::new();
         for (i, pane) in self.panes.iter().enumerate() {
             let news = pane.take_news();
@@ -1068,10 +1070,17 @@ impl Hub {
                     (false, true) => (who.clone(), note.title),
                     (true, _) => (who.clone(), note.body),
                 };
-                alerts.push((pane.id, LogLevel::Info, title, body));
+                match watch.told_already(now) {
+                    true => echoes.push((pane.id, title, body)),
+                    false => alerts.push((pane.id, LogLevel::Info, title, body)),
+                }
             }
             // After what is new: a later question, or an answer, takes the place of one that is owed.
             alerts.extend(owed_alert(&mut self.watches, i, pane, now));
+        }
+        // Before the alerts, so that the footer is left with the one that rings.
+        for (pane, title, body) in echoes {
+            self.alert(Some(pane), LogLevel::Info, title, body);
         }
         for (pane, level, title, body) in alerts {
             self.announce(pane, level, title, body);
@@ -3600,6 +3609,34 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(h.reports(), [], "it says nothing of what it does");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_program_that_reports_and_notifies_of_the_same_is_told_once() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=blocked:kind=permission\\007\\033]9;Approval requested\\007'; \
+                      echo over; read x; printf '\\033]9;later\\007'; echo two; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        shows(&h, i, "over");
+        let t0 = Instant::now();
+        h.hear_programs(t0, Utc::now());
+        let bodies: Vec<&str> = h.log.iter().map(|e| e.body.as_str()).collect();
+        assert_eq!(bodies, ["Approval requested", "permission"], "both are in the log");
+        let loud = |h: &mut Hub| {
+            let events = h.take_events();
+            let bells = events.iter().filter(|&e| *e == HubEvent::Bell).count();
+            let notified = events.iter().filter(|e| matches!(e, HubEvent::Notify { .. })).count();
+            (bells, notified)
+        };
+        assert_eq!(loud(&mut h), (1, 1), "one bell and one notification");
+        // One that comes later is of something else.
+        h.panes[i].write(b"\r");
+        shows(&h, i, "two");
+        h.hear_programs(t0 + Duration::from_secs(5), Utc::now());
+        assert_eq!(loud(&mut h), (1, 1));
         stop(&mut h);
     }
 
