@@ -15,5 +15,6 @@ All notable changes to this project are written down here. The format follows
 - `stalldeck-app`, a lightweight Wayland window with the same deck, and a launcher for the desktop.
 - One-chord commands (`Alt+N`, `Alt+W`, `Alt+Z` and friends), a clickable footer, and a `Ctrl-]`
   prefix as a fallback.
-- Layouts, restart and resume, scrollback, search and a command palette.
+- Layouts, restart and resume, scrollback and a log of alerts.
+- The empty deck offers to reopen the panes of last time.
 - Desktop notifications when an agent needs you or a rate limit is near.
