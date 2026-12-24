@@ -1,265 +1,369 @@
 # Architecture
 
-stalldeck is one Rust binary on top of a small library crate. Every pane is a program
-(Claude Code, Gemini CLI, Codex CLI or a shell) running on a pseudo-terminal of its own.
-The deck emulates each pane's screen and draws it next to a card with live numbers. Once a
-second a background thread asks stalltop which agent sessions exist, decides which pane each
-one belongs to, and hands the result to the UI.
+stalldeck is one Rust binary on top of a small library crate. A **daemon** owns the panes:
+every program (Claude Code, Gemini CLI, Codex CLI or a shell) runs on a pseudo-terminal of its
+own, and the daemon emulates its screen. A **client** is what you see: it attaches over a local
+socket, draws the panes next to a card with live numbers and sends what you type. Closing the
+client leaves the daemon and the programs as they are.
 
 ```
-                        ┌───────────────────────────────────────────────────────┐
-                        │ main thread                                           │
-  keys, paste, mouse ──►│ Deck ──► ui::render ──► terminal                      │
-                        └─────▲───────────────────┬───────────────────▲─────────┘
-                      Update  │           bytes   │                   │ screen
-                     (channel)│           (queue) │                   │ (mutex)
-      ┌───────────────────────┴─────────┐  ┌──────▼─────────┐  ┌──────┴─────────┐
-      │ stats thread                    │  │ writer thread  │  │ reader thread  │
-      │ collect · link · alerts · limits│  │                │  │                │
-      └─────────────────────────────────┘  └──────┬─────────┘  └──────▲─────────┘
-                                                  │                   │
-                                                  │                   │
-                                           ┌──────▼───────────────────┴─────────┐
-                                           │ PTY  ⇄  the program                │
-                                           └────────────────────────────────────┘
-                                           a writer, a reader and a PTY per pane
+ terminal A ── stalldeck (client) ──┐                        ┌── PTY ⇄ claude
+ terminal B ── stalldeck (client) ──┼── Unix socket ── stalldeck __daemon ── PTY ⇄ gemini
+                                    │                        │  stats thread (stalltop)
+                     (detached:     │                        └── PTY ⇄ shell
+                      nothing here) ┘
 ```
 
-The stats thread also reads the panes it has to match (`PaneKey`s) from a shared `Vec` that
-the main thread keeps current, and reads transcripts and `/proc` through stalltop. Besides
-what the arrows show, the threads share a `dirty` flag, which tells the main loop to redraw,
-and each pane's `exited` flag.
+The design and the reasons behind it are in
+[the v3 design](superpowers/specs/2026-12-11-stalldeck-v3-design.md); "spec §" below means a
+section of it. This file says what the code does.
+
+## Processes
+
+| Process | Started by | What it is |
+|---|---|---|
+| `stalldeck` | the user | a client. Starts a daemon when there is none, then attaches |
+| `stalldeck attach` | the user | a client that starts nothing |
+| `stalldeck ls`, `kill-server` | the user | clients without a deck (`ctl.rs`): they ask one thing and leave. They start nothing |
+| `stalldeck __daemon` | a client | the daemon. It has no terminal; stdin, stdout and stderr are on the null device, and it writes `daemon.log` in the state directory |
+| `stalldeck __statusline` | Claude Code | the limits tap (see [Limits](#limits)) |
+
+The daemon holds everything that has to outlive a terminal: the panes, the stats thread, the
+limits collector, the ledger, the alert log, the context levels and the files it keeps. A client
+holds what belongs to one terminal: theme, colour depth, prefix, focus, grid, zoom, sidebar,
+mode, dialogs, the flash line and a copy of what the daemon last sent. The start-up options of
+the daemon (`--home`, `--interval`, `--history`, `--no-notify`, `--socket`) come on its own
+command line from the client that starts it; a later client only compares them with the
+daemon's `Options` message and says which of its own were ignored.
 
 ## Modules
 
-| File | Job | Pure? |
-|---|---|---|
-| `keys.rs` | a crossterm `KeyEvent` → the bytes a terminal sends; paste wrapping | yes |
-| `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, flushes synchronized updates, builds `Frame`s | yes |
-| `frame.rs` | `Frame`: a screen as rows of styled runs, free of any emulator type | yes |
-| `pty.rs` | `Kind` and `Pane`: a program on a PTY, its `Emulator`, a reader and a writer thread, resize, kill | processes, threads |
-| `link.rs` | which session belongs to which pane | yes (reads a `ProcessTable`) |
-| `context.rs` | context windows, the fraction in use, the warning level with its hysteresis | yes |
-| `stats.rs` | the polling thread around stalltop; produces `Update`s, finds the pane of each alert | thread (`pane_for` is pure) |
-| `layout.rs` | saved layouts: `Layout` and `SavedPane` (serde), where they live, name check, atomic save, load | files only |
-| `app.rs` | `Deck`: panes, focus, layout flags, modes, command keys, restart, the cost ledger, the alert log, context warnings, the snapshot for a layout, folder completion | state, spawns panes |
-| `ui/theme.rs` | `Theme` and the palettes, colour depth, gauge, sparkline, bars, status marks, tool glyphs | yes (one `OnceLock`) |
-| `ui/mod.rs` | layout (`Frames`), card heights, tiling, header, footer, `Info` | draws |
-| `ui/sidebar.rs` | the cards | draws |
-| `ui/limits.rs` | the limits dock's lines, built by a pure function of the view, the clock, the zone, the width and a `Theme` | yes |
-| `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap` (the `__statusline` command and its state files), `launch` (the Claude launch arguments), `codex` (Codex's log), `banner` (messages on a screen), `collect` (the stats-thread collector) | `snapshot`, `banner`: yes |
-| `ui/pane.rs` | a `Frame` → a ratatui buffer, inside a titled border | draws |
-| `ui/overlay.rs` | new pane (with its completions and recent directories), rename, save layout, costs, alert log, inspector, help, the empty state; dimmed backdrop and shadow | draws |
-| `main.rs` | flags, signals, terminal setup, opening a layout, event loop, mouse, panic hook, `last.json` at exit | — |
-| `lib.rs` | module list, so that `tests/` can reach everything | — |
-
-`keys`, `link`, `context` and `ui/theme` interpret data and are pure functions with unit tests
-next to them. `link` knows nothing about drawing; the UI knows nothing about processes.
+| File | Job |
+|---|---|
+| `platform/` | the only code that names an operating system (see [Platforms](#platforms)) |
+| `model.rs` | stalldeck's own `Agent`, `Status`, session fields, pane metadata and formatting helpers, so that the deck names no stalltop type |
+| `runtime.rs` | where the socket is, the two lock files, and how a client reaches or starts a daemon |
+| `transport.rs` | the local endpoint: listen, accept, connect, who is on the other end, interrupt |
+| `proto/` | the messages: framing (`frame`), the first exchange (`handshake`), the rest, and the conversion to and from the model's types (`convert`) |
+| `hub.rs` | the daemon's state: panes, the last poll, ledger, alert log, context warnings, limit readings, layouts, what has to be written |
+| `daemon/` | the threads around the `Hub`: accept, one reader and one sender per client, the reaper, the keeper, the queues, requests, the process (`process`) and its log |
+| `claims.rs` | which client's size a pane has |
+| `client/` | `link` (two threads and a socket), `remote` (the client's copy of the daemon), `attach` |
+| `ctl.rs` | `ls` and `kill-server` |
+| `kept.rs` | `panes.json` and `last`, for the case that the daemon dies |
+| `pty.rs` | `Kind` and `Pane`: a program on a PTY, its emulator, reader and writer threads, resize |
+| `program.rs` | a pane's program from start to reaped: hang up, kill after 2 s, exit code |
+| `screen.rs` | an emulator as its reader and everybody else share it, with what is published beside it |
+| `wake.rs` | how a thread waits for something to change |
+| `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, builds `Frame`s |
+| `frame.rs` | a screen as rows of styled runs |
+| `keys.rs` | a key → the bytes a terminal sends; paste wrapping |
+| `link.rs` | which session belongs to which pane |
+| `context.rs` | context windows, the fraction in use, the warning level with its hysteresis |
+| `stats.rs` | the polling thread around stalltop (`StatsSource`), or nothing where there is no process data |
+| `layout.rs` | saved layouts: format, names, atomic save, load |
+| `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap`, `launch`, `codex`, `banner`, `collect` |
+| `app.rs` | `Deck`, the client's state machine: modes, keys, dialogs, requests, keys held while the panes change |
+| `ui/` | drawing: `mod` (layout, header, footer), `sidebar`, `pane`, `overlay`, `limits`, `theme` |
+| `main.rs` | flags, signals, terminal setup, the client's event loop, the mouse, the panic hook |
+| `palette.rs`, `usage/` | for later phases: a ranking of commands and a reader of token usage; nothing calls them yet |
 
 ## Threads and shared state
 
-| Thread | How many | Owns | Shares with the main thread |
-|---|---|---|---|
-| main | 1 | `Deck`, the terminal | — |
-| reader (`pane-<id>`) | 1 per pane | the read end of the PTY | the `Emulator` behind a mutex, the writer's queue (replies), the `exited` flag, `dirty` |
-| writer (`pane-<id>-input`) | 1 per pane | the write end of the PTY | an `mpsc` queue of byte chunks |
-| stats | 1 | stalltop's providers | the pane list (mutex), an `mpsc` channel of `Update`s, `dirty` |
+In the daemon:
 
-The emulator mutex is held only while the reader parses one chunk, while a pane is resized
-and while the main thread builds a `Frame`; the frame is drawn after the lock is released. The stats thread builds its providers itself, because they are
-not `Send`.
+| Thread | Does | Waits on |
+|---|---|---|
+| main | starts the daemon, carries out its end | the end |
+| `accept` | takes connections and checks whose they are | `accept` |
+| `client-N`, one per connection | the handshake, then carries out what the client sends | a read |
+| `client-N-out`, one per client | writes the client's queue, then the pictures of the panes it shows | its outbox, or the time a pane may be looked at again |
+| `reaper` | ends connections that were silent too long or have too much waiting; ends a daemon nobody came to | the next deadline |
+| `keeper` | takes the polls, scans the screens, works out the limits, notices a title or an exit; at most one round each 100 ms | the panes, or the next scan |
+| `stats` | polls the transcripts, links panes to sessions, raises alerts | its interval |
+| `signals` | ends the daemon on `SIGTERM` and `SIGINT` | the signals |
+| `log` | writes `daemon.log` | a channel |
+| `files`, `endings` | only while there is something to write, or a program to end | the disk; the next time to look |
+| `pane-N`, `pane-N-read`, `pane-N-input`, per pane | parse the output; read the PTY; write to the PTY | a channel; the PTY; a channel |
+
+In a client:
+
+| Thread | Does |
+|---|---|
+| main | `Deck`, the terminal, input, drawing |
+| `link-in` | reads and decodes messages into an inbox of 16, raises `dirty` |
+| `link-out` | writes what is queued; the queue has no limit |
+| `daemon-end` | only if this client started the daemon: reaps it if it ends first |
+
+**Hub locking.** The daemon's threads share one `Mutex<Hub>`. The order is the `Hub`, then a
+client's view, then a pane's emulator, then the short locks (what a screen publishes, a pane's
+sizes and watchers, an outbox, the reaper's).
+
+1. Every lock of the `Hub` goes through one helper that recovers a poisoned one. A panic while
+   serving a client ends that connection only.
+2. A pane's reader thread never takes the `Hub`.
+3. Nothing slow runs under it. A pane starts in three steps, of which only the first and the
+   last need the `Hub`: `Hub::prepare` (or `prepare_restart`, `prepare_saved`), `Launch::spawn`,
+   `Hub::insert`. A pane that goes is handed out, for its drop to end the program, and so is
+   what has to be written to disk.
+4. Whoever changes the `Hub` queues the messages for all clients before it lets the lock go
+   (`Shared::with_hub`), so that two threads cannot deliver the older picture last.
+5. Nobody who holds the `Hub` waits for a client's view or an emulator: a flooding program has
+   its emulator taken nearly all the time. What is needed of a screen without a wait (modes,
+   title, history size) is published beside it (`screen.rs`).
+
+## The protocol
+
+A message is `u32` big-endian length followed by its `postcard` encoding. Until `Welcome` has
+gone out a length over 64 KiB closes the connection; after it, over 16 MiB. A body is read in
+pieces, never allocated whole up front.
+
+The client sends `Hello { proto, minor, client, term }`; the daemon answers `Welcome { proto,
+minor, daemon, pid }`, `Refused { reason }` (another major; the reason names both versions and
+the daemon's pid) or `Leaving` (it is on its way out: start again).
+
+**Frozen.** `Hello`, the answer (`Welcome | Refused | Leaving`) and `TermCaps` never change, in
+any major: the daemon reads `proto` and `minor` on their own and answers `Refused` before it
+decodes the rest, so a client of another version gets a message and not a closed connection.
+postcard writes no field names, so within a major no field is added to, removed from or moved
+in any message; what is new is a new variant at the **end** of an enum, sent only to a peer
+whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
+
+| Client → daemon | |
+|---|---|
+| `View { panes: [(id, rows, cols)], ui }` | what this client shows and at which size; `ui` is focus, grid and sidebar |
+| `Scroll { pane, by }` | a step up or down in this client's view of the pane |
+| `Key`, `Paste` | input, encoded by the daemon with the pane's modes; the client's view goes back to the live screen |
+| `Broadcast` | for phase 7; the daemon ignores it |
+| `Resync { pane }` | send the next frame whole |
+| `Req { id, request }` | new pane, close, restart, rename, save layout, load layout, kill-server, leftovers, end leftovers |
+| `Detach` | goodbye |
+
+| Daemon → client | |
+|---|---|
+| `Options`, `Attached` | once, after `Welcome`: the start-up options; the view to start from, the alert log, whether there is process data, where layouts go |
+| `Panes`, `Stats`, `Limits`, `Bell` | whole state: a newer one replaces an unsent one |
+| `Frame` | the rows of a pane that changed, its cursor, size, history, this client's offset, and whether another client set its size |
+| `Alert`, `Reply` | queued in order; a client with more than 1,000 messages or 8 MiB waiting is disconnected |
+| `Clipboard` | for phase 3; nothing sends it yet |
+| `Bye { reason }` | the daemon is going away |
+
+**Frames.** For each client and each pane it shows, the daemon keeps a hash of every row it
+sent. When the pane changes, that client's sender builds the screen at that client's offset and
+sends the rows whose hash differs, at most 60 times a second per pane. A client that reads
+slowly skips frames; it never piles them up. A client that cannot use a frame (a `seq` out of
+line, another size than the picture it has, a row that does not fit) keeps its picture and sends
+`Resync`. A whole frame too large for the wire is tried again after a second.
+
+The scroll offset of a client is kept by the daemon alone: the wire carries a step, because a
+number worked out by the client would be about an older screen when it arrived. While output
+comes, the daemon adds the rows pushed into the history to an offset that is not zero, so the
+view stays on its text.
+
+**Several clients.** Each has its own focus, mode and offsets. A pane has one size: that of the
+client that last typed in it or attached showing it (`claims.rs`). Drawing a pane takes the size
+from nobody. A client that leaves hands the size to the one, of those showing the pane, that had
+it last or else came to show it last. The others draw the frame clipped or padded and their
+border says `size set by another client`. A program that has exited gets no input, so the client
+sends a jump to its last screen instead, and that claims the size.
+
+## Lifecycle
+
+### Autostart
+
+The order is fixed so that no client can remove a live socket (`runtime.rs`). Two files lie
+beside the socket, only ever locked, never read or written: `daemon.lock`, held by a client
+while it starts a daemon, and `daemon.pid`, held by the daemon as long as it lives. For a
+socket named other than `sock` they are `<name>.lock` and `<name>.pid`.
+
+1. The client prepares the directory (its own runtime directory must be private; a directory
+   named with `--socket` must be one where no other user can put a socket) and connects. "No
+   such file" and "refused" mean there is no daemon yet; anything else is an error.
+2. It takes `daemon.lock`, waiting at most 5 s.
+3. It connects again, since another starter may have won. If `daemon.pid` is held but nothing
+   listens, a daemon that is leaving gets 5 s to be gone; if the lock is still held the client
+   stops with `a daemon is running but its socket is gone` and starts nothing.
+4. It runs itself as `__daemon` with `setsid` and tries to connect every 25 ms, for at most 3 s.
+
+The daemon takes `daemon.pid` (waiting up to 5 s for a leaving one), and only then removes a
+left-over socket, and only if nothing answers there; then it listens. **A client removes
+nothing.** The socket is born `0600`; the peer's user id is checked before anything is read or
+sent, and another user is refused. Every program of the same user can connect: the endpoint
+authenticates a user, not a process (spec §4.2). That includes the programs in the panes.
+
+### Exit policy, detach, kill-server
+
+- The daemon exits when it has no pane and no client, once a first client has attached or 10 s
+  have passed since it started. A pane whose program has exited still counts.
+- `Ctrl-] q` or `d`, or the client's terminal going away, ends the client only.
+- `kill-server`, `SIGTERM` and `SIGINT` take one path: `Bye` to every client, `last` saved,
+  every pane's program hung up, the stats thread stopped, the threads joined, the programs
+  waited for (those still there 2 s after the hang-up are killed), `panes.json` written again,
+  the writes waited for. Nothing is waited for without a limit. `SIGHUP` is ignored.
+
+### Ending a pane's program
+
+What is ended is the pane's program and its **process group** (`platform::ProcessTree`): closing
+a running pane sends `SIGHUP` to the group and, from the `endings` thread, `SIGKILL` 2 s later if
+something of it is left; dropping a `Pane` kills at once. Once the program has been reaped its
+group gets no signal any more, since the system may have given the number to somebody else.
+
+What has left the group is not followed: a job that an interactive shell put in a group of its
+own, a `nohup`'d or `disown`ed one, a `setsid`, a server that went into the background. It gets
+whatever the shell passes on when it is hung up, and lives on otherwise, as when a terminal is
+closed. Nothing lists it.
+
+### A daemon that dies
+
+Its PTY masters close and the programs get `SIGHUP`. While it runs, the daemon keeps on disk
+(`kept.rs`) the `last` layout, rewritten when the panes change, and `panes.json`: the pid, start
+time and command (cut to 200 characters) of each program, with those still ending. The next
+daemon reads it and lists, in the alert log, the programs that still run with the same start
+time: they ignore hang-ups. `Ctrl-] K` shows them with what they run now; `y` ends the listed
+ones at once, and with each one its group when it leads it, as in its pane. The start time is
+checked again right before the signal, so a recycled pid is refused. Nothing is killed
+unasked.
+
+### Private state and environment
+
+The state directory is created `0700`; `daemon.log`, `panes.json`, `last`, layouts and the
+tap's files are written `0600` through `platform::write_private` or `create_private_file`
+(no symlink following, temporary file, rename). `daemon.log` records ids, kinds, error kinds and
+times, never a pane's bytes; the panic hook logs the thread and the place in the source, not the
+message, which can hold pane text.
+
+A pane inherits the daemon's environment, which is that of the client that started it. With
+every request that starts a program the client sends its folder and a short list of variables
+(`PATH`, `VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`,
+`DBUS_SESSION_BUS_ADDRESS`, `LANG`, `LC_*`); the daemon filters it again and applies it to those
+panes only. A variable of the list that the client did not send is unset. The program is looked
+up on the pane's `PATH`; `$SHELL` is the daemon's. `TERM=xterm-256color` and
+`COLORTERM=truecolor` are set for every pane, whatever the client's terminal can show: `--color`
+changes what the client draws of the deck, not what runs in the panes. Desktop notifications are
+sent by the daemon; the bell is rung by each client.
 
 ## A pane
 
-**Start.** `Pane::spawn_command` opens a PTY at `Deck::pane_size` (the inner size the
-last frame gave the first pane; before the first frame, an estimate from the terminal size),
-starts the program with `TERM=xterm-256color` and `COLORTERM=truecolor` in the chosen
-directory, and closes the parent's copy of the slave. Without that last step the pane would never see the
-program exit. The `Pane` is built before its threads, so a thread that fails to start drops
-it, and `Drop` kills the program.
+**Start.** `Launch::spawn` opens a PTY at the size the client asked for, starts the program in
+the chosen folder and closes the parent's copy of the slave (without that the pane would never
+see the program exit).
 
-**Output.** The reader thread waits on the PTY master with `poll(2)` (on a descriptor of its
-own, duplicated from the master, so a dropped pane never leaves it polling a reused number),
-reads 16 KiB chunks through the cloned reader, feeds them to the pane's `Emulator` and
-raises `dirty`. The emulator keeps `Deck::history` lines of scrollback, set from `--history`
-(5000 by default, 100 to 100000); every pane gets it from `Deck`, whether it is new, from a
-saved layout, restarted or resumed. A synchronized update (`CSI ?2026h` … `l`) is held
-by the parser until it ends or 150 ms pass, but that timeout is only checked when more bytes
-arrive; the poll therefore uses the update's deadline as its timeout and calls `flush_sync`
-when it passes, so a program that opens an update and goes quiet still reaches the screen.
-Without an update in progress the poll has no timeout. A signal that interrupts the poll or
-the read is retried; a hang-up or an error is read, and that read reports the end. When a
-read returns 0 bytes or an error (Linux reports `EIO` on the master once the program is gone)
-the thread flushes any update left open and marks the pane exited; the exit code is read
-later with `try_wait` (`ui::infos` asks while the pane is exited, and `Pane` keeps the code
-once the program has been reaped). A pane that has exited stays on screen, with its exit code in the
-border, until it is closed or restarted.
+**Output.** Two threads. `pane-N-read` only reads, in chunks of 16 KiB, into a channel of 8, so
+a flood is held back by the kernel. `pane-N` parses them into the emulator, publishes modes,
+title and history size, and tells the watchers. A synchronized update (`CSI ?2026h` … `l`) is
+held until it ends or 150 ms pass; the parser waits on the channel with that deadline, so a
+program that opens an update and goes quiet still reaches the screen. A read of nothing or an
+error (Linux reports `EIO` once the program is gone) ends the pane: the thread waits up to 1 s
+for the exit code, so that a daemon with no client still has it, and marks the pane exited (a
+program that closed its terminal and goes on is waited for after that). An exited pane stays,
+with its code, until it is closed or restarted. `--history` sets the
+scrollback of every pane (5000 lines by default).
 
-**Restart.** `Deck::respawn(i, resume)` starts a new `Pane` with the old one's kind and
-directory under a new id, in the same slot of `Deck::panes`. The old pane is dropped by the
-assignment, which kills whatever is left of its program. The new pane keeps the old one's
-`name` and `last_session`, and `publish_panes` gives the stats thread the new id, so the
-next poll links the new process. With `resume`, the arguments come from
-`Kind::resume_args(last_session)`: `claude --resume <id>` (`--continue` without an id),
-`codex resume <id>` (`resume --last`), `gemini --resume latest` (Gemini resumes by index or
-`latest` only), nothing for a shell. `r` and `R` act only on a pane whose program has exited;
-on a running one they flash `still running · Ctrl-] x closes it`, so nothing is ever killed by
-a restart key.
+**Terminal queries.** The emulator answers the cursor position, status, device attributes, the
+size in cells and pixels and the colour queries (fixed colours), through the writer's queue, so
+that they stay in order with what was typed. The window title is kept, control characters
+removed and cut to 256 characters.
 
-**Name.** `Pane::name` is what the user typed with `,` (or `=name` in a spec), trimmed and
-cut to 24 characters; `None` shows the project. `ui::Info::display_name` is the name or the
-project, used by the tab, the card (with the project in faint next to a name) and the pane's
-border, where a name wins over the window title.
-
-**Terminal queries.** Programs ask the terminal questions and wait for the answer. The
-emulator answers the cursor position (`CSI 6n`), status (`CSI 5n`), device attributes
-(`CSI c`, `CSI > c`), the size in cells and in pixels (`CSI 18t`, `CSI 14t`, 0×0 pixels per
-cell) and the colour queries (`OSC 10/11/4 ?`). After each chunk the reader takes the replies
-and puts them on the writer's queue. The OSC window title is kept, control characters
-removed and cut to 256 characters, and shown in the pane's border.
-
-**Input.** `keys::encode` turns a key into bytes; `Pane::write` puts them on the queue and
-returns. The writer thread delivers them. The queue exists because a PTY holds only a few
-kilobytes of input: past that, `write(2)` waits until the program reads, and a program that
-is busy (a shell running `sleep`, an agent that is thinking) may not read for minutes. A
-write from the UI thread would freeze every pane, and a reply from the reader thread would
-stop that pane's output from being drained, which can deadlock both sides. The replies to
-terminal queries use the same queue, so they stay in order behind what was typed.
-
-One consequence is documented in the code: if the program dies while a write is already
-waiting, Linux does not wake it, so that writer thread stays parked until the deck exits. It
+**Input.** The writer thread exists because a PTY holds only a few kilobytes of input: past
+that, `write(2)` waits until the program reads. A write on a thread that serves a client would
+stop that client, and a reply from the parser thread would stop the pane's output from being
+drained. A writer that waits on a program that died stays parked until the daemon exits; it
 holds no lock and uses no CPU.
 
-**Resize.** Every frame, `ui::render` resizes each visible pane to the inside of its
-rectangle. `Pane::resize` does nothing when the size is unchanged; otherwise, under the
-emulator lock, it resizes the PTY (the program gets `SIGWINCH`) and the emulated screen, so
-no chunk is parsed and no frame built while the two disagree. The normal screen is re-wrapped
-to the new width: a 70-column line printed at 40 columns is one line again at 80. The
-alternate screen, where full-screen programs draw, is not re-wrapped; those programs redraw
-on `SIGWINCH`.
+**Resize.** A client's `View` can change a pane's size (see Several clients). The resize, of the
+PTY and of the emulated screen together under the emulator's lock, is done by the thread of the
+client that asked, after the `Hub`'s lock is let go. The normal screen is re-wrapped; the
+alternate screen is redrawn by its program on `SIGWINCH`.
 
-**Scroll.** `Pane::scroll` counts history rows above the live screen: the emulator reads
-those rows by index, so the offset is the pane's own and the emulator's view never moves.
-The scroll keys and the wheel stop at `Pane::history()` (`g` goes straight to it, `G` back to
-zero). While the program keeps printing, a fixed offset would slide the text away under the
-reader, so the emulator counts the rows pushed into the history (`Emulator::pushed`, also
-through a full history) and `Pane::frame`, when the pane is scrolled back, first adds the rows
-pushed since the last frame: the view stays on the text the user was reading, and the
-`scrollback · N lines up` note grows. The history can still shrink under an offset (a resize
-pulls rows back onto a taller screen, the alternate screen has none), so `Pane::frame` then
-clamps it, stores the result back and builds the frame that many rows up; the pane is drawn
-from that frame before its note is written, so the note shows the clamped number. Typing
-resets it to zero.
+**Restart.** `r` and `R` act only on a pane whose program has exited. The new pane takes the
+slot, kind, folder and name of the old one under a new id; with `R` the arguments come from
+`Kind::resume_args`: `claude --resume <id>` (`--continue` without an id), `codex resume <id>`
+(`--last`), `gemini --resume latest`, nothing for a shell. A restart is refused while the same
+session is open in another pane, and when the folder is gone.
+
+**Name.** What the user typed with `,` (or `=name` in a spec), trimmed and cut to 24
+characters; without one the project is shown.
 
 ## Layouts
 
-`layout.rs` knows files, not panes. A `Layout` is `{ version: 1, panes: [SavedPane], focus,
-grid, sidebar }` and a `SavedPane` is `{ kind, cwd, name, session }`, with `kind` written as
-`Kind::label` so the file reads as text. `layout::dir(XDG_CONFIG_HOME, HOME)` is
-`$XDG_CONFIG_HOME/stalldeck/layouts`, else `$HOME/.config/stalldeck/layouts` (a relative or
-empty value counts as unset, as the XDG spec asks); `main` gives the result to
-`Deck::layouts_dir`, and `None` there means nothing is saved. `valid_name` allows 1 to 64 of
-`A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so a name can never leave the
-directory or hide a file. `save` creates the directory, writes `<name>.json.<pid>-<n>.tmp`
-and renames it over `<name>.json`, so a crash leaves the old file or the new one, never half
-of one; the pid and the counter keep decks that end together (a killed tmux server) from
-renaming each other's file. A failed write or rename removes the temporary file.
-`load` says plainly when the name does not exist and refuses any version other than 1.
+A `Layout` is `{ version: 1, panes: [{ kind, cwd, name, session }], focus, grid, sidebar }`, in
+`$XDG_CONFIG_HOME/stalldeck/layouts`, else `~/.config/stalldeck/layouts`. A name is 1 to 64 of
+`A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so it cannot leave the folder. A
+save writes a temporary file and renames it, so a crash leaves the old file or the new one.
 
-`Deck::add_pane_with_args` joins a relative directory (from a `SPEC` or the new pane
-dialog) to `launch_cwd` and makes it absolute, so `Pane::cwd` is always absolute and a layout
-opens the same folders wherever it is restored from. `Deck::snapshot` copies each pane's kind, directory, name and `last_session` (the id the last
-poll linked to it), with the focus, `grid` and `sidebar`. `w` opens `Mode::SaveLayout` with
-`last` typed in; Enter checks the name first (a bad one flashes `use letters, digits, . _ -`
-and leaves the dialog open), then saves and flashes `layout saved as {name}` or the error.
+The daemon saves and loads them. Focus, grid and sidebar are a client's, so each client reports
+them in its `View`; a layout saved with `w` takes those of the client that asks. `last` is
+written by the daemon whenever the panes change and when it ends, with the last view reported.
+It is written only while there is at least one pane, so closing them all leaves it as it was.
 
-At start, `main` reads the layout before the terminal is touched, so `-l nope` is an ordinary
-error. `restore_plan(layout, resume)` is pure: one `(Kind, dir, name, args)` per pane whose
-kind parses, with `Kind::resume_args(Some(session))` as the arguments only when `--resume` was
-given and the pane had a session. `restore` opens them with `Deck::add_pane_with_args` (what
-`add_pane` calls with no arguments), gives back each name and
-`last_session` (so `R` can still resume later, even without `--resume`), and sets `grid`,
-`sidebar` and the focus: the saved one, or the nearest pane before it that opened. A pane
-that cannot open (unknown kind, a directory that is gone, a program that will not start)
-goes to the alert log as `layout {name}` and the next one is tried. The `SPEC`s open after
-the layout's panes. `--resume` requires `--layout` or `--last` (a clap `ArgGroup`), and the
-two of those conflict.
-
-The daemon saves the snapshot as `last` when the panes change and when it ends; a deck that is
-left, by `q`, `d` or a signal, saves nothing. An empty deck never overwrites the last real one.
+`-l` and `--last` become one `LoadLayout` request. It is refused while there are panes, or while
+another client is loading. Each pane that opens starts afresh, or on its session with
+`--resume`; one whose session is open elsewhere starts fresh with an alert. One that cannot open
+(unknown kind, folder gone, program that will not start) is an alert `layout <name>`, and the
+others open. `last` is held back while a load is under way, and stays as it was if the daemon
+ends in the middle of it. **A load that goes through with a pane skipped writes `last` without
+that pane**, its session id included.
 
 ## Linking panes to sessions
 
-`link::assign(panes, sessions, procs)` returns `pane id → index into the sessions`. A
-session goes to at most one pane. Shells never match.
+`link::assign(panes, sessions, procs)` returns `pane id → index into the sessions`. A session
+goes to at most one pane. Shells never match.
 
-1. **Exact.** The session's pid is the pane's pid or one of its descendants (the process
-   table is read once and walked until no new child appears). If several sessions qualify,
-   the newest start wins.
-2. **Fallback**, for a pane that found nothing: same agent, same directory, started no
-   earlier than two seconds before the pane was created, not dead, and not owned by the
-   process tree of *another* pane. The newest start wins.
+1. **Exact.** The session's pid is the pane's pid or one of its descendants. If several sessions
+   qualify, the newest start wins.
+2. **Fallback**, for a pane that found nothing: same agent, same folder, started no earlier than
+   two seconds before the pane was created, not dead, and not owned by the process tree of
+   another pane. The newest start wins.
 
-The second rule is what keeps two panes in one project apart: each takes its own session,
-and a session that belongs to one pane's process tree is never lent to its neighbour.
+The second rule keeps two panes in one project apart.
 
 ## What the stats thread does each second
 
-`collect` (stalltop) → `assign` → the `Alerter`, fed only with the sessions linked to a pane
-→ the limits `Collector` (on the same thread, a panic in it caught) → one `Update { snapshot, links, alerts, limits }` over the channel → `dirty`. The `Alerter` raises
-each alert once per change of state (a session needs you, hit a usage limit, can resume),
-and its first poll only records state, so a session that is already stuck when the deck
-starts stays quiet. Because only linked sessions reach it, agents running outside the deck
-never notify from here (stalltop's `Notifier` sends the desktop notification and rings the
-bell for these, from this thread).
+`collect` (stalltop) → `assign` → the `Alerter`, fed only with the sessions linked to a pane →
+the limits `Collector` (on the same thread, a panic in it caught) → one
+`Update { snapshot, links, alerts, limits }`. The `Alerter` raises each alert once per change of
+state (a session needs you, hit a usage limit, can resume), and its first poll only records
+state. stalltop's `Notifier` sends the desktop notification from this thread; agents running
+outside the deck never notify from here.
 
-stalltop's alerts name a project, not a pane. The thread keeps the linked sessions as
-`(pane id, session)` pairs, sorted by pane id, and `pane_for(alert, mine)` picks the pane: the
-sessions of that project, preferring the one whose status matches the alert (needs you for a
-needs-you alert, rate-limited for a limit), else the first. Each alert travels as an
-`AlertMsg { pane, level, title, body }`: needs you is `Warn`, a limit `Bad`, can resume `Info`.
+stalltop's alerts name a project, not a pane. `pane_for(alert, mine)` picks the pane among the
+linked sessions of that project, preferring the one whose status matches the alert. Each alert
+travels as `AlertMsg { pane, level, title, body }`: needs you is `Warn`, a limit `Bad`, can
+resume `Info`.
 
-The main thread hands each `Update` to `Deck::absorb`, which:
+The keeper hands each `Update` to `Hub::absorb`, which:
 
-1. passes every `AlertMsg` of the poll to `Deck::alert` (not just the last one): a `LogEntry`
-   with the local time goes into `Deck::log`, `unread` grows (unless the log is open), and the
-   footer shows `title: body` for eight seconds, so the last alert of a poll is the one shown;
+1. puts every alert in the log (the last 100 are kept, `LOG_CAP`), sends it to the clients and
+   asks them to ring;
 2. keeps the `Update`;
 3. checks every linked pane's context (below);
-4. for every linked pane, stores the session id in `Pane::last_session` (for a later resume)
-   and writes the session into the ledger.
+4. stores each linked pane's session id (for a later resume) and writes the session into the
+   ledger.
 
-The log keeps the last 100 alerts (`LOG_CAP`). Flashes that are not alerts (a pane that could
-not start, `nobody is waiting`, `still running`) stay out of it.
+Alerts raised while nobody is attached are in the log the next client is sent in `Attached`.
+`unread` counts, per client, the alerts that reached it.
 
 **Context warnings.** `context::fraction(kind, session)` is `context_tokens` over
-`effective_window(kind, model, context_tokens)`: the window the model name implies, or 1M
-once the context holds more than that, since a session cannot hold more than its window. `context::level(prev, frac)` is pure: 2 from 95 %, 1 from 85 %,
-0 below; a level that was reached holds while the fraction stays at 75 % or more and never
-steps down above that line, so a context that wobbles around a threshold warns once. The deck
-keeps the level of every session in `ctx_levels` (by `Session::key()`); when a poll's level is
-higher than the stored one it raises an alert (`Warn` at 1, `Bad` at 2) titled
-`{n} {kind} · {name}` with `context about 92% — consider /compact`, and sets `pending_bell`
-when `bell` is on (`--no-bell` turns it off). The new level is stored every time, so a drop
-under 75 % (a `/compact`) re-arms both warnings. The main loop rings `BEL` after the frame in
-which `pending_bell` was set, and clears it. stalltop's own alerts never set it: its
-`Notifier` has already rung for them.
+`effective_window(kind, model, context_tokens)`: the window the model name implies, or 1M once
+the context holds more than that. `context::level(prev, frac)` is pure: 2 from 95 %, 1 from
+85 %, 0 below; a level holds while the fraction stays at 75 % or more, so a context that wobbles
+around a threshold warns once. The `Hub` keeps the level of every session; a higher one raises
+an alert titled `{n} {kind} · {name}` with `context about 92% — consider /compact` and a bell. A
+drop under 75 % (a `/compact`) re-arms both.
 
-**The ledger.** `Deck::ledger` maps `Session::key()` to a `LedgerEntry` (kind, project,
-name, model, cost, tokens, first and last seen). An entry is replaced on every poll, never
-added to: a session's numbers already count everything it did, so a growing session is not
-counted twice. Entries stay when their pane is closed or restarted, which is what makes
-`Deck::totals` (the header) the cost of the whole run. `Ctrl-] $` shows it as a table
-(`Mode::Costs`), and `Deck::summary` turns it into aligned text lines that `main` prints
-after `ratatui::restore`. A resumed session starts from its old transcript, so its cost
-includes what it cost before this deck; the costs dialog says so.
+**The ledger.** `Hub` maps `Session::key()` to kind, project, name, model, cost, tokens, first
+and last seen. An entry is replaced on every poll, never added to, since a session's numbers
+already count everything it did. Entries stay when their pane goes, which makes the header's
+total the cost of the daemon's whole life. It travels in `Stats`. `--summary` prints it when a
+client detaches, `kill-server` when the daemon ends.
 
-**Why polling.** stalltop remembers how far it has read in each transcript, so a poll reads
-only what was appended since the last one. inotify would add debouncing, replaced files and
-watch limits for no gain at one-second granularity. The interval is `--interval` (200 ms or
-more).
+**Why polling.** stalltop remembers how far it has read in each transcript, so a poll reads only
+what was appended. inotify would add debouncing, replaced files and watch limits for no gain at
+one-second granularity. The interval is `--interval` (200 ms or more).
 
 ## Drawing
+
+Drawing is the client's, from its `Deck` and the copy of the daemon it keeps (`client::Remote`).
 
 `ui::layout(area, deck)` returns `Frames`: the header row, the footer row, the sidebar (only
 when the width is at least 84 columns and it is not hidden), the cards, and the rectangle of
@@ -305,7 +409,8 @@ the mouse handler calls the same code to find what was clicked.
   until they are shown again.
 - **The welcome screen** (no pane yet) lists the four kinds with a tick for the ones found on
   `PATH`, and the directory the deck started in.
-- **A pane's cells** come from a `Frame`. `ui/pane.rs` copies each cell's text and style
+- **A pane's cells** come from the picture the client keeps of the daemon's `Frame`s. A pane whose
+  size another client set is clipped or padded, and its bottom border says so. `ui/pane.rs` copies each cell's text and style
   into the ratatui buffer; a wide character covers two columns, so later cells stay aligned,
   and one that would cross the pane's edge is drawn as a blank. Inverse and hidden become
   ratatui's `REVERSED` and `HIDDEN`, every kind of underline a plain one. It returns the
@@ -369,12 +474,12 @@ and at 16 every role gets a named colour, so the terminal's own palette decides.
 code reads `theme::t()` and never thinks about depth. Without `init`, `t()` is ember in
 24-bit colour whatever the environment says, which keeps the tests deterministic. In mono,
 labels and key chips are reverse video and the gauge is drawn with `#`, `-` and `|`. The
-content of the panes is never themed: `draw_screen` copies the program's own colours.
+content of the panes is never themed: `draw_frame` copies the program's own colours.
 
-**When it redraws.** The loop in `main.rs` drains the stats channel, then draws if `dirty`
-was raised or 140 ms have passed (that tick moves the spinners and the pulse), then waits up
-to 25 ms for input and drains the events that are already queued, so a burst of keys or a
-paste draws once.
+**When it redraws.** The client's loop takes what the link brought, then draws if something
+came or 140 ms have passed (that tick moves the spinners and the pulse), tells the daemon what
+it shows if that changed, rings the bell after the frame, and waits up to 25 ms for input. It
+drains the events that are already queued, so a burst of keys or a paste draws once.
 
 ## Limits
 
@@ -391,27 +496,27 @@ observed_at }`; `used_pct` is clamped to 0–100 and a non-finite value is rejec
 | `StatusLine` | Claude's status-line JSON, through the tap | stats thread |
 | `Rollout` | the `rate_limits` of Codex's newest `token_count` event, `window_minutes` 300 = 5 h and 10080 = weekly (`limits/codex.rs`, only `cfg(stalltop)`) | stats thread |
 | `Session` | a session stalltop reports as rate-limited (5-hour or session → `FiveHour`, weekly → `Weekly`, at 100 %) | stats thread |
-| `Screen` | a limit message in a pane's text (`limits/banner.rs`; Claude's needs stalltop's parser) | UI thread |
+| `Screen` | a limit message in a pane's text (`limits/banner.rs`; Claude's needs stalltop's parser) | keeper thread |
 
 **The tap.** A Claude pane is started as `claude --settings <limits dir>/claude-settings.json …`
-(`limits/launch.rs`, from the two places the deck spawns a pane, so restart and resume are tapped
-too; `Pane::spawn_command` is untouched). That file's status line runs `stalldeck __statusline
+(`limits/launch.rs`, from `Launch::spawn`, outside the `Hub`'s lock, so new panes, restarts, resumes
+and layouts are all tapped). That file's status line runs `stalldeck __statusline
 <limits dir>`: `tap::run_statusline` reads at most 1 MiB of stdin, keeps the session id and the
 two windows, writes `<limits dir>/claude/<session>.json` atomically with mode 0600 and prints
 nothing, always exiting 0. One file per session, so an idle pane cannot overwrite a newer one;
-files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`) decides
-whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
+files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`; case does not matter, anything else
+is `auto` with an alert), read from the daemon's environment, decides whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
 (read as small regular files only; the Claude root's file is followed through a symlink, the project's never) leaves the pane untapped with one alert. A `--settings`
-argument of the user's wins.
+argument of the user's wins. A status line set by an organization's managed settings outranks
+the tap and cannot be seen from here.
 
 **Where it runs.** `limits::Collector` runs on the stats thread right after `collect`, at the
 same interval, and returns its readings in `Update.limits`; a panic in it is caught and costs
-that update only. No new thread or timer. The screen scan runs on the UI thread in
-`Deck::scan_screens`, after `poll_stats`: a pane of an agent is scanned when its output changed
-(`Pane::rev`) and at least a second after its last scan, with `try_lock` (a busy or exited pane
-waits), and the match happens after the lock is released. Found readings live on the `Deck`
-(8 per agent kind). `Deck::limits_view` merges the last poll's readings with them, and
-`merge` runs at draw time with the machine's clock.
+that update only. The screen scan runs on the keeper thread: `Hub::due_scans` picks the agent
+panes whose output changed, at least a second after their last scan, the text is taken with
+`try_lock` (a busy pane waits) and matched outside the `Hub`'s lock, and `Hub::end_scans`
+keeps what was found (8 readings per agent kind). `Hub::limits_view` merges the last poll's
+readings with those, with the daemon's clock, and the result goes to the clients as `Limits`.
 
 **The merge rule** (`snapshot::merge`, pure, independent of arrival order), per agent and window:
 1. A reading whose `resets_at` is not in the future, or lies further ahead than the window is
@@ -445,7 +550,7 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
   exist only where stalltop is built.
 - A message on screen with a clock time and no date (Codex's and Gemini's always, Claude's
   often) means that time's next occurrence, so reading the same old message again later gives
-  a reset a whole number of days later. The deck suppresses a screen reading whose reset is 1
+  a reset a whole number of days later. The `Hub` suppresses a screen reading whose reset is 1
   to 8 whole days (within 2 minutes) after one that pane already gave for the same agent and
   window; each pane remembers only its last 32 resets. A false hit is judged worse than a missed one, so a real new hit at the identical
   clock time on one of those days is missed.
@@ -454,7 +559,7 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect` and `Help`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
+`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `Help` and `Leftovers`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
 close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
 that arrives while it is open moves `sel` down one, so the highlight stays on the same entry
 (on the oldest, if that one fell off the full log); `↑` `↓`
@@ -463,6 +568,16 @@ open (otherwise it flashes `that pane is closed`) and closes, `Esc` or `q` close
 `Inspect` when there is a pane. In `Normal` every key goes to the focused pane, except
 the prefix, which arms `Prefix`; the next key is a command (`on_command`). Pressing the
 prefix twice sends the prefix byte itself.
+
+A command that changes the panes (new, restart, load, close) is a request, and the answer takes
+a moment. What is typed meanwhile is held, and goes to the panes as they are after it: a key
+meant for the new pane never lands in the old one. After 2 s the footer says that it waits; if
+the request fails, what was held is dropped with a message. A pane clicked before anything is
+typed takes the focus and the typing. While the connection is lost only `r` and `q` do
+anything.
+
+`K` asks the daemon which programs a dead daemon left running and opens `Leftovers`; `y` ends
+the ones listed on screen, any other key closes.
 
 `Space` (or `a`) after the prefix calls `Deck::focus_waiting`: the candidates are the panes
 whose session needs you (status rank 0) or is rate-limited (rank 1), ordered by rank, then by
@@ -509,91 +624,137 @@ why selecting text needs Shift.
 
 ## Leaving
 
-On a normal exit `main` switches off bracketed paste and mouse capture, calls
-`ratatui::restore`, prints `Deck::summary` when the ledger is not empty, saves the `last`
-layout when panes are open (see Layouts), and returns; dropping the `Deck` drops every `Pane`, which kills its
-program. `ratatui::try_init` also installs a panic hook, but that hook restores only raw mode
-and the alternate screen. `main` adds a hook that first switches off bracketed paste and
-mouse capture, so a panic does not leave the user's shell printing mouse reports.
+A client leaves on `Ctrl-] q` or `d`: it sends `Detach`, gives the link up to 1 s to deliver what
+is queued, switches off bracketed paste and mouse capture, restores the terminal, and prints
+`detached · N agents running`, where N counts the panes whose program has not exited, shells
+included. With `--summary` the ledger follows. The panes and the daemon stay.
 
-A signal takes the same road out. Raw mode hides Ctrl-C from the kernel (it is just a byte for
-the focused pane), so `SIGTERM`, `SIGHUP` and `SIGINT` come from `kill`, a closing terminal or
-a shutdown, and by default they would end the process with the terminal still in raw mode, on
-the alternate screen and reporting the mouse. `main` registers them first (`signal-hook`
-raises a flag) and the loop returns when it sees the flag, so the normal exit above runs. A
-second signal ends the process at once, in case the first finds the loop stuck on a blocked
-terminal; that one does not restore anything.
+If the connection is lost, the client does not quit: the footer shows `daemon gone — r reconnect
+· q quit` with the reason. `r` connects again (and, for a client that may, starts a daemon).
 
-A terminal that goes away (the window closed, `tmux kill-server`) ends the deck the same
-way. `SIGHUP` alone is not enough: once the terminal hangs up, crossterm's event reader
-loops for ever on reads that return nothing, so the loop would never get back to the flag
-and the deck would spin at full CPU. `main` therefore opens `/dev/tty` once and waits on it
-with `poll(2)` itself (`wait_tty`, 25 ms): `POLLHUP` (or an error) returns from `run`,
-`POLLIN` lets crossterm read, and crossterm is never asked while nothing is there. The drain
-loop and a failed frame check for the hang-up too. Leaving then restores with
-`ratatui::try_restore` and writes the summary with `writeln!`, never `println!` or
-`ratatui::restore` (which calls `eprintln!`): those panic on a terminal that is gone; the
-`last` layout is still saved.
+`ratatui::try_init` installs a panic hook that restores only raw mode and the alternate screen;
+`main` adds one that first switches off bracketed paste and mouse capture. Signals are
+registered once the client has attached: before that there is no screen to restore, and they end
+the process at once. Raw mode hides Ctrl-C from the kernel, so `SIGTERM`, `SIGHUP` and `SIGINT`
+come from `kill`, a closing terminal or a shutdown; `signal-hook` raises a flag and the loop
+leaves by the normal way. A second signal ends the process at once, in case the loop is stuck on
+a blocked terminal.
 
-Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal) are
-reported before the terminal is touched.
+A terminal that goes away ends the client the same way. `SIGHUP` alone is not enough: once the
+terminal hangs up, crossterm's event reader loops for ever on reads that return nothing. `main`
+therefore opens `/dev/tty` once and waits on it itself (`wait_tty`, 25 ms): a hang-up ends the
+loop, and crossterm is never asked while nothing is there. Leaving then writes with functions
+that do not panic on a terminal that is gone.
+
+Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal, no daemon for
+`attach`) are reported before the terminal is touched.
+
+## Platforms
+
+`src/platform/` is the only place that names a system: `mod.rs` declares the portable functions
+and re-exports `unix.rs` (Linux and macOS, with `cfg(target_os = "macos")` inside where they
+differ). A test in `platform/mod.rs` reads the sources and fails when `cfg(unix)`,
+`cfg(windows)`, `cfg(target_os`, `libc::`, `signal_hook` or an OS-specific path appears anywhere
+else. stalltop is an optional dependency for Unix only (the `stalltop` feature, `cfg(stalltop)`,
+in the modules the same test lists); `--no-default-features` builds what a system without it
+gets, with no process data: no tokens, cost, context or session status and no alerts.
+
+**What has run:** Linux, both builds. Nothing has been compiled or run for macOS or Windows.
+There is no `windows.rs` yet: the Windows column below is the design (phase 2W), and what the
+table says about macOS is unverified. The table is copied from spec §4.6.1; its section
+numbers are the spec's.
+
+| Job | Linux | macOS | Windows |
+|---|---|---|---|
+| Directories: home, config, state, runtime | home `$HOME`; config `$XDG_CONFIG_HOME` else `~/.config`; state `$XDG_STATE_HOME` else `~/.local/state`, each plus `/stalldeck`; runtime: §4.2 | config and state the same, XDG style and not `~/Library` (call, Q21); runtime `<user cache dir>/stalldeck`, the directory `confstr(_CS_DARWIN_USER_CACHE_DIR)` gives, when it is absolute and the longest socket path fits in 103 bytes, else `/tmp/stalldeck-$UID` (call). Not `$TMPDIR`: files there "may be cleaned (removed) by the system if they are not accessed in 3 days", while the cache directory "will not be automatically cleaned" (confstr(3) **[docs]**), and a shell may override `TMPDIR` | home `%USERPROFILE%`; config `%APPDATA%\stalldeck`; state and runtime `%LOCALAPPDATA%\stalldeck` (call) |
+| Socket path limit | `SOCKET_PATH_MAX` = 107 bytes (`sun_path` is 108 with its NUL) | 103 (104) | none |
+| Private directory check | `lstat`: a directory, not a symlink, owner = uid, mode `0700` (§4.2) | the same | create under `%LOCALAPPDATA%`, whose default ACL keeps other users out (**unverified**); refuse a reparse point (symlink or junction); no owner check in v1, so weaker than Unix (call) |
+| Private files (state, config, tap) | `platform::create_private_file` and `write_private`: `create_new`, `O_NOFOLLOW`, mode `0600`, then `rename` (§4.3) | the same | `create_new`, refuse a reparse point; the directory's ACL is the protection |
+| Endpoint and same-user check | §4.6.2 | §4.6.2 | §4.6.2 |
+| Detached start | `setsid` in `pre_exec`, stdio on `/dev/null` (§4.3) | the same | §4.6.5 |
+| End a pane's program | `platform::ProcessTree`: `SIGHUP` to the process group, 2 s, `SIGKILL`; never after the child was reaped (§4.3) | the same | a Job Object per pane (§4.6.5) |
+| Shutdown signals, client | `signal-hook` flag: `SIGTERM`, `SIGINT`, `SIGHUP` restore the terminal and end the client | the same | a console handler (§4.6.6) |
+| Shutdown signals, daemon | a signal thread: `SIGTERM`, `SIGINT` → `Daemon::shutdown()`; `SIGHUP` ignored (§4.3) | the same | none: `kill-server` or the last pane and client gone (§4.6.6) |
+| A process's start time (leftover pids, §4.3) | `/proc/<pid>/stat` field 22 | `proc_pidinfo` (**unverified**) | `GetProcessTimes` creation time (**unverified**) |
+| Is the client's terminal gone? | `poll` on `/dev/tty` for `POLLHUP` (v2's `wait_tty`) | `select` on `/dev/tty`, not `poll` (§4.6.4) | not needed (§4.6.4) |
+| Default shell | `$SHELL`, else `/bin/sh` | the same | `pwsh.exe`, else `powershell.exe`, else `%COMSPEC%` (call, Q22) |
+| Environment allow-list | §4.3 | the Linux list; names that do not exist there are skipped | §4.6.7 |
+| Process table for stalltop | `/proc` | none (§4.6.8) | stalltop not built (§4.6.8) |
 
 ## Why not tmux, and why `alacritty_terminal`
 
 **Own PTYs instead of driving tmux.** tmux in control mode would keep the panes outside the
 render loop, make tmux a dependency, and turn "draw a card next to a pane" into parsing a
-protocol. With the PTYs in-process, the deck sees every pane's pid, size and title directly.
-The price is that the deck is the multiplexer: no detach, no session that outlives the
-window.
+protocol. With the PTYs in its own daemon, stalldeck sees every pane's pid, size and title
+directly and keeps them when the terminal goes. The price is that it is the multiplexer, with
+less than tmux has: no windows, no splits of the user's choosing, no copy mode.
 
-**`alacritty_terminal`** (pinned to 0.26.0, Apache-2.0) is Alacritty's emulator as a
-library. The deck keeps its own PTY and reader thread and only feeds bytes to it; Alacritty's
-event loop is not used. It re-wraps the normal screen on resize, keeps the history as rows
-that can be read by index, answers the terminal queries through events, and handles
-synchronized updates, with the flush the deck adds. `src/emu.rs` is the only module that
-names its types, so swapping it touches one file. Not handled yet: the kitty keyboard
-protocol (turned off, so the query gets no reply and programs fall back to legacy keys),
-inline images, and the clipboard escape (OSC 52), which arrives as an event the deck
-ignores.
+**`alacritty_terminal`** (pinned to 0.26.0, Apache-2.0) is Alacritty's emulator as a library.
+The daemon keeps its own PTYs and threads and only feeds bytes to it. It re-wraps the normal
+screen on resize, keeps the history as rows that can be read by index, answers the terminal
+queries through events and handles synchronized updates, with the flush the daemon adds.
+`src/emu.rs` is the only module that names its types. Not handled yet: the kitty keyboard
+protocol (turned off, so programs fall back to legacy keys), inline images and the clipboard
+escape (OSC 52).
 
 ## Testing
 
-- Unit tests next to the code: key encoding, matching, the deck's state machine (including the
-  jump to waiting panes, the zoom, the agents on `PATH`, restart, rename, scrolling through a
-  real shell's history, the history size of new and restarted panes, the ledger, the
-  alert log and the context warnings, fed through `Deck::absorb` with hand-made `Update`s,
-  the snapshot, saving a layout, folder completion and the recent directories),
-  the context levels, `pane_for`, the layout files (roundtrip, names, where they live, save
-  and load in a directory of their own under `temp_dir()`), the spec parser, `restore_plan`,
-  `restore`, the `--resume` rules and the `--history` bounds in `main.rs`, layout and card heights, the
-  header tabs and the footer hints, theme (depth detection, the 256-colour fallback, gauge,
-  sparkline, bars, tool glyphs), the cards and their doing-now line, the context badge, the
-  help's alignment and the dimmed backdrop; the emulator (query, colour and size replies,
-  synchronized updates, modes, tiny sizes) and its frames (runs, wide characters, colours,
-  attributes, history offsets, the cursor); the reader loop on a pipe (a hang-up ends it,
-  replies go to the writer's queue in order, an open update is flushed at its deadline).
-- `pty.rs` tests run real programs (`/bin/sh`, `/bin/bash`): output, echo, exit code, resize,
-  reflow, terminal queries, a synchronized update that never ends (also when the program
-  exits inside it), a missing program, and a 240 KB write into a program that is not reading,
-  which has to return at once and arrive intact once the program reads.
-- `tests/ui.rs` renders whole frames into ratatui's `TestBackend` with real shell panes and a
-  hand-made `Update`, and checks the text on screen (among it the scrollback note at the
-  oldest history row). A pane's kind is only a label there: no
-  test may start a real `claude`, `gemini` or `codex` (it would use the user's account).
-- `tests/signals.rs` runs the real binary on a pty, sends it `SIGTERM`, `SIGHUP` and `SIGINT`,
-  and checks that it exits and switches off the alternate screen, the mouse and bracketed
-  paste. It also closes the pty under a deck with a shell open and checks that the deck ends
-  and writes `last.json`. It also checks that under `NO_COLOR` the output keeps reverse video and never
-  contains an empty SGR.
-- `demo/run.sh` runs the real binary on stand-in agents that write real session files, so
-  the sidebar is exercised end to end; `demo/demo.tape` records the GIF in the README.
+- Unit tests next to the code: keys, linking, context levels, layouts, the emulator and its
+  frames, the reader on a pipe, `pty.rs` with real programs (`/bin/sh`, `/bin/bash`), the
+  protocol (round trips, frozen handshake bytes, size limits), the `Hub`, the daemon run inside
+  the test process (`daemon/tests*`: several clients, slow and silent peers, sizes, frames, the
+  end), the client's mirror and link, the deck's state machine against a daemon in the process,
+  theme and drawing.
+- `tests/daemon.rs` runs the real binary: autostart and its races, a stale or removed socket,
+  `ls`, `kill-server`, the exit policy, signals to the daemon, the start-up flags, layouts, what
+  a dead daemon left running, that the log holds no pane bytes.
+- `tests/daemon_idle.rs` measures the idle CPU of a daemon, alone in its binary;
+  `tests/daemon_slow_client.rs` checks that a client that does not read delays nobody.
+- `tests/ui.rs` renders whole frames with a client `Deck` fed by a daemon in the test process.
+  A pane's kind is only a label there: no test starts a real `claude`, `gemini` or `codex` (it
+  would use the user's account).
+- `tests/signals.rs` runs the real client on a pty: signals and a closed pty restore the
+  terminal and leave the panes to the daemon.
+- `tests/pane_env.rs` (what a pane's program gets), `tests/statusline.rs` (the tap command),
+  `tests/tap_launch.rs` (the Claude launch arguments).
+- `demo/run.sh` runs the real binary on stand-in agents with a daemon of its own;
+  `demo/demo.tape` records the GIF in the README.
 
-Not covered by tests: the stats thread itself (it needs real transcripts), mouse handling in
-a real terminal, and a live Gemini CLI or Codex CLI pane.
+Not covered by tests: the stats source against real transcripts, mouse handling in a real
+terminal, desktop notifications, and a live Gemini CLI or Codex CLI pane.
 
 ## Checked by hand
 
-Run on the release build of `56740f8` (the emoji row again on `9b6de4e`), inside tmux 3.5a on
+### The daemon and its clients
+
+Run on 2026-12-24 on the release build of `bed41c9`, Linux, inside tmux 3.5a on a server of its
+own, with a private socket, an empty `--home`, throwaway XDG folders, bash 5.2 as the shell and
+stand-ins for the agents. Closing a tmux window stands for closing a terminal window.
+
+| Scenario | Result |
+|---|---|
+| Three panes, window closed, `stalldeck` in a new one | pass: the three panes, their screens and history were there, the same pids |
+| `Ctrl-] q`, `ls`, `attach` | pass: `detached · N agents running` (shells count), `ls` listed the panes, `attach` showed them; `attach` and `ls` started no daemon |
+| Alert while nobody was attached (stand-in asking for a permission) | pass: the next client showed the card waiting and the alert in the log |
+| `kill-server` | pass: asked, `n` ended nothing (exit 1), `--yes` ended all and printed the costs; without a daemon it says so (exit 0) |
+| `SIGTERM`, `SIGINT`, `SIGHUP` to the daemon | pass: the first two ended it and its programs, `last` saved; `SIGHUP` did nothing |
+| `kill -9` of the daemon, one program ignoring `SIGHUP` | pass: the client said the daemon was gone, `r` started a new one, the alert log listed the program, `Ctrl-] K` `y` ended it |
+| Spec check L2: `sock` removed under a live daemon | pass: `stalldeck` and `ls` said it is running but its socket is gone; no second daemon. `kill-server` cannot reach it then either: `SIGTERM` ended it |
+| Two clients of different sizes | pass: the size followed the one that typed or attached; the other said `size set by another client`, the smaller one saw the top left only |
+| `--color 16` and `NO_COLOR` on a client | pass: the pane kept its 24-bit colour and its `COLORTERM` |
+| Variables of a second client | pass: the listed ones were its own (or unset), others and `$SHELL` the daemon's |
+| `-l`/`--last` with panes open; `--last` with a folder gone | pass: refused; the pane was skipped with an alert and `last` rewritten without it |
+| Background jobs of a shell pane, `Ctrl-] x` and `kill-server` | `sleep &` ended; `nohup` and `disown` lived on, listed nowhere, as after `kill-pane` in tmux 3.5a; a `setsid` one outlived `kill-server` |
+| Idle CPU, three shells, 20 s | daemon 23 ticks attached and 22 detached, client 23: about 1 % of one CPU each; daemon 9 MB resident |
+| `demo/run.sh`, `Ctrl-] q` or window closed | pass: its daemon and stand-ins were gone |
+
+Not run: spec check L1 (another user is refused: needs a second account), and every check for
+macOS (M1 to M4).
+
+### The panes (before the daemon)
+
+These were run on the single-process deck; the emulator and the drawing they look at are the
+same code, moved to the two sides of the socket. Run on the release build of `56740f8` (the emoji row again on `9b6de4e`), inside tmux 3.5a on
 a server of its own (`TERM=xterm-256color`, a fresh `HOME` and `XDG_CONFIG_HOME`,
 `SHELL=/bin/bash`), with keys and resizes sent by `tmux send-keys` and `resize-window` and the
 screen read back with `capture-pane`. tmux is the outer terminal here, so what it shows is
@@ -617,7 +778,6 @@ what the deck drew.
 | `--history 200` | `seq 500` with an `h` before each number; prefix `[`, `g` | pass: `scrollback · 200 lines up` with `h261` on top | 2026-12-12 |
 | Tiny sizes during output | 3 MB of CJK from `yes`, then `vim`; window 40×10, 10×4, 2×2, 1×1, 5×1, 1×8, 70×20, 160×45 | pass: no panic, empty stderr, the shell answered afterwards, exit code 0 | 2026-12-12 |
 | Stand-in agents | `demo/agents` first on `PATH`, `DECK_DEMO_HOME` and `--home` in the scratch home, `LANG=C.UTF-8`; `claude:api claude:web shell:work`; also `demo/run.sh` | pass: cards show `opus-5-5` and `sonnet-5-5`, context gauges (31 % then 44 %), cost and tokens; the pane says `NEEDS YOU` and the permission box lines up; the summary printed at exit. Without a UTF-8 locale the stand-in pads its box by bytes and the `❯` row comes out two cells short; that is the script, not the deck | 2026-12-12 |
-| Quit leaves no children | shells with `sleep 777 &` and a foreground `sleep 778`; prefix `q` `y`; again with the stand-in agents | pass: the deck, the shells, both sleeps and the stand-ins were gone, the stand-ins' session files removed, `last.json` written, exit code 0 | 2026-12-12 |
 
 **Not checked yet.** These need the author, in a real terminal, with his own accounts; no
 agent and no test may start the real programs:
