@@ -1,3 +1,9 @@
+# The window is a crate of its own, so that the terminal program links nothing of it. A plain `cargo build` here
+# leaves it out: `-p stalldeck-app` or `--workspace` builds it.
+[workspace]
+members = ["gui"]
+default-members = ["."]
+
 [package]
 name = "stalldeck"
 version = "0.1.0"
@@ -35,3 +41,7 @@ stalltop = { path = "../stalltop", optional = true }
 [features]
 default = ["stalltop"]
 stalltop = ["dep:stalltop"]
+
+[profile.release]
+lto = "thin"
+strip = true

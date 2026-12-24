@@ -1,0 +1,26 @@
+[package]
+name = "stalldeck-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "The stalldeck deck in a window of its own"
+license = "MIT"
+publish = false
+
+[dependencies]
+stalldeck = { path = ".." }
+anyhow = "1.0.104"
+chrono = "0.4.45"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+crossterm = "0.29"
+ratatui = "0.30"
+unicode-width = "0.2"
+# Wayland alone: X11 and the kms backend of softbuffer would double what is linked, for sessions this was never
+# tried on.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"] }
+smithay-clipboard = "0.7.3"
+swash = "0.2.11"
+# Fonts are mapped, not read: the ones for emoji and for Chinese alone are 10 and 19 MB. winit has it already.
+memmap2 = "0.9"
+png = "0.18"

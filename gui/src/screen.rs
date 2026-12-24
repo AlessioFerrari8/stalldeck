@@ -1,0 +1,514 @@
+//! The deck in pixels. It remembers what each cell shows, so that a frame costs what has changed in it.
+
+use crate::colour::{self, CURSOR, GROUND, SELECTED};
+use crate::fonts::{self, Fonts, Glyph, Style};
+use crate::select::Selection;
+use ratatui::backend::{Backend, ClearType, WindowSize};
+use ratatui::buffer::{Buffer, Cell, CellDiffOption};
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::style::Modifier;
+use std::convert::Infallible;
+use std::rc::Rc;
+use unicode_width::UnicodeWidthStr;
+
+/// What ratatui draws to. The cells are taken from the buffer of each whole frame, so of what it is told it
+/// keeps only the place of the cursor.
+#[derive(Default)]
+pub struct Paper {
+    pub size: Size,
+    /// Shared with whoever draws, since a frame that is looked at keeps hold of this.
+    pub cursor: Rc<Cursor>,
+}
+
+pub type Cursor = std::cell::Cell<Option<Position>>;
+
+impl Backend for Paper {
+    type Error = Infallible;
+
+    fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, _: I) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Infallible> {
+        self.cursor.set(None);
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Infallible> {
+        Ok(self.cursor.get().unwrap_or_default())
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Infallible> {
+        self.cursor.set(Some(position.into()));
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn clear_region(&mut self, _: ClearType) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn size(&self) -> Result<Size, Infallible> {
+        Ok(self.size)
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Infallible> {
+        let pixels = Size::default();
+        Ok(WindowSize {
+            columns_rows: self.size,
+            pixels,
+        })
+    }
+
+    fn flush(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+/// Where the cells lie in a window. What is left over goes around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    pub width: u32,
+    pub height: u32,
+    pub cols: u16,
+    pub rows: u16,
+    cell: fonts::Cell,
+    left: u32,
+    top: u32,
+}
+
+impl Grid {
+    pub fn new(width: u32, height: u32, cell: fonts::Cell) -> Grid {
+        let count = |pixels: u32, cell: u32| (pixels / cell).clamp(1, 1000) as u16;
+        let (cols, rows) = (count(width, cell.w), count(height, cell.h));
+        let rest = |pixels: u32, count: u16, cell: u32| pixels.saturating_sub(u32::from(count) * cell) / 2;
+        Grid {
+            width,
+            height,
+            cols,
+            rows,
+            cell,
+            left: rest(width, cols, cell.w),
+            top: rest(height, rows, cell.h),
+        }
+    }
+
+    pub fn size(&self) -> Size {
+        Size::new(self.cols, self.rows)
+    }
+
+    /// The cell at a place of the window, or the one nearest to it.
+    pub fn at(&self, x: f64, y: f64) -> Position {
+        let cell = |at: f64, first: u32, size: u32, count: u16| {
+            let cell = ((at - f64::from(first)) / f64::from(size)).floor();
+            cell.clamp(0.0, f64::from(count - 1)) as u16
+        };
+        Position::new(
+            cell(x, self.left, self.cell.w, self.cols),
+            cell(y, self.top, self.cell.h, self.rows),
+        )
+    }
+
+    /// The pixels of `span` cells from `(x, y)`: from (left, top) up to, not with, (right, bottom).
+    fn pixels(&self, x: u16, y: u16, span: u16) -> [u32; 4] {
+        let left = self.left + u32::from(x) * self.cell.w;
+        let top = self.top + u32::from(y) * self.cell.h;
+        let right = left + u32::from(span) * self.cell.w;
+        [left, top, right.min(self.width), (top + self.cell.h).min(self.height)]
+    }
+
+    /// The same with what is left over beside them, for the background: a bar at an edge fills it.
+    fn background(&self, x: u16, y: u16, span: u16) -> [u32; 4] {
+        let [mut left, mut top, mut right, mut bottom] = self.pixels(x, y, span);
+        if x == 0 {
+            left = 0;
+        }
+        if y == 0 {
+            top = 0;
+        }
+        if x + span >= self.cols {
+            right = self.width;
+        }
+        if y + 1 >= self.rows {
+            bottom = self.height;
+        }
+        [left, top, right, bottom]
+    }
+}
+
+/// What lies on a cell beside its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mark {
+    #[default]
+    None,
+    Selected,
+    /// The cursor, solid while the window has the keyboard.
+    Cursor {
+        solid: bool,
+    },
+}
+
+/// The part of the window that changed: left, top, width and height.
+pub type Damage = [u32; 4];
+
+#[derive(Default)]
+pub struct Screen {
+    cols: u16,
+    cells: Vec<(Cell, Mark)>,
+    /// Cells that are not as they were in the frame before.
+    fresh: Vec<bool>,
+    /// The same of the frame before: a buffer that comes back after two frames lacks both.
+    before: Vec<bool>,
+}
+
+impl Screen {
+    /// Takes a frame, with what `mark` says lies on each cell. Whether anything is to be painted.
+    pub fn take(&mut self, frame: &Buffer, mark: impl Fn(Position) -> Mark) -> bool {
+        let area = frame.area;
+        let count = frame.content.len();
+        if self.cols != area.width || self.cells.len() != count {
+            self.cols = area.width;
+            self.cells = vec![Default::default(); count];
+            self.before = vec![true; count];
+            self.fresh = vec![true; count];
+        }
+        for (i, (cell, was)) in frame.content.iter().zip(&mut self.cells).enumerate() {
+            let at = Position::new(
+                (i % usize::from(area.width)) as u16,
+                (i / usize::from(area.width)) as u16,
+            );
+            let mark = mark(at);
+            if was.0 != *cell || was.1 != mark {
+                // A wide character reaches over the next cell, before or after the change.
+                let wide = is_wide(&was.0) || is_wide(cell);
+                self.fresh[i] = true;
+                if wide && at.x + 1 < area.width {
+                    self.fresh[i + 1] = true;
+                }
+                *was = (cell.clone(), mark);
+            }
+        }
+        self.fresh.contains(&true)
+    }
+
+    /// Has all of it painted anew: the font or the window has another size.
+    pub fn forget(&mut self) {
+        self.fresh.fill(true);
+        self.before.fill(true);
+    }
+
+    /// Paints what `pixels` lacks, which shows what was painted `age` frames ago, or nothing of use when that is
+    /// 0. Returns what differs from the last frame.
+    pub fn paint(&mut self, pixels: &mut [u32], grid: &Grid, fonts: &mut Fonts, age: u8) -> Vec<Damage> {
+        let lacks = |i: usize| match age {
+            1 => self.fresh[i],
+            2 => self.fresh[i] || self.before[i],
+            _ => true,
+        };
+        let cols = usize::from(self.cols);
+        let mut damage = Vec::new();
+        for (y, row) in self.cells.chunks(cols.max(1)).enumerate() {
+            let first = y * cols;
+            let y = y as u16;
+            let mut x = 0;
+            while x < cols {
+                let span = self.span(first + x, cols - x);
+                if (first + x..first + x + span).any(lacks) {
+                    paint_cell(pixels, grid, fonts, (x as u16, y, span as u16), &row[x]);
+                }
+                x += span;
+            }
+            let fresh = &self.fresh[first..first + cols];
+            if let (Some(from), Some(to)) = (fresh.iter().position(|f| *f), fresh.iter().rposition(|f| *f)) {
+                // One more on the left, for the half of a wide character that changed on its right.
+                let from = from.saturating_sub(1);
+                let [left, top, right, bottom] = grid.background(from as u16, y, (to + 1 - from) as u16);
+                damage.push([left, top, right - left, bottom - top]);
+            }
+        }
+        std::mem::swap(&mut self.before, &mut self.fresh);
+        self.fresh.fill(false);
+        damage
+    }
+
+    /// How many cells the one at `i` takes, with `left` to the end of its row.
+    fn span(&self, i: usize, left: usize) -> usize {
+        if left < 2 {
+            return 1;
+        }
+        let covered = self.cells[i + 1].0.diff_option == CellDiffOption::Skip;
+        1 + usize::from(covered || is_wide(&self.cells[i].0))
+    }
+
+    /// The text of the cells from `from` to `to`, both included, in the columns of `area`: line by line, without
+    /// the blanks at their ends.
+    pub fn text(&self, area: Rect, from: Position, to: Position) -> String {
+        let mut lines = Vec::new();
+        for y in from.y..=to.y {
+            let first = if y == from.y { from.x } else { area.x };
+            let last = if y == to.y {
+                to.x
+            } else {
+                area.right().saturating_sub(1)
+            };
+            let mut line = String::new();
+            let mut x = first;
+            while x <= last && x < self.cols {
+                let i = usize::from(y) * usize::from(self.cols) + usize::from(x);
+                let Some((cell, _)) = self.cells.get(i) else { break };
+                line.push_str(cell.symbol());
+                x += self.span(i, usize::from(self.cols - x)) as u16;
+            }
+            line.truncate(line.trim_end().len());
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    /// The text that `selection` has now.
+    pub fn chosen(&self, selection: &Selection) -> String {
+        let ends = selection.ends(|at| self.letter(at));
+        ends.map_or_else(String::new, |(from, to)| self.text(selection.area, from, to))
+    }
+
+    /// The first character of the cell at `at`.
+    pub fn letter(&self, at: Position) -> char {
+        let i = usize::from(at.y) * usize::from(self.cols) + usize::from(at.x);
+        let cell = self.cells.get(i);
+        cell.and_then(|(cell, _)| cell.symbol().chars().next()).unwrap_or(' ')
+    }
+}
+
+fn is_wide(cell: &Cell) -> bool {
+    let symbol = cell.symbol();
+    symbol.len() > 1 && symbol.width() == 2
+}
+
+/// Paints one character over the cells it takes.
+fn paint_cell(
+    pixels: &mut [u32],
+    grid: &Grid,
+    fonts: &mut Fonts,
+    (x, y, span): (u16, u16, u16),
+    (cell, mark): &(Cell, Mark),
+) {
+    let (mut fg, mut bg) = colour::of(cell);
+    match mark {
+        Mark::Selected => bg = SELECTED,
+        Mark::Cursor { solid: true } => (fg, bg) = (GROUND, CURSOR),
+        _ => {}
+    }
+    let mut fill = |[left, top, right, bottom]: [u32; 4], colour: u32| {
+        for y in top..bottom.min(grid.height) {
+            let row = (y * grid.width) as usize;
+            pixels[row + left as usize..row + right.min(grid.width).max(left) as usize].fill(colour);
+        }
+    };
+    let area = grid.pixels(x, y, span);
+    if matches!(mark, Mark::Cursor { solid: true }) {
+        // Not over the edge of the window.
+        fill(grid.background(x, y, span), colour::of(cell).1);
+        fill(area, bg);
+    } else {
+        fill(grid.background(x, y, span), bg);
+    }
+    let [left, top, right, bottom] = area;
+    let metrics = fonts.cell;
+    let has = |modifier| cell.modifier.contains(modifier);
+    for (on, row) in [
+        (has(Modifier::UNDERLINED), metrics.underline),
+        (has(Modifier::CROSSED_OUT), metrics.strike),
+    ] {
+        if on {
+            fill([left, top + row, right, top + row + metrics.stroke], fg);
+        }
+    }
+    if *mark == (Mark::Cursor { solid: false }) {
+        let s = metrics.stroke;
+        for edge in [
+            [left, top, right, top + s],
+            [left, bottom - s, right, bottom],
+            [left, top, left + s, bottom],
+            [right - s, top, right, bottom],
+        ] {
+            fill(edge, CURSOR);
+        }
+    }
+
+    let style = Style {
+        bold: has(Modifier::BOLD),
+        italic: has(Modifier::ITALIC),
+    };
+    let glyph = fonts.glyph(cell.symbol(), style, span == 2);
+    let wide = (u32::from(span) * metrics.w) as usize;
+    let places = (top..bottom).flat_map(|y| (left..right).map(move |x| (y - top, x - left, y * grid.width + x)));
+    match glyph {
+        Glyph::Blank => {}
+        Glyph::Mask(mask) => {
+            for (y, x, at) in places {
+                let alpha = mask[y as usize * wide + x as usize];
+                if alpha > 0 {
+                    let pixel = &mut pixels[at as usize];
+                    *pixel = colour::mix(*pixel, fg, alpha);
+                }
+            }
+        }
+        Glyph::Colour(picture) => {
+            for (y, x, at) in places {
+                let over = picture[y as usize * wide + x as usize];
+                let pixel = &mut pixels[at as usize];
+                *pixel = colour::mix(*pixel, over, (over >> 24) as u8);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    fn fonts() -> Fonts {
+        Fonts::open("monospace", 15.0).unwrap()
+    }
+
+    /// A window of exactly `cols` by `rows` cells, and `more` pixels each way.
+    fn grid(fonts: &Fonts, cols: u32, rows: u32, more: u32) -> Grid {
+        Grid::new(fonts.cell.w * cols + more, fonts.cell.h * rows + more, fonts.cell)
+    }
+
+    fn plain(_: Position) -> Mark {
+        Mark::None
+    }
+
+    #[test]
+    fn a_place_in_the_window_is_a_cell() {
+        let fonts = fonts();
+        let grid = grid(&fonts, 10, 4, 5);
+        assert_eq!((grid.cols, grid.rows), (10, 4));
+        let (w, h) = (f64::from(fonts.cell.w), f64::from(fonts.cell.h));
+        assert_eq!(grid.at(2.0, 2.0), Position::new(0, 0));
+        assert_eq!(grid.at(2.0 + w, 2.0 + h * 1.5), Position::new(1, 1));
+        assert_eq!(grid.at(-40.0, 1e6), Position::new(0, 3), "the nearest one outside");
+        let tiny = Grid::new(1, 1, fonts.cell);
+        assert_eq!((tiny.cols, tiny.rows), (1, 1));
+    }
+
+    #[test]
+    fn a_painted_cell_has_its_colours_and_its_edge_reaches_the_window() {
+        let mut fonts = fonts();
+        let grid = grid(&fonts, 2, 1, 6);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buffer[(0, 0)]
+            .set_symbol("█")
+            .set_fg(Color::Rgb(9, 8, 7))
+            .set_bg(Color::Rgb(1, 2, 3));
+        let mut pixels = vec![0xdead; (grid.width * grid.height) as usize];
+        let mut screen = Screen::default();
+        assert!(screen.take(&buffer, plain));
+        let damage = screen.paint(&mut pixels, &grid, &mut fonts, 0);
+        assert_eq!(damage, [[0, 0, grid.width, grid.height]]);
+        let at = |x: u32, y: u32| pixels[(y * grid.width + x) as usize];
+        assert_eq!(at(0, 0), 0x0001_0203, "what is left over has the background");
+        assert_eq!(at(3, 3), 0x0009_0807);
+        assert_eq!(at(3 + fonts.cell.w, 3), GROUND);
+        assert!(!pixels.contains(&0xdead), "nothing is left out");
+    }
+
+    #[test]
+    fn only_what_changed_is_painted() {
+        let mut fonts = fonts();
+        let grid = grid(&fonts, 20, 3, 0);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 3));
+        let mut pixels = vec![0; (grid.width * grid.height) as usize];
+        let mut screen = Screen::default();
+        screen.take(&buffer, plain);
+        screen.paint(&mut pixels, &grid, &mut fonts, 0);
+        assert!(!screen.take(&buffer, plain), "the same frame again is nothing");
+        buffer[(5, 1)].set_symbol("x");
+        assert!(screen.take(&buffer, plain));
+        pixels.fill(0xdead);
+        let damage = screen.paint(&mut pixels, &grid, &mut fonts, 1);
+        let (w, h) = (fonts.cell.w, fonts.cell.h);
+        assert_eq!(damage, [[4 * w, h, 2 * w, h]]);
+        assert_eq!(pixels.iter().filter(|p| **p != 0xdead).count() as u32, w * h);
+
+        // The other buffer has not seen that one either.
+        buffer[(9, 2)].set_symbol("y");
+        assert!(screen.take(&buffer, plain));
+        pixels.fill(0xdead);
+        screen.paint(&mut pixels, &grid, &mut fonts, 2);
+        assert_eq!(pixels.iter().filter(|p| **p != 0xdead).count() as u32, 2 * w * h);
+    }
+
+    #[test]
+    fn a_wide_character_that_goes_takes_both_halves_along() {
+        let mut fonts = fonts();
+        let grid = grid(&fonts, 4, 1, 0);
+        let area = Rect::new(0, 0, 4, 1);
+        let blank = Buffer::empty(area);
+        let mut wide = blank.clone();
+        wide[(1, 0)].set_symbol("中");
+        let mut pixels = vec![0; (grid.width * grid.height) as usize];
+        let mut screen = Screen::default();
+        screen.take(&wide, plain);
+        screen.paint(&mut pixels, &grid, &mut fonts, 0);
+        assert!(pixels.iter().any(|p| *p != GROUND));
+        screen.take(&blank, plain);
+        screen.paint(&mut pixels, &grid, &mut fonts, 1);
+        assert!(pixels.iter().all(|p| *p == GROUND), "nothing of it stays");
+    }
+
+    #[test]
+    fn marks_are_seen() {
+        let mut fonts = fonts();
+        let grid = grid(&fonts, 3, 1, 0);
+        let buffer = Buffer::empty(Rect::new(0, 0, 3, 1));
+        let mut pixels = vec![0; (grid.width * grid.height) as usize];
+        let mut screen = Screen::default();
+        screen.take(&buffer, plain);
+        screen.paint(&mut pixels, &grid, &mut fonts, 0);
+        let mark = |solid| move |at: Position| if at.x == 1 { Mark::Cursor { solid } } else { Mark::None };
+        let count = |pixels: &[u32]| pixels.iter().filter(|p| **p == CURSOR).count() as u32;
+        assert!(screen.take(&buffer, mark(true)));
+        screen.paint(&mut pixels, &grid, &mut fonts, 1);
+        assert_eq!(count(&pixels), fonts.cell.w * fonts.cell.h);
+        assert!(screen.take(&buffer, mark(false)));
+        screen.paint(&mut pixels, &grid, &mut fonts, 1);
+        assert!(
+            (1..fonts.cell.w * fonts.cell.h).contains(&count(&pixels)),
+            "only its outline"
+        );
+        assert!(screen.take(&buffer, |_| Mark::Selected));
+        screen.paint(&mut pixels, &grid, &mut fonts, 1);
+        assert!(pixels.iter().all(|p| *p == SELECTED));
+    }
+
+    #[test]
+    fn text_is_read_back_from_the_cells() {
+        let area = Rect::new(0, 0, 12, 3);
+        let mut buffer = Buffer::empty(area);
+        for (y, line) in ["│one two  │", "│中文 x   │", "│three    │"].iter().enumerate() {
+            buffer.set_string(0, y as u16, line, ratatui::style::Style::new());
+        }
+        let mut screen = Screen::default();
+        screen.take(&buffer, plain);
+        let pane = Rect::new(1, 0, 9, 3);
+        let text = |from: (u16, u16), to: (u16, u16)| screen.text(pane, from.into(), to.into());
+        assert_eq!(text((1, 0), (3, 0)), "one");
+        assert_eq!(
+            text((5, 0), (4, 1)),
+            "two\n中文",
+            "without the blanks at the end of a line"
+        );
+        assert_eq!(text((5, 0), (5, 2)), "two\n中文 x\nthree");
+        assert_eq!(screen.letter((2, 0).into()), 'n');
+    }
+}
