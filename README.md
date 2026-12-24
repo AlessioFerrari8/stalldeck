@@ -16,7 +16,7 @@ The panes belong to a daemon that stalldeck starts for you, not to your terminal
 window, run `stalldeck` again, and they are all still there.
 
 - **Real terminals.** Each pane is a full terminal: colours, cursor and function keys, paste,
-  window title, scrollback. The agents' own interfaces work as they do anywhere.
+  window title, scrollback.
 - **Needs you.** Permission prompts and questions turn the card amber, with a desktop
   notification and the terminal bell.
 - **Context at a glance.** A gauge per agent shows how much of its context window the prompt
@@ -109,14 +109,19 @@ the pointer.
 | `Ctrl-] q` or `d`, or the terminal window closes | go on. The next `stalldeck` shows their screens and history, the alert log (with what was raised meanwhile) and the costs |
 | `Ctrl-] x` | that pane's program is hung up, and killed if it is still there 2 s later |
 | `stalldeck kill-server`, or `SIGTERM` to the daemon | the same, for every pane |
-| the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. One that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it |
+| the daemon dies (crash, `kill -9`) | their terminals close, which hangs them up. A pane's program that ignores that goes on: the next daemon lists it, and `Ctrl-] K` ends it |
 | reboot | everything ends; `stalldeck --last` opens new programs in the same directories |
 
-**A shell's background jobs can outlive their pane and `kill-server`, and nothing lists them.**
-What is ended is the pane's program and its process group. Tried with bash 5.2 in a shell
-pane, both for `Ctrl-] x` and for `kill-server`: a plain `sleep &` ended, one started with
-`nohup` or followed by `disown` went on. A closed tmux 3.5a pane left the same two. One
-started with `setsid` also outlived `kill-server`.
+A program that ends leaves its pane there, with its exit code, until you close or restart it.
+The daemon ends by itself when it has no pane and no terminal attached, and the costs and the
+alert log end with it.
+
+**A shell's background jobs can outlive their pane, `kill-server` and a daemon that dies, and
+nothing lists them.** What is ended is the pane's program and its process group. Tried with
+bash 5.2 in a shell pane, both for `Ctrl-] x` and for `kill-server`: a plain `sleep &` ended,
+one started with `nohup` or followed by `disown` went on. A closed tmux 3.5a pane left the
+same two. One started with `setsid` also outlived `kill-server`, and a `nohup`'d one a
+`kill -9` of the daemon.
 
 Logging out has not been tried. A system set to end your processes at logout ends the daemon
 with them.
@@ -184,7 +189,8 @@ empty) forces `mono`.
 A new pane's program is looked up on the `PATH` of the terminal that asks for it, and takes
 from that terminal `PATH`, `VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`,
 `DBUS_SESSION_BUS_ADDRESS`, `LANG` and `LC_*`. Every other variable, `SHELL` included, is the
-daemon's, which is that of the `stalldeck` that started it.
+daemon's, which is that of the `stalldeck` that started it, except `TERM` and `COLORTERM`,
+which stalldeck sets itself.
 
 ```
 stalldeck · cost by session (API-equivalent)
@@ -269,8 +275,10 @@ one. `kill-server` cannot reach it then: send `SIGTERM` to the `stalldeck __daem
   subscription it is not money you spent. Models without a known price are left out.
 - **The context percentage is an estimate.** The windows are constants per agent: a Claude
   session on the 1M window is measured against 200k until its context passes 200k.
-- **Claude Code is the tested path.** I have not seen a live Gemini or Codex pane linked to its
-  session. Neither exposes a permission state, so their cards are never amber for "needs you".
+- **No real agent has been run on this version.** The tests and the runs by hand use
+  stand-ins. Claude Code, Gemini CLI and Codex in a pane, and desktop notifications, are still
+  to be checked. Gemini and Codex expose no permission state, so their cards are never amber
+  for "needs you".
 - **A subset of the terminal protocol.** No kitty keyboard protocol (Shift+Enter arrives as
   Enter; in Claude Code type `\` then Enter), no inline images, no clipboard escape (OSC 52),
   and the mouse is not passed on to the programs.

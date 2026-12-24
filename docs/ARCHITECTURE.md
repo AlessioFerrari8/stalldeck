@@ -32,9 +32,10 @@ The daemon holds everything that has to outlive a terminal: the panes, the stats
 limits collector, the ledger, the alert log, the context levels and the files it keeps. A client
 holds what belongs to one terminal: theme, colour depth, prefix, focus, grid, zoom, sidebar,
 mode, dialogs, the flash line and a copy of what the daemon last sent. The start-up options of
-the daemon (`--home`, `--interval`, `--history`, `--no-notify`, `--socket`) come on its own
-command line from the client that starts it; a later client only compares them with the
-daemon's `Options` message and says which of its own were ignored.
+the daemon (`--home`, `--interval`, `--history`, `--no-notify`) come on its own command line
+from the client that starts it; a later client only compares them with the daemon's `Options`
+message and says which of its own were ignored. `--socket` goes on that command line too, but
+it is not compared: it chooses which daemon is meant.
 
 ## Modules
 
@@ -46,7 +47,7 @@ daemon's `Options` message and says which of its own were ignored.
 | `transport.rs` | the local endpoint: listen, accept, connect, who is on the other end, interrupt |
 | `proto/` | the messages: framing (`frame`), the first exchange (`handshake`), the rest, and the conversion to and from the model's types (`convert`) |
 | `hub.rs` | the daemon's state: panes, the last poll, ledger, alert log, context warnings, limit readings, layouts, what has to be written |
-| `daemon/` | the threads around the `Hub`: accept, one reader and one sender per client, the reaper, the keeper, the queues, requests, the process (`process`) and its log |
+| `daemon/` | the threads around the `Hub`: accept, one reader and one sender per client, the reaper, the keeper, the queues, requests, the audience (`audience`: who is attached, the whole states as last sent, the view the next client starts from, the hold on `last` during a load), the process (`process`) and its log |
 | `claims.rs` | which client's size a pane has |
 | `client/` | `link` (two threads and a socket), `remote` (the client's copy of the daemon), `attach` |
 | `ctl.rs` | `ls` and `kill-server` |
@@ -84,6 +85,7 @@ In the daemon:
 | `signals` | ends the daemon on `SIGTERM` and `SIGINT` | the signals |
 | `log` | writes `daemon.log` | a channel |
 | `files`, `endings` | only while there is something to write, or a program to end | the disk; the next time to look |
+| `stats-end` | only at the end: waits for the stats thread, so that the wait has a limit | the stats thread |
 | `pane-N`, `pane-N-read`, `pane-N-input`, per pane | parse the output; read the PTY; write to the PTY | a channel; the PTY; a channel |
 
 In a client:
@@ -91,13 +93,16 @@ In a client:
 | Thread | Does |
 |---|---|
 | main | `Deck`, the terminal, input, drawing |
+| `attach` | only while the client connects, also on `r`: reaches or starts the daemon and does the handshake, so that a daemon that hangs can be left alone |
 | `link-in` | reads and decodes messages into an inbox of 16, raises `dirty` |
 | `link-out` | writes what is queued; the queue has no limit |
 | `daemon-end` | only if this client started the daemon: reaps it if it ends first |
 
-**Hub locking.** The daemon's threads share one `Mutex<Hub>`. The order is the `Hub`, then a
-client's view, then a pane's emulator, then the short locks (what a screen publishes, a pane's
-sizes and watchers, an outbox, the reaper's).
+**Hub locking.** The daemon's threads share the `Hub` and, beside it, the `Audience`
+(`daemon/audience.rs`), each behind a `Mutex`. The order is the `Hub`, then the `Audience`
+(the two are taken together, by `Shared::with_hub` only), then a client's view, then a pane's
+emulator, then the short locks (what a screen publishes, a pane's sizes and watchers, an
+outbox, the reaper's).
 
 1. Every lock of the `Hub` goes through one helper that recovers a poisoned one. A panic while
    serving a client ends that connection only.
@@ -211,7 +216,7 @@ group gets no signal any more, since the system may have given the number to som
 What has left the group is not followed: a job that an interactive shell put in a group of its
 own, a `nohup`'d or `disown`ed one, a `setsid`, a server that went into the background. It gets
 whatever the shell passes on when it is hung up, and lives on otherwise, as when a terminal is
-closed. Nothing lists it.
+closed. Nothing lists it, also when it was the daemon that died.
 
 ### A daemon that dies
 
@@ -224,6 +229,10 @@ ones at once, and with each one its group when it leads it, as in its pane. The 
 checked again right before the signal, so a recycled pid is refused. Nothing is killed
 unasked.
 
+Only the pane's own program is recorded. Once that one is gone, what it started is not listed,
+even if it still runs. When it goes between the list and `y`, the rest of its group is neither
+ended nor listed.
+
 ### Private state and environment
 
 The state directory is created `0700`; `daemon.log`, `panes.json`, `last`, layouts and the
@@ -233,11 +242,12 @@ times, never a pane's bytes; the panic hook logs the thread and the place in the
 message, which can hold pane text.
 
 A pane inherits the daemon's environment, which is that of the client that started it. With
-every request that starts a program the client sends its folder and a short list of variables
-(`PATH`, `VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`,
-`DBUS_SESSION_BUS_ADDRESS`, `LANG`, `LC_*`); the daemon filters it again and applies it to those
-panes only. A variable of the list that the client did not send is unset. The program is looked
-up on the pane's `PATH`; `$SHELL` is the daemon's. `TERM=xterm-256color` and
+every request that starts a program the client sends a short list of variables (`PATH`,
+`VIRTUAL_ENV`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`,
+`LANG`, `LC_*`); the daemon filters it again and applies it to those panes only. The request
+for a new pane also carries the folder chosen for it; a restart takes the pane's own folder,
+and a layout the saved ones. A variable of the list that the client did not send is unset. The
+program is looked up on the pane's `PATH`; `$SHELL` is the daemon's. `TERM=xterm-256color` and
 `COLORTERM=truecolor` are set for every pane, whatever the client's terminal can show: `--color`
 changes what the client draws of the deck, not what runs in the panes. Desktop notifications are
 sent by the daemon; the bell is rung by each client.
@@ -559,8 +569,10 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
 ## Keys, modes and the mouse
 
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
-`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `Help` and `Leftovers`. `Rename` and `SaveLayout` edit a line like `NewDir` (a paste loses its line breaks); `Costs`, `Inspect` and `Help`
-close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
+`NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `Help` and `Leftovers`.
+`Rename` and `SaveLayout` edit a line: they take characters, Backspace and a paste, which loses
+its line breaks. Only `SaveLayout` has `Ctrl-U`; neither has `Tab`, the arrows or `Ctrl-W`.
+`Costs`, `Inspect` and `Help` close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
 that arrives while it is open moves `sel` down one, so the highlight stays on the same entry
 (on the oldest, if that one fell off the full log); `↑` `↓`
 (or `k` `j`) move, `Enter` focuses the pane whose id the entry carries if that pane is still
@@ -634,17 +646,18 @@ If the connection is lost, the client does not quit: the footer shows `daemon go
 
 `ratatui::try_init` installs a panic hook that restores only raw mode and the alternate screen;
 `main` adds one that first switches off bracketed paste and mouse capture. Signals are
-registered once the client has attached: before that there is no screen to restore, and they end
-the process at once. Raw mode hides Ctrl-C from the kernel, so `SIGTERM`, `SIGHUP` and `SIGINT`
+registered once the client has attached and its first panes are open, right before the screen
+is taken: until then there is no screen to restore, and they end the process at once. Raw mode hides Ctrl-C from the kernel, so `SIGTERM`, `SIGHUP` and `SIGINT`
 come from `kill`, a closing terminal or a shutdown; `signal-hook` raises a flag and the loop
 leaves by the normal way. A second signal ends the process at once, in case the loop is stuck on
 a blocked terminal.
 
 A terminal that goes away ends the client the same way. `SIGHUP` alone is not enough: once the
 terminal hangs up, crossterm's event reader loops for ever on reads that return nothing. `main`
-therefore opens `/dev/tty` once and waits on it itself (`wait_tty`, 25 ms): a hang-up ends the
-loop, and crossterm is never asked while nothing is there. Leaving then writes with functions
-that do not panic on a terminal that is gone.
+therefore opens `/dev/tty` once (`platform::TtyWatch`) and waits on it itself
+(`platform::tty_state`, 25 ms): a hang-up ends the loop, and crossterm is never asked while
+nothing is there. Leaving then writes with functions that do not panic on a terminal that is
+gone.
 
 Errors that need no screen (a bad `--prefix`, an unknown pane spec, no terminal, no daemon for
 `attach`) are reported before the terminal is touched.
@@ -721,7 +734,7 @@ escape (OSC 52).
   `demo/demo.tape` records the GIF in the README.
 
 Not covered by tests: the stats source against real transcripts, mouse handling in a real
-terminal, desktop notifications, and a live Gemini CLI or Codex CLI pane.
+terminal, desktop notifications, and a live Claude Code, Gemini CLI or Codex CLI pane.
 
 ## Checked by hand
 
@@ -786,3 +799,5 @@ agent and no test may start the real programs:
   200 lines — not checked.
 - Gemini CLI to a first answer — not checked.
 - Codex CLI to a first answer — not checked.
+- A desktop notification raised by the daemon — not checked (every run with a daemon used
+  `--no-notify`).
