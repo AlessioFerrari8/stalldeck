@@ -55,6 +55,8 @@ pub struct TapSetup {
     pub exe: PathBuf,
     /// Where the settings file and the tap's state files go.
     pub limits_dir: PathBuf,
+    /// Whether that lies in stalldeck's own runtime directory, not where `STALLDECK_LIMITS_DIR` says.
+    pub in_runtime_dir: bool,
     pub mode: TapMode,
     /// Claude's configuration directory, where the user's `settings.json` is.
     pub claude_root: PathBuf,
@@ -67,6 +69,7 @@ impl TapSetup {
             enabled: false,
             exe: PathBuf::new(),
             limits_dir: PathBuf::new(),
+            in_runtime_dir: false,
             mode: TapMode::Auto,
             claude_root: PathBuf::new(),
         }
@@ -84,7 +87,9 @@ impl TapSetup {
         let value = env(MODE_VAR).map(|v| v.to_string_lossy().into_owned());
         let (mode, note) = TapMode::parse(value.as_deref());
         notes.extend(note);
-        let limits_dir = match env("STALLDECK_LIMITS_DIR").filter(|v| !v.is_empty()) {
+        let chosen = env("STALLDECK_LIMITS_DIR").filter(|v| !v.is_empty());
+        let in_runtime_dir = chosen.is_none();
+        let limits_dir = match chosen {
             // Taken from the deck's directory, so it never depends on a pane's.
             Some(dir) => Some(cwd.join(dir)),
             // Nothing is made here: `plan` makes and checks it when a pane is tapped.
@@ -104,6 +109,7 @@ impl TapSetup {
             enabled: exe.is_some() && limits_dir.is_some(),
             exe: exe.unwrap_or_default(),
             limits_dir: limits_dir.unwrap_or_default(),
+            in_runtime_dir,
             mode,
             claude_root: claude_root(env, home),
         };
@@ -191,13 +197,8 @@ fn write_settings(setup: &TapSetup) -> io::Result<String> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not UTF-8", p.display())))
     };
     let (exe, dir) = (text(&setup.exe)?, text(&setup.limits_dir)?);
-    // The runtime directory may not exist yet: one missing level above is made private too,
-    // as `stalldeck __statusline` does.
-    if let Some(parent) = setup.limits_dir.parent()
-        && !parent.as_os_str().is_empty()
-        && std::fs::symlink_metadata(parent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    {
-        runtime::ensure_dir(parent)?;
+    if let Some(parent) = setup.limits_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ready_parent(parent, setup.in_runtime_dir)?;
     }
     runtime::ensure_dir(&setup.limits_dir)?;
     let command = format!("{} __statusline {}", sh_quote(&exe), sh_quote(&dir));
@@ -206,6 +207,19 @@ fn write_settings(setup: &TapSetup) -> io::Result<String> {
     platform::write_private(&file, body.to_string().as_bytes())
         .map_err(|e| io::Error::new(e.kind(), format!("cannot write {}: {e}", file.display())))?;
     text(&file)
+}
+
+/// Sees to the directory that the limits directory is in: whoever can write there can put another one in its
+/// place, with a settings file that names the program Claude runs. Stalldeck's `own` is private or refused.
+/// One of the user's choice is left as it is, but nobody else may be able to swap what is in it. One missing
+/// level is made private, as `stalldeck __statusline` does.
+fn ready_parent(parent: &Path, own: bool) -> io::Result<()> {
+    let missing = std::fs::symlink_metadata(parent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if own || missing {
+        runtime::ensure_dir(parent)
+    } else {
+        platform::is_safe_dir(parent)
+    }
 }
 
 /// Claude's configuration directory, by stalltop's rule (not by calling it, so that the tap
@@ -228,22 +242,25 @@ pub fn claude_root(env: Env, home: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::testing::{TempDir, mode_of, script, symlink};
+    use crate::platform::testing::{TempDir, mode_of, script, set_mode, symlink};
     use std::ffi::OsString;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|a| a.to_string()).collect()
     }
 
-    /// A tap on `base`: limits in `base/limits`, the Claude root in `base/root`, a project in
-    /// `base/project`.
+    /// A tap on `base`: limits in `base/limits`, as if chosen there, the Claude root in `base/root`, a
+    /// project in `base/project`.
     fn setup(base: &TempDir) -> TapSetup {
+        // Whatever the umask is: a limits directory is refused where others can write.
+        set_mode(base.path(), 0o755).unwrap();
         std::fs::create_dir_all(base.path().join("root")).unwrap();
         std::fs::create_dir_all(base.path().join("project/.claude")).unwrap();
         TapSetup {
             enabled: true,
             exe: PathBuf::from("/opt/stalldeck/bin/stalldeck"),
             limits_dir: base.path().join("limits"),
+            in_runtime_dir: false,
             mode: TapMode::Auto,
             claude_root: base.path().join("root"),
         }
@@ -455,7 +472,7 @@ mod tests {
         let mut setup = setup(&base);
         // Readable by others.
         std::fs::create_dir(&setup.limits_dir).unwrap();
-        crate::platform::testing::set_mode(&setup.limits_dir, 0o755).unwrap();
+        set_mode(&setup.limits_dir, 0o755).unwrap();
         let mut cases = Vec::new();
         if mode_of(&setup.limits_dir).is_some() {
             cases.push(setup.limits_dir.clone());
@@ -475,6 +492,52 @@ mod tests {
             assert!(note.contains(&dir.display().to_string()), "{note}");
             assert!(note.contains("tap skipped"), "{note}");
             assert!(!dir.join(SETTINGS).exists());
+        }
+    }
+
+    /// What another user puts there would be run by Claude: the file names the program of the status line.
+    #[test]
+    fn nothing_is_written_below_a_directory_of_somebody_elses_making() {
+        let base = TempDir::new("launch-parent");
+        let mut setup = setup(&base);
+        let (open, real, link) = (
+            base.path().join("open"),
+            base.path().join("real"),
+            base.path().join("link"),
+        );
+        std::fs::create_dir(&open).unwrap();
+        set_mode(&open, 0o777).unwrap();
+        crate::runtime::ensure_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        let mut cases = vec![(&link, true, "a runtime directory that is a symlink")];
+        // Where there are modes.
+        if mode_of(&open).is_some() {
+            cases.push((&open, true, "a runtime directory others can write to"));
+            cases.push((&open, false, "a directory of the user's choice others can write to"));
+        }
+        for (parent, in_runtime_dir, what) in cases {
+            (setup.limits_dir, setup.in_runtime_dir) = (parent.join("limits"), in_runtime_dir);
+            let p = plan(&setup, Kind::Claude, &project(&base), &s(&["--continue"]));
+            assert_eq!(p.args, s(&["--continue"]), "{what}");
+            let note = p.note.unwrap_or_default();
+            assert!(note.contains(&parent.display().to_string()), "{what}: {note}");
+            assert!(note.contains("tap skipped"), "{what}: {note}");
+            assert!(!setup.limits_dir.exists(), "{what}: nothing was made");
+        }
+    }
+
+    #[test]
+    fn a_directory_of_the_users_choice_need_not_be_private() {
+        let base = TempDir::new("launch-chosen");
+        let mut setup = setup(&base);
+        let (chosen, link) = (base.path().join("chosen"), base.path().join("link"));
+        std::fs::create_dir(&chosen).unwrap();
+        set_mode(&chosen, 0o755).unwrap();
+        symlink(&chosen, &link).unwrap();
+        for parent in [chosen, link] {
+            setup.limits_dir = parent.join("limits");
+            let p = plan(&setup, Kind::Claude, &project(&base), &[]);
+            assert_eq!(p.args, tapped(&setup, &[]), "{:?}", p.note);
         }
     }
 
@@ -507,6 +570,7 @@ mod tests {
         assert!(tap.enabled);
         assert_eq!(tap.mode, TapMode::Auto);
         assert_eq!(tap.limits_dir, limits);
+        assert!(!tap.in_runtime_dir);
         assert_eq!(tap.exe, PathBuf::from("/bin/stalldeck"));
         assert_eq!(tap.claude_root, base.path().join(".claude"));
         assert_eq!(notes, [note]);
@@ -514,6 +578,21 @@ mod tests {
         let (tap, notes) = TapSetup::from_parts(&env, None, Path::new("/deck"), Err(io::Error::other("gone")));
         assert!(!tap.enabled);
         assert!(notes.iter().any(|n| n.contains("tap skipped")), "{notes:?}");
+    }
+
+    #[test]
+    fn without_a_choice_the_limits_are_in_the_runtime_directory() {
+        for chosen in [None, Some("")] {
+            let env = move |name: &str| match name {
+                "STALLDECK_LIMITS_DIR" => chosen.map(OsString::from),
+                "XDG_RUNTIME_DIR" => Some(OsString::from("/run/me")),
+                _ => None,
+            };
+            let (tap, _) = TapSetup::from_parts(&env, None, Path::new("/deck"), Ok("/bin/stalldeck".into()));
+            assert!(tap.in_runtime_dir, "{chosen:?}");
+            let own = platform::runtime_dir(&env).unwrap();
+            assert_eq!(tap.limits_dir.parent(), Some(own.as_path()), "{chosen:?}");
+        }
     }
 
     #[test]

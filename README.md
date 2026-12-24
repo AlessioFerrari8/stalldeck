@@ -254,7 +254,8 @@ On Linux:
 | `daemon.log` (no pane content), `panes.json` (the pid and command of each running program) | `$XDG_STATE_HOME/stalldeck`, else `~/.local/state/stalldeck` |
 
 With `--socket` the lock files sit beside the socket you name. `STALLDECK_LIMITS_DIR` moves the
-tap's files. Screens and history are held in the daemon's memory only.
+tap's files; where another user could swap them, Claude is started without the tap and the alert log
+says so. Screens and history are held in the daemon's memory only.
 
 If something removes the socket while the daemon runs, `stalldeck` says so and starts no second
 one. `kill-server` cannot reach it then: send `SIGTERM` to the `stalldeck __daemon` process.

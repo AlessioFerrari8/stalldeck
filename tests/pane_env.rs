@@ -95,7 +95,8 @@ fn the_daemons_environment_decides_the_tap() {
     );
     std::fs::write(&claude, script).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let limits = scene.path("daemon-limits");
+    // In a directory only this user can write to, whatever the umask is.
+    let limits = scene.path("run/daemon-limits");
     let _daemon = daemon_with(&scene, &[("STALLDECK_LIMITS_DIR", limits.to_str().unwrap())]);
     let mut client = scene.attach();
     let elsewhere = scene.path("client-limits");

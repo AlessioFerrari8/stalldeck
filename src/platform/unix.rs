@@ -163,8 +163,8 @@ pub fn is_private_dir(path: &Path) -> io::Result<()> {
     check_private_dir(path, my_euid())
 }
 
-/// Checks a directory of the user's own choice for the daemon's socket: nobody else may be able to put
-/// another one in its place. Its mode is left as it is. Every refusal names the path.
+/// Checks a directory of the user's own choice, for the daemon's socket or what the tap writes: nobody else
+/// may be able to put something else in their place. Its mode is left as it is. Every refusal names the path.
 pub fn is_safe_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // Through a symlink, which is the user's too.

@@ -517,7 +517,9 @@ nothing, always exiting 0. One file per session, so an idle pane cannot overwrit
 files older than 24 h are swept. `STALLDECK_CLAUDE_TAP` (`auto`, `always`, `never`; case does not matter, anything else
 is `auto` with an alert), read from the daemon's environment, decides whether to tap; in `auto` a `statusLine` in Claude's root settings or the project's two files
 (read as small regular files only; the Claude root's file is followed through a symlink, the project's never) leaves the pane untapped with one alert. A `--settings`
-argument of the user's wins. A status line set by an organization's managed settings outranks
+argument of the user's wins. Nor is a pane tapped when somebody else could have put the limits directory
+there: the runtime directory it is in has to be private, one named with `STALLDECK_LIMITS_DIR` must be where no
+other user can swap it. A status line set by an organization's managed settings outranks
 the tap and cannot be seen from here.
 
 **Where it runs.** `limits::Collector` runs on the stats thread right after `collect`, at the

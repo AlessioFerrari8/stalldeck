@@ -2590,13 +2590,16 @@ mod tests {
         assert_eq!(h.panes[0].exit_code(), Some(4));
     }
 
-    /// A tap on `base`: limits in `base/limits`, the Claude root in `base/root`.
+    /// A tap on `base`: limits in `base/limits`, as if chosen there, the Claude root in `base/root`.
     fn tap_on(base: &TempDir) -> TapSetup {
+        // Whatever the umask is: a limits directory is refused where others can write.
+        testing::set_mode(base.path(), 0o755).unwrap();
         std::fs::create_dir_all(base.path().join("root")).unwrap();
         TapSetup {
             enabled: true,
             exe: PathBuf::from("/opt/stalldeck/bin/stalldeck"),
             limits_dir: base.path().join("limits"),
+            in_runtime_dir: false,
             mode: launch::TapMode::Auto,
             claude_root: base.path().join("root"),
         }
