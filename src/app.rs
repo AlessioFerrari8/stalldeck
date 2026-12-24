@@ -1906,6 +1906,11 @@ impl Deck {
     pub fn leave_marks(&mut self) {
         if let Some(pane) = self.marked_pane() {
             self.mark(pane, MarkOp::Clear);
+            // A search line has marked nothing of its own, so the daemon would leave the view where it is, and
+            // scroll mode, from which it may have been opened, may have moved it.
+            if matches!(self.mode, Mode::Search { .. }) {
+                self.outgoing.push(ClientMsg::Scroll { pane, by: i32::MIN });
+            }
             self.mode = Mode::Normal;
         }
     }
@@ -3813,6 +3818,12 @@ mod tests {
         mark(pane, MarkOp::Find { pattern, older })
     }
 
+    /// What leaving a search line asks for.
+    fn left(pane: PaneId) -> Vec<ClientMsg> {
+        let by = i32::MIN;
+        vec![mark(pane, MarkOp::Clear), ClientMsg::Scroll { pane, by }]
+    }
+
     fn typing(d: &mut Deck, text: &str) {
         for c in text.chars() {
             d.on_key(key(c));
@@ -3869,12 +3880,15 @@ mod tests {
             from_copy: None,
         };
         assert_eq!(d.mode, open);
-        // An empty search is none, and a paste is typed into the line.
+        // An empty search is none. Given up, it has marked nothing that the daemon would take the view back
+        // from, so the step to the live screen is asked for, as scroll mode's own `Esc` does.
         d.on_key(KeyCode::Enter.into());
-        assert_eq!(
-            (d.mode.clone(), d.take_outgoing()),
-            (Mode::Normal, vec![mark(1, MarkOp::Clear)])
-        );
+        assert_eq!((d.mode.clone(), d.take_outgoing()), (Mode::Normal, left(1)));
+        d.command(KeyCode::Char('['));
+        d.on_key(key('/'));
+        d.on_key(KeyCode::Esc.into());
+        assert_eq!((d.mode.clone(), d.take_outgoing()), (Mode::Normal, left(1)));
+        // A paste is typed into the line.
         d.command(KeyCode::Char('/'));
         d.on_paste("a\r\nb");
         d.on_key(KeyCode::Enter.into());
@@ -3886,10 +3900,7 @@ mod tests {
         // So does a click on the other pane, and the pane going.
         d.command(KeyCode::Char('/'));
         d.click(0);
-        assert_eq!(
-            (d.mode.clone(), d.take_outgoing()),
-            (Mode::Normal, vec![mark(2, MarkOp::Clear)])
-        );
+        assert_eq!((d.mode.clone(), d.take_outgoing()), (Mode::Normal, left(2)));
         d.command(KeyCode::Char('/'));
         d.list(&[2]);
         assert_eq!(d.mode, Mode::Normal);
