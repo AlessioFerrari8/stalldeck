@@ -17,8 +17,8 @@ use crate::model::{Session, Status};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
     ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView, MarkOp,
-    PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, REPORT_MINOR, ReplyBody, Request, TermCaps, UiState,
-    WireKind, decode, read_frame, write_frame,
+    Motion, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, PickUnit, REPORT_MINOR, ReplyBody, Request,
+    TermCaps, UiState, WireKind, decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
 use crate::screen::TURN_WITHIN;
@@ -2507,6 +2507,82 @@ fn a_search_marks_the_match_for_that_client_alone_and_holds_its_view_there() {
     first.picture_until(pane, "the live screen", |p| {
         p.offset == 0 && !marked(p).concat().contains('[')
     });
+}
+
+/// What the daemon says was copied.
+fn copied(client: &mut TestClient, pane: PaneId) -> String {
+    client.send(&ClientMsg::Mark { pane, op: MarkOp::Copy });
+    client.recv_until("the text", |msg| match msg {
+        DaemonMsg::Copied { text, .. } => Some(text),
+        _ => None,
+    })
+}
+
+#[test]
+fn what_is_selected_with_the_keys_or_the_mouse_is_marked_and_sent_back_as_text() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some(pane) = client.run("seq 1000 1200; printf 'ready '; exec cat") else {
+        return;
+    };
+    daemon.prints(pane, "ready");
+    shows(&mut client, pane, (20, 60));
+    let mark = |client: &TestClient, op| client.send(&ClientMsg::Mark { pane, op });
+
+    // The cursor starts on the program's, at the end of `ready `.
+    mark(&client, MarkOp::Cursor);
+    client.picture_until(pane, "the cursor", |p| p.frame.cursor == Some((19, 6)));
+    for motion in [Motion::Up, Motion::LineStart] {
+        mark(&client, MarkOp::Move(motion));
+    }
+    mark(&client, MarkOp::Select { lines: true });
+    mark(&client, MarkOp::Move(Motion::Up));
+    client.picture_until(pane, "two lines marked", |p| {
+        let rows = marked(p);
+        rows[17].starts_with("[1199 ") && rows[18].starts_with("[1200 ") && rows[19] == "ready"
+    });
+    assert_eq!(copied(&mut client, pane), "1199\n1200");
+    mark(&client, MarkOp::Clear);
+    client.picture_until(pane, "the marks gone", |p| !marked(p).concat().contains('['));
+
+    // With the mouse: dragged above the view, which moves, and let go of when the text is asked for.
+    mark(
+        &client,
+        MarkOp::Press {
+            row: 0,
+            col: 3,
+            unit: PickUnit::Cell,
+        },
+    );
+    mark(&client, MarkOp::Drag { row: -2, col: 0 });
+    client.picture_until(pane, "two rows up", |p| {
+        p.offset == 2 && marked(p)[0].starts_with("[1180 ")
+    });
+    assert_eq!(copied(&mut client, pane), "1180\n1181\n1182");
+    // The drag has moved the view, which stays there, unheld: output moves it no more than any other.
+    client.picture_until(pane, "the same view", |p| {
+        p.offset == 2 && marked(p)[2].starts_with("[1182")
+    });
+    mark(&client, MarkOp::Clear);
+    client.picture_until(pane, "the marks gone", |p| !marked(p).concat().contains('['));
+    client.scroll(pane, i32::MIN);
+    client.picture_until(pane, "the live screen", |p| p.offset == 0);
+
+    // A drag that does not move the view lets it go back to the live screen, the mark staying on its text.
+    mark(
+        &client,
+        MarkOp::Press {
+            row: 19,
+            col: 0,
+            unit: PickUnit::Word,
+        },
+    );
+    client.picture_until(pane, "the word", |p| marked(p)[19] == "[ready]");
+    assert_eq!(copied(&mut client, pane), "ready");
+    for line in ["a", "b"] {
+        client.type_line(pane, line);
+    }
+    client.picture_until(pane, "no mark after typing", |p| !marked(p).concat().contains('['));
 }
 
 #[test]

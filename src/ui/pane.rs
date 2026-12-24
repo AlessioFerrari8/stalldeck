@@ -25,6 +25,15 @@ pub struct Place {
     pub waiting: usize,
 }
 
+/// Whose cursor a pane is drawn with: none, the program's while the view is live, or the one that selects,
+/// which the daemon puts in the picture, live or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorOf {
+    None,
+    Program,
+    Keys,
+}
+
 /// Draws the pane and returns where the cursor goes, when it is shown.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -33,7 +42,7 @@ pub fn render(
     pane: &RemotePane,
     info: &Info,
     place: Place,
-    show_cursor: bool,
+    cursor_of: CursorOf,
     now: DateTime<Utc>,
     zone: FixedOffset,
 ) -> Option<(u16, u16)> {
@@ -56,7 +65,11 @@ pub fn render(
     f.render_widget(line, row);
 
     let cursor = picture.and_then(|p| draw_frame(f.buffer_mut(), inside, &p.frame));
-    cursor.filter(|_| show_cursor && offset == 0 && !info.exited)
+    cursor.filter(|_| match cursor_of {
+        CursorOf::None => false,
+        CursorOf::Program => offset == 0 && !info.exited,
+        CursorOf::Keys => true,
+    })
 }
 
 /// A part of a title line, and how long it stays when there is no room for all: the lowest goes first.
@@ -634,7 +647,7 @@ mod tests {
         let (now, zone) = (chrono::Utc::now(), FixedOffset::east_opt(0).unwrap());
         terminal
             .draw(|f| {
-                render(f, rect, pane, &info(), ALONE, false, now, zone);
+                render(f, rect, pane, &info(), ALONE, CursorOf::None, now, zone);
             })
             .unwrap();
         let buf = terminal.backend().buffer();

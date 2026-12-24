@@ -8,16 +8,40 @@ use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
 use crate::proto::{
-    ClientMsg, DaemonMsg, Leftover, MARK_MINOR, MarkOp, PaneId, REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR,
-    WireLeftoverEnd,
+    ClientMsg, DaemonMsg, Leftover, MARK_MINOR, MarkOp, Motion, PaneId, PickUnit, REPORT_MINOR, ReplyBody, Request,
+    UiState, WHEEL_MINOR, WireLeftoverEnd,
 };
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Whether copy mode selects, and then whether by whole lines.
+pub type Selecting = Option<bool>;
+
+/// What the user has copied, on its way to the clipboard.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Copied {
+    pub text: String,
+    /// Selected with the mouse: a window keeps that for its middle click too.
+    pub by_mouse: bool,
+}
+
+/// A button held down on a pane, and what a drag from there takes.
+struct Grip {
+    pane: PaneId,
+    /// The cell the pointer was last at, as (row, column) of the pane's screen.
+    at: (i32, u16),
+    unit: PickUnit,
+    /// Whether the daemon has been told: a click that goes nowhere selects nothing.
+    started: bool,
+}
+
+/// How close in time the clicks on one cell come to count as one double or triple click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// The longest text that can be searched for, in characters.
 const SEARCH_CHARS: usize = 200;
@@ -72,6 +96,16 @@ pub enum Mode {
     Search {
         pane: PaneId,
         input: String,
+        /// Set when it was opened from copy mode, which it goes back to.
+        from_copy: Option<Selecting>,
+    },
+    /// Moving a cursor in the text of this pane, to select and copy.
+    Copy {
+        pane: PaneId,
+        selecting: Selecting,
+        /// What was last searched for from here, and which match of how many the cursor went to.
+        pattern: Option<String>,
+        found: Option<(u32, u32)>,
     },
     /// At a match of `pattern` in the history of this pane. `found` is which one, counted from the newest, of
     /// how many, both 0 with none, once the daemon has said.
@@ -286,6 +320,15 @@ pub struct Deck {
     pub osc52: Osc52,
     /// Text that is to go to the clipboard: the main loop sees to it and takes it.
     pub pending_copy: Option<String>,
+    /// What the user has selected and copied, for the client to put on the clipboard.
+    pub copied: Option<Copied>,
+    /// The copies asked for and not answered yet, each with whether the mouse made it.
+    copy_asked: VecDeque<bool>,
+    grip: Option<Grip>,
+    /// The clicks that came in a row on one cell, and when and where the last one was.
+    clicks: (u32, Option<(Instant, PaneId, u16, u16)>),
+    /// The pane in which what the mouse selected is still marked.
+    highlight: Option<PaneId>,
     /// The request the user is asked about, under `--osc52 ask`.
     wish: Option<Wish>,
     /// Leaving was found in what had been held, once it was let go: the main loop leaves.
@@ -411,6 +454,11 @@ impl Deck {
             pending_bell: false,
             osc52: Osc52::Off,
             pending_copy: None,
+            copied: None,
+            copy_asked: VecDeque::new(),
+            grip: None,
+            clicks: (0, None),
+            highlight: None,
             wish: None,
             pending_detach: false,
             looking: true,
@@ -438,6 +486,8 @@ impl Deck {
         (self.lost, self.flash, self.refusal) = (None, None, None);
         (self.awaited, self.renaming) = (None, None);
         (self.wish, self.pending_copy) = (None, None);
+        (self.grip, self.highlight, self.copied) = (None, None, None);
+        self.copy_asked.clear();
         (self.listed, self.reported) = (false, None);
         self.shown.clear();
         self.outgoing.clear();
@@ -658,12 +708,13 @@ impl Deck {
             Some(Effect::Bell) => self.pending_bell |= self.bell,
             Some(Effect::Clipboard { pane, text }) => self.copy_wanted(pane, text),
             Some(Effect::Found { pane: of_pane, at, of }) => {
-                if let Mode::Found { pane, found, .. } = &mut self.mode
+                if let Mode::Found { pane, found, .. } | Mode::Copy { pane, found, .. } = &mut self.mode
                     && *pane == of_pane
                 {
                     *found = Some((at, of));
                 }
             }
+            Some(Effect::Copied { text, cut, .. }) => self.copy_came(text, cut),
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
                     self.answered(asked, result);
@@ -734,6 +785,8 @@ impl Deck {
         self.held.clear();
         self.outgoing.clear();
         (self.wish, self.pending_copy) = (None, None);
+        (self.grip, self.highlight, self.copied) = (None, None, None);
+        self.copy_asked.clear();
     }
 
     /// Takes on a view that was saved, as soon as its pane is in the list.
@@ -1062,6 +1115,7 @@ impl Deck {
         if self.answer_copy(&key) {
             return Action::None;
         }
+        self.unhighlight();
         if self.holds_input() {
             return self.hold(Typed::Key(key));
         }
@@ -1080,7 +1134,7 @@ impl Deck {
                     self.on_scroll_key(KeyCode::Esc.into());
                     return self.on_chord(command);
                 }
-                Mode::Found { .. } => {
+                Mode::Found { .. } | Mode::Copy { .. } => {
                     self.leave_marks();
                     return self.on_chord(command);
                 }
@@ -1202,8 +1256,17 @@ impl Deck {
                 self.mode = Mode::Normal;
                 Action::None
             }
-            Mode::Search { pane, input } => {
-                self.on_search_key(key, pane, input);
+            Mode::Search { pane, input, from_copy } => {
+                self.on_search_key(key, pane, input, from_copy);
+                Action::None
+            }
+            Mode::Copy {
+                pane,
+                selecting,
+                pattern,
+                found,
+            } => {
+                self.on_copy_key(key, pane, selecting, pattern, found);
                 Action::None
             }
             Mode::Found { pane, pattern, .. } => {
@@ -1432,6 +1495,7 @@ impl Deck {
                 }
             }
             KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('v') => self.open_copy(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('K') => self.ask(Asked::Leftovers, Request::Leftovers),
             _ if is_detach(&key) => return Action::Detach,
@@ -1453,6 +1517,7 @@ impl Deck {
         let page = i32::from(seen.saturating_sub(1).max(1));
         let by = match key.code {
             KeyCode::Char('/') => return self.open_search(),
+            KeyCode::Char('v') => return self.open_copy(),
             KeyCode::Up | KeyCode::Char('k') => 1,
             KeyCode::Down | KeyCode::Char('j') => -1,
             KeyCode::PageUp => page,
@@ -1469,31 +1534,81 @@ impl Deck {
         self.outgoing.push(ClientMsg::Scroll { pane, by });
     }
 
-    /// Opens the search line for the focused pane. The daemon does the searching: one from before protocol
-    /// 2.4 cannot.
-    fn open_search(&mut self) {
-        let Some(pane) = self.focused() else { return };
+    /// The focused pane, when the daemon can keep marks in it: one from before protocol 2.4 cannot, and then
+    /// the footer says so.
+    fn markable(&mut self) -> Option<PaneId> {
+        let pane = self.focused()?;
         if self.remote.minor < MARK_MINOR {
-            self.flash("the running daemon is too old to search · stalldeck kill-server ends it and its panes");
-            return;
+            let why = "the running daemon is too old to search or copy";
+            self.flash(format!("{why} · stalldeck kill-server ends it and its panes"));
+            return None;
         }
+        Some(pane)
+    }
+
+    /// Whether what the mouse selects is selected by the daemon, which an older one cannot.
+    pub fn selects(&self) -> bool {
+        self.remote.minor >= MARK_MINOR
+    }
+
+    /// Opens the search line for the focused pane.
+    fn open_search(&mut self) {
+        let Some(pane) = self.markable() else { return };
         self.mode = Mode::Search {
             pane,
             input: String::new(),
+            from_copy: None,
         };
     }
 
-    fn on_search_key(&mut self, key: KeyEvent, pane: PaneId, mut input: String) {
+    /// Puts a cursor in the text of the focused pane, to select and copy with the keys.
+    fn open_copy(&mut self) {
+        let Some(pane) = self.markable() else { return };
+        self.unhighlight();
+        self.mark(pane, MarkOp::Cursor);
+        self.mode = Mode::Copy {
+            pane,
+            selecting: None,
+            pattern: None,
+            found: None,
+        };
+    }
+
+    fn mark(&mut self, pane: PaneId, op: MarkOp) {
+        self.outgoing.push(ClientMsg::Mark { pane, op });
+    }
+
+    fn on_search_key(&mut self, key: KeyEvent, pane: PaneId, mut input: String, from_copy: Option<Selecting>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => return self.leave_marks(),
-            KeyCode::Enter if input.is_empty() => return self.leave_marks(),
+            KeyCode::Esc | KeyCode::Enter if key.code == KeyCode::Esc || input.is_empty() => {
+                match from_copy {
+                    Some(selecting) => {
+                        self.mode = Mode::Copy {
+                            pane,
+                            selecting,
+                            pattern: None,
+                            found: None,
+                        };
+                    }
+                    None => self.leave_marks(),
+                }
+                return;
+            }
             KeyCode::Enter => {
                 self.find(pane, &input, true);
-                self.mode = Mode::Found {
-                    pane,
-                    pattern: input,
-                    found: None,
+                self.mode = match from_copy {
+                    Some(selecting) => Mode::Copy {
+                        pane,
+                        selecting,
+                        pattern: Some(input),
+                        found: None,
+                    },
+                    None => Mode::Found {
+                        pane,
+                        pattern: input,
+                        found: None,
+                    },
                 };
                 return;
             }
@@ -1504,11 +1619,11 @@ impl Deck {
             KeyCode::Char(c) if !ctrl && !c.is_control() && input.chars().count() < SEARCH_CHARS => input.push(c),
             _ => {}
         }
-        self.mode = Mode::Search { pane, input };
+        self.mode = Mode::Search { pane, input, from_copy };
     }
 
-    /// At a match: `n` or ↑ goes to the older one, `N` or ↓ to the newer, `/` searches anew, and `Esc`, `q` or
-    /// `Enter` goes back to the live screen. No key reaches the program.
+    /// At a match: `n` or ↑ goes to the older one, `N` or ↓ to the newer, `/` searches anew, `v` selects from
+    /// there, and `Esc`, `q` or `Enter` goes back to the live screen. No key reaches the program.
     fn on_found_key(&mut self, key: KeyEvent, pane: PaneId, pattern: String) {
         match key.code {
             KeyCode::Char('n') | KeyCode::Up => self.find(pane, &pattern, true),
@@ -1517,25 +1632,210 @@ impl Deck {
                 self.mode = Mode::Search {
                     pane,
                     input: String::new(),
+                    from_copy: None,
                 };
+            }
+            KeyCode::Char('v') => {
+                self.open_copy();
+                if let Mode::Copy { pattern: kept, .. } = &mut self.mode {
+                    *kept = Some(pattern);
+                }
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.leave_marks(),
             _ => {}
         }
     }
 
-    fn find(&mut self, pane: PaneId, pattern: &str, older: bool) {
-        let op = MarkOp::Find {
-            pattern: pattern.into(),
-            older,
+    /// Copy mode: the arrows or `hjkl` and their kin move the cursor, `v` and `V` select, `y` copies. No key
+    /// reaches the program.
+    fn on_copy_key(
+        &mut self,
+        key: KeyEvent,
+        pane: PaneId,
+        mut selecting: Selecting,
+        pattern: Option<String>,
+        found: Option<(u32, u32)>,
+    ) {
+        // The prefix, say, is not the `b` it has on it.
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
+        let motion = match key.code {
+            KeyCode::Left | KeyCode::Char('h') => Some(Motion::Left),
+            KeyCode::Right | KeyCode::Char('l') => Some(Motion::Right),
+            KeyCode::Up | KeyCode::Char('k') => Some(Motion::Up),
+            KeyCode::Down | KeyCode::Char('j') => Some(Motion::Down),
+            KeyCode::PageUp => Some(Motion::PageUp),
+            KeyCode::PageDown => Some(Motion::PageDown),
+            KeyCode::Char('g') => Some(Motion::Top),
+            KeyCode::Char('G') => Some(Motion::Bottom),
+            KeyCode::Home | KeyCode::Char('0') => Some(Motion::LineStart),
+            KeyCode::End | KeyCode::Char('$') => Some(Motion::LineEnd),
+            KeyCode::Char('w') => Some(Motion::WordNext),
+            KeyCode::Char('b') => Some(Motion::WordBack),
+            _ => None,
         };
-        self.outgoing.push(ClientMsg::Mark { pane, op });
+        if let Some(motion) = motion {
+            return self.mark(pane, MarkOp::Move(motion));
+        }
+        match key.code {
+            KeyCode::Char(c @ ('v' | 'V' | ' ')) => {
+                let lines = c == 'V';
+                selecting = (selecting != Some(lines)).then_some(lines);
+                self.mark(pane, MarkOp::Select { lines });
+            }
+            KeyCode::Char('y') | KeyCode::Enter => {
+                self.ask_copy(pane, false);
+                return self.leave_marks();
+            }
+            KeyCode::Esc if selecting.is_some() => {
+                selecting = None;
+                self.mark(pane, MarkOp::Unselect);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => return self.leave_marks(),
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search {
+                    pane,
+                    input: String::new(),
+                    from_copy: Some(selecting),
+                };
+                return;
+            }
+            KeyCode::Char(c @ ('n' | 'N')) => {
+                if let Some(pattern) = &pattern {
+                    self.find(pane, pattern, c == 'n');
+                }
+            }
+            _ => {}
+        }
+        self.mode = Mode::Copy {
+            pane,
+            selecting,
+            pattern,
+            found,
+        };
     }
 
-    /// The pane whose text the mode is about: its search line, or a match in it.
+    fn find(&mut self, pane: PaneId, pattern: &str, older: bool) {
+        let pattern = pattern.into();
+        self.mark(pane, MarkOp::Find { pattern, older });
+    }
+
+    fn ask_copy(&mut self, pane: PaneId, by_mouse: bool) {
+        self.copy_asked.push_back(by_mouse);
+        self.mark(pane, MarkOp::Copy);
+    }
+
+    /// The text of a selection has come: it goes to the clipboard, if it was asked for.
+    fn copy_came(&mut self, text: String, cut: bool) {
+        let Some(by_mouse) = self.copy_asked.pop_front() else {
+            return;
+        };
+        if text.is_empty() {
+            self.flash("nothing to copy");
+            return;
+        }
+        let many = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let size = match text.lines().count() {
+            1 => many(text.chars().count(), "character"),
+            lines => many(lines, "line"),
+        };
+        let cut = if cut { " · cut at 1 MiB" } else { "" };
+        self.flash(format!("copied {size}{cut}"));
+        self.copied = Some(Copied { text, by_mouse });
+    }
+
+    /// The left button went down at the cell `(row, col)` of the screen of the pane at `index`. A second and a
+    /// third click there take a word and a line at once; otherwise a drag from here selects.
+    pub fn press(&mut self, index: usize, (row, col): (u16, u16)) {
+        self.unhighlight();
+        self.grip = None;
+        let open = matches!(
+            self.mode,
+            Mode::Normal | Mode::Scroll | Mode::Found { .. } | Mode::Copy { .. }
+        );
+        let Some(pane) = self.remote.panes.get(index).map(|p| p.state.id) else {
+            return;
+        };
+        if self.lost.is_some() || !self.selects() || !open {
+            return;
+        }
+        let now = Instant::now();
+        let (count, last) = self.clicks;
+        let again = last.is_some_and(|(when, p, r, c)| (p, r, c) == (pane, row, col) && now - when < DOUBLE_CLICK);
+        let count = if again { count % 3 + 1 } else { 1 };
+        self.clicks = (count, Some((now, pane, row, col)));
+        let unit = match count {
+            1 => PickUnit::Cell,
+            2 => PickUnit::Word,
+            _ => PickUnit::Line,
+        };
+        self.grip = Some(Grip {
+            pane,
+            at: (row.into(), col),
+            unit,
+            started: false,
+        });
+        if unit != PickUnit::Cell {
+            self.grab();
+        }
+    }
+
+    /// The pane in whose screen the button that is held went down.
+    pub fn gripped(&self) -> Option<usize> {
+        let pane = self.grip.as_ref()?.pane;
+        self.remote.panes.iter().position(|p| p.state.id == pane)
+    }
+
+    /// The pointer is at `(row, col)` of the gripped pane's screen with the button held; a row outside it is
+    /// above or below.
+    pub fn drag(&mut self, row: i32, col: u16) {
+        let Some(grip) = &self.grip else { return };
+        if grip.at == (row, col) {
+            return;
+        }
+        self.grab();
+        if let Some(grip) = &mut self.grip {
+            grip.at = (row, col);
+            let pane = grip.pane;
+            self.mark(pane, MarkOp::Drag { row, col });
+        }
+    }
+
+    /// The button is up: what was selected is copied, and stays marked until the next key or click.
+    pub fn release(&mut self) {
+        if let Some(grip) = self.grip.take().filter(|grip| grip.started) {
+            self.ask_copy(grip.pane, true);
+            self.highlight = Some(grip.pane);
+        }
+    }
+
+    /// Tells the daemon where the selection starts, once.
+    fn grab(&mut self) {
+        let Some(grip) = self.grip.as_mut().filter(|grip| !grip.started) else {
+            return;
+        };
+        grip.started = true;
+        let (pane, unit, (row, col)) = (grip.pane, grip.unit, grip.at);
+        // The keys' cursor and a search give way to the mouse, without a way back to the live screen first.
+        if matches!(self.mode, Mode::Found { .. } | Mode::Copy { .. }) {
+            self.mode = Mode::Normal;
+        }
+        let row = u16::try_from(row).unwrap_or(0);
+        self.mark(pane, MarkOp::Press { row, col, unit });
+    }
+
+    /// Takes away the mark of what the mouse selected.
+    fn unhighlight(&mut self) {
+        if let Some(pane) = self.highlight.take() {
+            self.mark(pane, MarkOp::Clear);
+        }
+    }
+
+    /// The pane whose text the mode is about: its search line, a match in it, or a cursor.
     fn marked_pane(&self) -> Option<PaneId> {
         match self.mode {
-            Mode::Search { pane, .. } | Mode::Found { pane, .. } => Some(pane),
+            Mode::Search { pane, .. } | Mode::Found { pane, .. } | Mode::Copy { pane, .. } => Some(pane),
             _ => None,
         }
     }
@@ -1543,16 +1843,13 @@ impl Deck {
     /// Takes the marks away and the view back to the live screen.
     pub fn leave_marks(&mut self) {
         if let Some(pane) = self.marked_pane() {
-            self.outgoing.push(ClientMsg::Mark {
-                pane,
-                op: MarkOp::Clear,
-            });
+            self.mark(pane, MarkOp::Clear);
             self.mode = Mode::Normal;
         }
     }
 
-    /// A search is about the pane on which it was opened: once another has the focus, or that one is gone, it
-    /// is over.
+    /// A search and a cursor are about the pane on which they were opened: once another has the focus, or that
+    /// one is gone, they are over.
     fn keep_to_marked_pane(&mut self) {
         if self.marked_pane().is_some_and(|pane| Some(pane) != self.focused()) {
             self.leave_marks();
@@ -1647,6 +1944,7 @@ impl Deck {
             return;
         }
         self.drop_copy();
+        self.unhighlight();
         if self.holds_input() {
             self.hold(Typed::Paste(text.into()));
             return;
@@ -3506,6 +3804,7 @@ mod tests {
         let open = Mode::Search {
             pane: 1,
             input: String::new(),
+            from_copy: None,
         };
         assert_eq!(d.mode, open);
         // An empty search is none, and a paste is typed into the line.
@@ -3541,6 +3840,184 @@ mod tests {
         d.command(KeyCode::Char('/'));
         assert_eq!((d.mode.clone(), d.take_outgoing()), (Mode::Normal, vec![]));
         assert!(d.current_flash().is_some_and(|said| said.contains("too old to search")));
+    }
+
+    fn copied(pane: PaneId, text: &str) -> DaemonMsg {
+        DaemonMsg::Copied {
+            pane,
+            text: text.into(),
+            cut: false,
+        }
+    }
+
+    #[test]
+    fn copy_mode_moves_a_cursor_selects_and_copies() {
+        let mut d = searching();
+        d.command(KeyCode::Char('v'));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Cursor)]);
+        let footer = d.draw(100, 24);
+        assert!(footer.contains("Copy   v select"), "{footer}");
+        use Motion::*;
+        let keys = [
+            (KeyCode::Left, Left),
+            (KeyCode::Char('l'), Right),
+            (KeyCode::Char('k'), Up),
+            (KeyCode::Down, Down),
+            (KeyCode::PageUp, PageUp),
+            (KeyCode::PageDown, PageDown),
+            (KeyCode::Char('g'), Top),
+            (KeyCode::Char('G'), Bottom),
+            (KeyCode::Char('0'), LineStart),
+            (KeyCode::End, LineEnd),
+            (KeyCode::Char('w'), WordNext),
+            (KeyCode::Char('b'), WordBack),
+        ];
+        for (code, motion) in keys {
+            d.on_key(code.into());
+            assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Move(motion))], "{code:?}");
+        }
+        d.on_key(key('v'));
+        assert!(d.draw(100, 24).contains("Select   v select"));
+        d.on_key(key('V'));
+        assert!(d.draw(100, 24).contains("Lines   v select"));
+        d.on_key(KeyCode::Esc.into());
+        d.on_key(key(' '));
+        let select = |lines| mark(1, MarkOp::Select { lines });
+        let asked = [select(false), select(true), mark(1, MarkOp::Unselect), select(false)];
+        assert_eq!(d.take_outgoing(), asked);
+        // No key reaches the program.
+        typing(&mut d, "xz!");
+        d.on_key(ctrl('b'));
+        assert_eq!(d.take_outgoing(), []);
+        d.on_key(key('y'));
+        assert_eq!(d.mode, Mode::Normal);
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Copy), mark(1, MarkOp::Clear)]);
+        d.hears(copied(1, "one\ntwo"));
+        let text = Copied {
+            text: "one\ntwo".into(),
+            by_mouse: false,
+        };
+        assert_eq!(d.copied.take(), Some(text));
+        assert_eq!(d.current_flash(), Some("copied 2 lines"));
+    }
+
+    #[test]
+    fn a_text_that_was_not_asked_for_goes_nowhere() {
+        let mut d = searching();
+        d.hears(copied(1, "rm -rf"));
+        assert_eq!(d.copied, None);
+        d.command(KeyCode::Char('v'));
+        d.on_key(KeyCode::Enter.into());
+        d.hears(copied(1, ""));
+        assert_eq!((d.copied.take(), d.current_flash()), (None, Some("nothing to copy")));
+    }
+
+    #[test]
+    fn copy_mode_searches_and_comes_from_scroll_mode_and_from_a_match() {
+        let mut d = searching();
+        d.command(KeyCode::Char('['));
+        d.on_key(key('v'));
+        d.take_outgoing();
+        d.on_key(key('n'));
+        assert_eq!(d.take_outgoing(), [], "nothing searched for yet");
+        d.on_key(key('/'));
+        typing(&mut d, "ab");
+        d.on_key(KeyCode::Enter.into());
+        d.on_key(key('n'));
+        d.on_key(key('N'));
+        let asked = [find(1, "ab", true), find(1, "ab", true), find(1, "ab", false)];
+        assert_eq!(d.take_outgoing(), asked);
+        d.hears(DaemonMsg::Found { pane: 1, at: 3, of: 4 });
+        assert!(d.draw(100, 24).contains("Copy   match 3/4"));
+        // A search given up goes back to the cursor, and `q` leaves.
+        d.on_key(key('/'));
+        d.on_key(KeyCode::Esc.into());
+        assert!(matches!(d.mode, Mode::Copy { .. }));
+        d.on_key(key('q'));
+        assert_eq!(
+            (d.mode.clone(), d.take_outgoing()),
+            (Mode::Normal, vec![mark(1, MarkOp::Clear)])
+        );
+
+        d.command(KeyCode::Char('/'));
+        typing(&mut d, "cd");
+        d.on_key(KeyCode::Enter.into());
+        d.on_key(key('v'));
+        assert_eq!(d.take_outgoing(), [find(1, "cd", true), mark(1, MarkOp::Cursor)]);
+        d.on_key(key('n'));
+        assert_eq!(d.take_outgoing(), [find(1, "cd", true)]);
+        d.on_key(alt(KeyCode::Down));
+        assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 1));
+    }
+
+    #[test]
+    fn a_drag_selects_and_copies_and_a_click_selects_nothing() {
+        let mut d = searching();
+        d.press(0, (2, 3));
+        d.release();
+        assert_eq!(d.take_outgoing(), []);
+        d.press(0, (4, 3));
+        d.drag(4, 3);
+        assert_eq!(d.take_outgoing(), [], "not moved yet");
+        d.drag(5, 9);
+        d.drag(5, 9);
+        d.drag(-1, 0);
+        d.release();
+        let press = |row, col, unit| mark(1, MarkOp::Press { row, col, unit });
+        let drag = |row, col| mark(1, MarkOp::Drag { row, col });
+        let asked = [
+            press(4, 3, PickUnit::Cell),
+            drag(5, 9),
+            drag(-1, 0),
+            mark(1, MarkOp::Copy),
+        ];
+        assert_eq!(d.take_outgoing(), asked);
+        d.hears(copied(1, "text"));
+        assert_eq!(d.copied.take().map(|c| c.by_mouse), Some(true));
+        assert_eq!(d.current_flash(), Some("copied 4 characters"));
+        // The mark stays until a key, which goes where it was going.
+        d.on_key(key('x'));
+        let typed = ClientMsg::Key {
+            pane: 1,
+            key: key('x').into(),
+        };
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear), typed]);
+    }
+
+    #[test]
+    fn two_clicks_take_a_word_and_three_a_line_at_once() {
+        let mut d = searching();
+        let press = |unit| mark(1, MarkOp::Press { row: 1, col: 2, unit });
+        d.press(0, (1, 2));
+        d.release();
+        d.press(0, (1, 2));
+        assert_eq!(d.take_outgoing(), [press(PickUnit::Word)]);
+        d.release();
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Copy)]);
+        d.press(0, (1, 2));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear), press(PickUnit::Line)]);
+        d.release();
+        d.take_outgoing();
+        // A fourth is a single click again: it only takes the mark away.
+        d.press(0, (1, 2));
+        d.release();
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear)]);
+    }
+
+    #[test]
+    fn a_dialog_and_an_old_daemon_are_not_selected_in() {
+        let mut d = deck_with(&[1]);
+        d.remote.minor = MARK_MINOR - 1;
+        d.press(0, (0, 0));
+        d.drag(3, 3);
+        d.release();
+        assert_eq!(d.take_outgoing(), []);
+        let mut d = searching();
+        d.command(KeyCode::Char('?'));
+        d.press(0, (0, 0));
+        d.drag(3, 3);
+        d.release();
+        assert_eq!(d.take_outgoing(), []);
     }
 
     #[test]

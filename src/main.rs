@@ -12,6 +12,7 @@ use crossterm::execute;
 use ratatui::layout::Rect;
 use stalldeck::app::{Action, Deck, Osc52, Prefix};
 use stalldeck::client::Link;
+use stalldeck::clip;
 use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
 use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
@@ -506,6 +507,24 @@ fn copy_to_terminal(text: &str) {
     let _ = write!(out, "\x1b]52;c;{coded}\x07").and_then(|()| out.flush());
 }
 
+/// Puts what the user has copied on their clipboard (see [`clip`]). This does not wait for `--osc52`, which is
+/// about what programs ask.
+fn copy_out(deck: &mut Deck, text: &str) {
+    match clip::route(|name| std::env::var_os(name)) {
+        clip::Route::Helper(helper) => {
+            if let Err(e) = clip::feed(&helper, text, CLIPBOARD_WAIT) {
+                deck.flash(format!("not copied by wl-copy: {e}"));
+            }
+        }
+        clip::Route::Terminal => {}
+        clip::Route::Ignored => deck.flash("not copied: this terminal ignores OSC 52, and wl-copy is not there"),
+    }
+    copy_to_terminal(text);
+}
+
+/// How long the clipboard program is waited for.
+const CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
+
 /// What the terminal is asked for of the kitty keyboard protocol, so that keys such as Shift+Enter arrive as
 /// themselves: codes that cannot be mistaken, and with them the shifted key, from which crossterm has the
 /// capital or the sign that a chord names. A terminal that does not know the protocol ignores the request
@@ -552,6 +571,10 @@ fn run(
         let raised = way.wake.count();
         let news = raised != drawn || more;
         more = deck.exchange(link);
+        // Before the frame, which then says if the text went nowhere.
+        if let Some(copied) = deck.copied.take() {
+            copy_out(deck, &copied.text);
+        }
         if deck.pending_detach {
             return Ok(());
         }

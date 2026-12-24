@@ -143,5 +143,6 @@ fn name(msg: &DaemonMsg) -> &'static str {
         DaemonMsg::Bye { .. } => "Bye",
         DaemonMsg::Reports(_) => "Reports",
         DaemonMsg::Found { .. } => "Found",
+        DaemonMsg::Copied { .. } => "Copied",
     }
 }

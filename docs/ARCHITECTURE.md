@@ -58,13 +58,14 @@ it is not compared: it chooses which daemon is meant.
 | `screen.rs` | an emulator as its reader and everybody else share it, with what is published beside it |
 | `wake.rs` | how a thread waits for something to change |
 | `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, builds `Frame`s |
-| `marks.rs` | what one client has marked in a pane's text (a search), and the painting of it into that client's frames |
+| `marks.rs` | what one client has marked in a pane's text (a search, a cursor, a selection), its text, and the painting of it into that client's frames |
 | `frame.rs` | a screen as rows of styled runs |
 | `osc.rs` | finds, beside the parser, the escape sequences that the daemon acts on itself |
 | `reported.rs` | what a program says of itself (`OSC 7501`): parsing, the records, the one state shown |
 | `notices.rs` | the notifications a program asks for (`OSC 9`, `777`, `99`) |
 | `watch.rs` | per pane, when what is heard of its agent is an alert, the finished mark, and at what rate |
 | `keys.rs` | a key → the bytes a terminal sends; paste wrapping |
+| `clip.rs` | what the user copied in a terminal, to their clipboard: which way, and `wl-copy` |
 | `link.rs` | which session belongs to which pane |
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis |
 | `stats.rs` | the polling thread around stalltop (`StatsSource`), or nothing where there is no process data |
@@ -182,7 +183,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Req { id, request }` | new pane, close, restart, rename, save layout, load layout, kill-server, leftovers, end leftovers |
 | `Detach` | goodbye |
 | `Looking` | since 2.3: whether the client's window has the focus |
-| `Mark { pane, op }` | since 2.4: a search in the pane's text, or its end; the daemon keeps the marks of each client and paints them into its frames |
+| `Mark { pane, op }` | since 2.4: a search in the pane's text, or a cursor or the mouse selecting in it; the daemon keeps the marks of each client and paints them into its frames |
 | `Wheel { pane, up, row, col }` | since 2.1: a notch of the wheel at a cell of the pane's screen; the daemon types it to a program that asked for the mouse or is on the alternate screen, and moves the client's view otherwise |
 
 | Daemon → client | |
@@ -195,6 +196,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Bye { reason }` | the daemon is going away |
 | `Reports` | since 2.3: what the panes' programs say of themselves and which have finished unseen, the whole list |
 | `Found { pane, at, of }` | since 2.4: which match a search is at, of how many |
+| `Copied { pane, text, cut }` | since 2.4: the text of a selection, to the client that asked |
 
 **Frames.** For each client and each pane it shows, the daemon keeps a hash of every row it
 sent. When the pane changes, that client's sender builds the screen at that client's offset and
@@ -705,8 +707,10 @@ paste early.
 The mouse is the deck's (`front::on_mouse`, for the terminal and the window alike): a click on an entry of the list
 or on a pane focuses it, and one on `+ New agent` or on a key in the footer does that. The wheel goes to the pane
 under the pointer as a `Wheel` message, and the daemon, which knows the program's modes, types it to the program or
-scrolls the client's view. Clicks and drags are not forwarded, which is why selecting text in a terminal needs Shift.
-The window has a selection of its own (`gui/src/select.rs`).
+scrolls the client's view. Clicks and drags are not forwarded to programs: a drag on a pane's screen selects
+(`Deck::press`, `drag`, `release`), and the daemon marks and reads the text. The text that comes back is left in
+`Deck::copied` for the client: the window stores it, the terminal client gives it to the terminal and `wl-copy`
+(`clip.rs`). The window keeps a selection of its own (`gui/src/select.rs`) for a daemon too old to select.
 
 ## Leaving
 

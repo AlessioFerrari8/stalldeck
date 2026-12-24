@@ -30,6 +30,8 @@ pub enum Effect {
     Clipboard { pane: PaneId, text: String },
     /// Where a search in `pane` is: the match counted from the newest, of how many.
     Found { pane: PaneId, at: u32, of: u32 },
+    /// The text of what was selected in `pane`, and whether it was too long and is cut.
+    Copied { pane: PaneId, text: String, cut: bool },
     /// The answer to a request made with [`Remote::request`], which comes once. The error is for the
     /// user to read.
     Reply { id: u32, result: Result<ReplyBody, String> },
@@ -167,6 +169,7 @@ impl Remote {
             }
             DaemonMsg::Clipboard { pane, text } => return Some(Effect::Clipboard { pane, text }),
             DaemonMsg::Found { pane, at, of } => return Some(Effect::Found { pane, at, of }),
+            DaemonMsg::Copied { pane, text, cut } => return Some(Effect::Copied { pane, text, cut }),
             DaemonMsg::Reply { id, result } => {
                 // The error is read on a terminal, as the reasons of a refusal and a goodbye are.
                 let result = result.map_err(|e| plain(&e, PRE_WELCOME_MAX));

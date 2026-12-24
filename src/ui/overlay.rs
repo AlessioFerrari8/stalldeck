@@ -128,7 +128,7 @@ pub fn new_agent_places(area: Rect, deck: &Deck) -> (Rect, Vec<(KeyCode, Rect)>)
 pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>) {
     let under_nothing = matches!(
         deck.mode,
-        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. }
+        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } | Mode::Copy { .. }
     );
     if !under_nothing {
         dim_backdrop(f.buffer_mut(), area, keep);
@@ -736,6 +736,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             (",", "rename the pane", true),
             ("[", "scroll the pane's history", true),
             ("/", "search it: n older, N newer", true),
+            ("v", "copy from it with the keys", true),
             ("↑↓ PgUp PgDn", "then move through it", false),
             ("g G", "top / bottom", false),
             ("Esc", "back to the live screen", false),
@@ -784,7 +785,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     lines.push(Line::raw(""));
     optional.push(lines.len());
     lines.push(Line::from(Span::styled(
-        "Mouse: click a pane, a name or a key; the wheel scrolls",
+        "Mouse: click a pane, a name or a key; drag copies; the wheel scrolls",
         theme::muted(),
     )));
     lines.push(Line::from(Span::styled(

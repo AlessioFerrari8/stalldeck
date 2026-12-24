@@ -477,9 +477,14 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
             panes: infos.len(),
             waiting: infos.iter().filter(|other| other.needs_you() && !other.focused).count(),
         };
-        let showing_cursor = matches!(deck.mode, Mode::Normal | Mode::Prefix) && *i == deck.focus;
+        let cursor_of = match deck.mode {
+            _ if *i != deck.focus => pane::CursorOf::None,
+            Mode::Normal | Mode::Prefix => pane::CursorOf::Program,
+            Mode::Copy { .. } => pane::CursorOf::Keys,
+            _ => pane::CursorOf::None,
+        };
         let pane = &deck.remote.panes[*i];
-        if let Some(c) = pane::render(f, *r, pane, &infos[*i], place, showing_cursor, now, zone) {
+        if let Some(c) = pane::render(f, *r, pane, &infos[*i], place, cursor_of, now, zone) {
             cursor = Some(c);
         }
     }
@@ -513,6 +518,7 @@ const HINTS_PREFIX: &[Hint] = &[
     ("s", "sidebar", 3),
     ("[", "scroll", 4),
     ("/", "search", 4),
+    ("v", "copy", 4),
     ("x", "close", 5),
     ("r", "restart", 3),
     (",", "rename", 2),
@@ -557,6 +563,15 @@ const HINTS_SCROLL: &[Hint] = &[
     ("g", "top", 5),
     ("G", "bottom", 5),
     ("/", "search", 8),
+    ("v", "copy", 7),
+    ("Esc", "back", 9),
+];
+const HINTS_COPY: &[Hint] = &[
+    ("v", "select", 9),
+    ("V", "lines", 6),
+    ("y", "copy", 9),
+    ("w b", "word", 3),
+    ("/", "search", 5),
     ("Esc", "back", 9),
 ];
 const HINTS_SEARCH: &[Hint] = &[("⏎", "find", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
@@ -587,7 +602,9 @@ const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9
 /// own keys, without the prefix. None outside a dialog.
 fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
     Some(match mode {
-        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } => return None,
+        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } | Mode::Copy { .. } => {
+            return None;
+        }
         Mode::NewKind => ("New agent", HINTS_NEW_KIND),
         Mode::NewDir { .. } => ("New agent", HINTS_NEW_DIR),
         Mode::Rename { .. } => ("Rename", HINTS_TYPE_NAME),
@@ -716,7 +733,8 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The footer of `width` cells of a search: what is being typed, or which match the view is at, and the keys.
+/// The footer of `width` cells of a search and of copy mode: what is being typed, or which match the view is
+/// at, and the keys.
 fn search_row(mode: &Mode, width: usize) -> Option<Vec<Span<'static>>> {
     let (label, text, hints) = match mode {
         Mode::Search { input, .. } => ("Search".to_string(), format!("{input}▏"), HINTS_SEARCH),
@@ -727,6 +745,19 @@ fn search_row(mode: &Mode, width: usize) -> Option<Vec<Span<'static>>> {
                 Some((at, of)) => format!("Found {at}/{of}"),
             };
             (label, pattern.clone(), HINTS_FOUND)
+        }
+        Mode::Copy { selecting, found, .. } => {
+            let label = match selecting {
+                None => "Copy",
+                Some(false) => "Select",
+                Some(true) => "Lines",
+            };
+            let text = match found {
+                None => String::new(),
+                Some((_, 0)) => "no match".to_string(),
+                Some((at, of)) => format!("match {at}/{of}"),
+            };
+            (label.to_string(), text, HINTS_COPY)
         }
         _ => return None,
     };
@@ -743,9 +774,10 @@ fn search_row(mode: &Mode, width: usize) -> Option<Vec<Span<'static>>> {
     let mut spans = vec![
         Span::styled(label, theme::loud(theme::t().accent)),
         Span::raw(" ".repeat(APART)),
-        Span::raw(text),
-        Span::raw(" ".repeat(APART)),
     ];
+    if !text.is_empty() {
+        spans.extend([Span::raw(text), Span::raw(" ".repeat(APART))]);
+    }
     spans.extend(hint_spans(&keys));
     Some(spans)
 }
@@ -794,7 +826,7 @@ fn copy_question(deck: &Deck) -> Option<String> {
 fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
     let keys_first = matches!(
         deck.mode,
-        Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. }
+        Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } | Mode::Copy { .. }
     );
     if deck.lost.is_some() || keys_first {
         return None;

@@ -238,6 +238,9 @@ that request. Forwarding it to the outer terminal therefore follows four rules:
   counted in the alert log;
 - only the clipboard selection (`c`); a load request (`OSC 52 ; ?`) is never answered.
 
+These are about what programs ask. What the user selects and copies themself goes to the clipboard without the
+flag (§8.3).
+
 ### 3.4 What a program says of itself
 
 A program can say what it does, instead of leaving it to be guessed from its files or its output. Two families of
@@ -585,7 +588,7 @@ Client → daemon (after the handshake):
 | `Req { id: u32, req: Request }` | commands: new pane, close, restart, resume, rename, save layout, load layout, the leftovers of a daemon that died (list them, end some of them), search, git, worktree, workspace, usage, palette items, kill-server… A new pane carries its `name`, the `args` of its program, the client's `env` (§4.3) and its first `size` |
 | `Detach` | polite goodbye |
 | `Looking(bool)` | since 2.3: the client's window has or has lost the focus (§3.4) |
-| `Mark { pane, op }` | since 2.4: what this client does with its marks in a pane, a search so far (§8.2) |
+| `Mark { pane, op }` | since 2.4: what this client does with its marks in a pane: a search (§8.2), a cursor or the mouse that selects (§8.3) |
 
 Daemon → client:
 
@@ -604,6 +607,7 @@ Daemon → client:
 | `Bye { reason }` | daemon going away |
 | `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does or has finished unseen (§3.4), the whole list; a reported state also stands in the linked session of `Stats`, which is all that an older client sees of it |
 | `Found { pane, at, of }` | since 2.4: which match a search is at, counted from the newest, of how many (§8.2) |
+| `Copied { pane, text, cut }` | since 2.4: the text of a selection, at most 1 MiB, to the client that asked for it (§8.3) |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds
@@ -1670,6 +1674,31 @@ Built for the focused pane (2.4). Search over all panes, with a dialog of hits, 
   others see none. While there is one the view is pinned to its line and does not move with new output; a match
   outside the view comes to its middle. A resize, or the program changing screens, drops the marks.
 
+### 8.3 Selection and copy
+
+Built for the focused pane (2.4).
+
+- The daemon selects, as it searches: it has the text of the history, and it knows which lines are wrapped. A
+  selection is a cursor and an anchor among the marks of one client (`Mark { pane, op }`), painted inverted into
+  that client's frames. `Copy` returns `Copied { pane, text, cut }`: wrapped lines joined, blanks at the end of a
+  line left out, no control character but tab and line feed, at most 1 MiB.
+- **Keys.** `Ctrl-] v`, or `v` in scroll mode or at a match, is copy mode: `Cursor` puts a cursor on the match, else
+  on the program's cursor, else at the bottom of the view; arrows and `hjkl`, `w b`, `0 $`, `PgUp PgDn`, `g G` move
+  it (`Move`); `v` or `Space` selects by cells and `V` by lines (`Select`); `y` or `Enter` copies the selection, or
+  the cursor's line, and leaves; `Esc` stops selecting and then leaves; `/`, `n`, `N` search from the cursor. The
+  view is held while the mode lasts, and leaving it goes back to the live screen.
+- **Mouse.** A drag on a pane's screen is `Press { row, col, unit }`, `Drag { row, col }` for each cell and `Copy`
+  on release; two clicks on a cell within 500 ms take a word, three a line; one click selects nothing. A row above or
+  below the view moves it that far. The view is held only while the button is down: afterwards it follows as
+  before, or stays where the drag brought it, and the mark stays on its text until the next key or click.
+  `Shift` leaves the mouse to the terminal. No click reaches a program.
+- **Clipboard.** The window stores a mouse selection as the primary selection, for the middle button, and
+  `Ctrl+Shift+C` puts it on the clipboard; what the keys copy goes to the clipboard at once. A terminal client
+  writes `OSC 52`, and where `WAYLAND_DISPLAY` is set, `wl-copy` is on the `PATH` and the session is not SSH's, it
+  runs `wl-copy` as well: VTE (measured: 0.80.3) ignores `OSC 52`. Where neither can work, the footer says so.
+- A daemon from before 2.4 is never sent `Mark`: the footer says that it is too old, and the window selects in the
+  cells it shows, as before.
+
 ## 9. Workspaces and command palette
 
 ### 9.1 Workspaces
@@ -1902,7 +1931,7 @@ checks what.
 | Pane colours by depth | §3.2 | not built; of the mouse, the wheel is forwarded |
 | Configuration file, workspaces | §9.1 | not built; layouts are |
 | Git per pane, worktrees | §7 | not built |
-| Broadcast and search | §8 | search in the focused pane built (2.4); broadcast and search over all panes not |
+| Broadcast and search | §8 | search and copy in the focused pane built (2.4); broadcast and search over all panes not |
 | Phone notifications, prompt queue, end-of-day summary | §10.1 to §10.3 | not built |
 | macOS | §4.6 | compiles; not finished |
 | Windows | §4.6 | not built |

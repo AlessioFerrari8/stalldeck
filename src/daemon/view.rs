@@ -93,7 +93,7 @@ impl ClientView {
     /// from that row.
     pub fn scroll(&mut self, pane: PaneId, by: i32) {
         let view = self.panes.entry(pane).or_default();
-        if let Some(marks) = &mut view.marks {
+        if let Some(marks) = view.marks.as_mut().filter(|marks| marks.held()) {
             marks.scroll(by);
             view.marked = true;
             return;
@@ -115,30 +115,50 @@ impl ClientView {
     }
 
     /// Does what the client asks of its marks in a pane (see [`crate::marks`]), and returns what is to be
-    /// told of it.
+    /// told of it. `pane` is the pane's number, for that answer.
     pub fn mark(&mut self, pane: PaneId, op: MarkOp, emu: &Emulator) -> Option<DaemonMsg> {
         if op == MarkOp::Clear {
-            self.to_live(pane);
+            if let Some(view) = self.panes.get_mut(&pane)
+                && let Some(marks) = view.marks.take()
+            {
+                if marks.held() {
+                    view.offset = 0;
+                }
+                view.marked = true;
+            }
             return None;
         }
         let view = self.panes.entry(pane).or_default();
-        // The marks begin where the client's picture is.
+        // New marks begin where the client's picture is. Ones that do not hold the view are over: what
+        // is asked now is about what the client sees now.
         let top = match &view.last {
             Some(last) => last.pushed as i64 - i64::from(last.rest.offset),
             None => emu.pushed() as i64 - i64::from(view.offset),
         };
-        if view.marks.as_ref().is_some_and(|marks| marks.stale(emu)) {
-            view.marks = None;
-        }
+        view.marks.take_if(|marks| !marks.held() || marks.stale(emu));
         let marks = view.marks.get_or_insert_with(|| Marks::new(emu, top));
         view.marked = true;
         match op {
             MarkOp::Find { pattern, older } => {
                 let (at, of) = marks.find(emu, &pattern, older);
-                Some(DaemonMsg::Found { pane, at, of })
+                return Some(DaemonMsg::Found { pane, at, of });
             }
-            MarkOp::Clear => None,
+            MarkOp::Cursor => marks.cursor(emu),
+            MarkOp::Move(motion) => marks.motion(emu, motion),
+            MarkOp::Select { lines } => marks.select(emu, lines),
+            MarkOp::Unselect => marks.unselect(),
+            MarkOp::Press { row, col, unit } => marks.press(emu, row, col, unit),
+            MarkOp::Drag { row, col } => marks.drag(emu, row, col),
+            MarkOp::Copy => {
+                let (text, cut) = marks.copy(emu);
+                if let Some(offset) = marks.release(emu) {
+                    view.offset = u32::try_from(offset).unwrap_or(u32::MAX);
+                }
+                return Some(DaemonMsg::Copied { pane, text, cut });
+            }
+            MarkOp::Clear => {}
         }
+        None
     }
 
     /// Makes the pane's next frame a whole one: the client has asked for one, or a frame made here
@@ -207,7 +227,8 @@ impl ClientView {
             view.marks = None;
             view.offset = 0;
         }
-        let offset = match (&mut view.marks, &view.last) {
+        let holding = view.marks.as_mut().filter(|marks| marks.held());
+        let offset = match (holding, &view.last) {
             (Some(marks), _) => u32::try_from(marks.offset(emu)).unwrap_or(u32::MAX),
             (None, Some(last)) if view.offset > 0 => {
                 let since = u32::try_from(pushed.saturating_sub(last.pushed)).unwrap_or(u32::MAX);
@@ -218,7 +239,7 @@ impl ClientView {
         .min(history);
         let mut frame = emu.frame(offset as usize);
         if let Some(marks) = &view.marks {
-            marks.paint(&mut frame);
+            marks.paint(emu, pushed as i64 - i64::from(offset), &mut frame);
         }
         Look {
             pane,

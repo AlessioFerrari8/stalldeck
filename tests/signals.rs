@@ -133,6 +133,68 @@ fn shift_enter_of_a_terminal_that_tells_it_is_a_new_line_in_the_pane() {
     wait_for("the help", || deck.shows("One chord"));
 }
 
+/// Where `text` starts on the screen, as the terminal numbers columns and rows: from 1.
+fn place_of(deck: &OnTerminal, text: &str) -> (usize, usize) {
+    let rows = deck.screen();
+    let found = rows.iter().enumerate().find_map(|(row, line)| {
+        let at = line.find(text)?;
+        Some((line[..at].chars().count() + 1, row + 1))
+    });
+    found.unwrap_or_else(|| panic!("{text} is not on screen: {rows:#?}"))
+}
+
+/// A drag with the mouse, as a terminal tells of it, copies what it goes over: to the terminal with OSC 52,
+/// and on a Wayland session to `wl-copy` as well. Without `--osc52`, which is about programs.
+#[test]
+fn what_the_mouse_drags_over_reaches_the_clipboard() {
+    let scene = Scene::new("sig-drag");
+    let bin = scene.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A stand-in that only writes down what it was given: the clipboard of the session is never touched.
+    write_program(&bin.join("wl-copy"), "cat > \"$0.text\"\n");
+    let mut cmd = scene.deck(&["shell", "--interval", "3600000"]);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    cmd.env("WAYLAND_DISPLAY", "stalldeck-test-none");
+    for name in ["SSH_CONNECTION", "SSH_TTY", "VTE_VERSION"] {
+        cmd.env_remove(name);
+    }
+    let mut deck = scene.on_a_terminal(cmd);
+    deck.types("echo drag$((6*7))me\r");
+    wait_for("the shell's answer", || deck.on_screen("drag42me"));
+    let (col, row) = place_of(&deck, "drag42me");
+    let last = col + "drag42me".len() - 1;
+    deck.types(&format!(
+        "\x1b[<0;{col};{row}M\x1b[<32;{last};{row}M\x1b[<0;{last};{row}m"
+    ));
+    let given = bin.join("wl-copy.text");
+    wait_for("wl-copy to have the text", || {
+        std::fs::read_to_string(&given).is_ok_and(|text| text == "drag42me")
+    });
+    wait_for("the terminal to be asked", || deck.shows("\x1b]52;c;ZHJhZzQybWU=\x07"));
+    wait_for("the footer to say so", || deck.on_screen("copied 8 characters"));
+}
+
+/// GNOME's terminals ignore OSC 52. With nothing else to take the text, the deck says so instead of
+/// claiming a copy.
+#[test]
+fn a_terminal_that_ignores_the_copy_is_told_of() {
+    let scene = Scene::new("sig-vte");
+    let mut cmd = scene.deck(&["shell", "--interval", "3600000"]);
+    cmd.env("VTE_VERSION", "8003");
+    for name in ["WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_TTY"] {
+        cmd.env_remove(name);
+    }
+    let mut deck = scene.on_a_terminal(cmd);
+    deck.types("echo keys$((6*7))me\r");
+    wait_for("the shell's answer", || deck.on_screen("keys42me"));
+    // Copy mode with the keys: up to the answer, and its line.
+    deck.types(&format!("{PREFIX}vky"));
+    wait_for("the warning", || {
+        deck.on_screen("not copied: this terminal ignores OSC 52")
+    });
+    assert!(deck.shows("\x1b]52;c;a2V5czQybWU=\x07"), "asked all the same");
+}
+
 /// The terminal goes away under the deck (a closed window, `tmux kill-server`): the deck must
 /// end instead of spinning, and the `last` layout has the panes it had.
 #[test]

@@ -7,6 +7,9 @@ All notable changes to this project are written down here. The format follows
 
 ### Added
 
+- Copy from a pane: drag with the mouse, without `Shift` (double click for a word, triple for a line), or
+  `Ctrl-] v` for a copy mode with the keys. Wrapped lines are joined. In a terminal the text goes to the terminal
+  (`OSC 52`) and, on a Wayland session, to `wl-copy`, which GNOME's terminals need.
 - Search in a pane's history: `Ctrl-] /`, or `/` in scroll mode, then `n` and `N` for the older and the newer
   match. In the terminal and in the window. A daemon from before this version has to be restarted for it.
 - `Shift+Enter` starts a new line in the agents: in the window, and in terminals with the kitty keyboard

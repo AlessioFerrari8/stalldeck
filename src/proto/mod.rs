@@ -101,8 +101,49 @@ pub enum MarkOp {
     /// Goes to the next match of `pattern` that is older than the one before, or newer. Answered with
     /// [`DaemonMsg::Found`].
     Find { pattern: String, older: bool },
-    /// Takes the marks away, and the view back to the live screen.
+    /// Takes the marks away. A view that they held goes back to the live screen.
     Clear,
+    /// Puts a cursor in the text, to select with the keys: on the match of a search, else on the program's
+    /// cursor, else at the bottom of the view.
+    Cursor,
+    /// Moves that cursor, and the view with it.
+    Move(Motion),
+    /// Starts to select from the cursor, by cells or by whole lines. Asked again it stops.
+    Select { lines: bool },
+    /// Stops selecting; the cursor stays.
+    Unselect,
+    /// Starts to select with the mouse at a cell of the view.
+    Press { row: u16, col: u16, unit: PickUnit },
+    /// The mouse is at this cell now. A row outside the view moves it that far.
+    Drag { row: i32, col: u16 },
+    /// Asks for what is selected, or with nothing selected for the line of the cursor. Answered with
+    /// [`DaemonMsg::Copied`]. What the mouse selected stays marked, and the view is no longer held.
+    Copy,
+}
+
+/// Where the cursor of [`MarkOp::Move`] goes. New ones go at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    LineStart,
+    LineEnd,
+    WordNext,
+    WordBack,
+}
+
+/// What the mouse selects at once. New ones go at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PickUnit {
+    Cell,
+    Word,
+    Line,
 }
 
 /// The part of a client's view that is saved with a layout and that the next client to attach
@@ -262,6 +303,13 @@ pub enum DaemonMsg {
         pane: PaneId,
         at: u32,
         of: u32,
+    },
+    /// The answer to a [`MarkOp::Copy`]: the text, wrapped lines joined, and whether it was too long and is cut.
+    /// Since [`MARK_MINOR`].
+    Copied {
+        pane: PaneId,
+        text: String,
+        cut: bool,
     },
 }
 
@@ -997,6 +1045,17 @@ pub(crate) mod tests {
                 older: true,
             },
             MarkOp::Clear,
+            MarkOp::Cursor,
+            MarkOp::Move(Motion::WordBack),
+            MarkOp::Select { lines: true },
+            MarkOp::Unselect,
+            MarkOp::Press {
+                row: 3,
+                col: 79,
+                unit: PickUnit::Word,
+            },
+            MarkOp::Drag { row: -4, col: 0 },
+            MarkOp::Copy,
         ]
     }
 
@@ -1065,6 +1124,11 @@ pub(crate) mod tests {
                 pane: 7,
                 at: 1,
                 of: u32::MAX,
+            },
+            DaemonMsg::Copied {
+                pane: 7,
+                text: "two\nlines".into(),
+                cut: true,
             },
         ]
     }

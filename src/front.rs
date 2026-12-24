@@ -208,6 +208,13 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
             let column = at.x - frames.footer.x;
             if let Some(i) = frames.focus_at(at) {
                 deck.click(i);
+                // On the program's screen a drag from here selects.
+                if let Some(&(_, rect)) = pane.filter(|(index, _)| *index == i)
+                    && ui::inside(rect).contains(at)
+                {
+                    let inside = ui::inside(rect);
+                    deck.press(i, (at.y - inside.y, at.x - inside.x));
+                }
             } else if frames.new.is_some_and(|new| new.contains(at)) {
                 // A dialog keeps the keys, and without a daemon there is nothing to start one.
                 if matches!(deck.mode, Mode::Normal | Mode::Scroll | Mode::Found { .. }) && deck.lost.is_none() {
@@ -221,6 +228,17 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
                 return deck.on_key(key);
             }
         }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let held = deck.gripped();
+            if let Some(&(_, rect)) = frames.panes.iter().find(|(i, _)| Some(*i) == held) {
+                // Above or below the program's screen the history moves; beside it is its nearest column.
+                let inside = ui::inside(rect);
+                let row = i32::from(at.y) - i32::from(inside.y);
+                let col = at.x.saturating_sub(inside.x).min(inside.width.saturating_sub(1));
+                deck.drag(row, col);
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => deck.release(),
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             if let Some(&(i, rect)) = pane {
                 // Over the title or a margin it is at the nearest cell of the program's screen.

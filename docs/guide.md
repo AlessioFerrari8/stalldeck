@@ -75,6 +75,7 @@ The rest need the prefix. Press `Ctrl-]`, then one key:
 |---|---|
 | `[` or `PgUp` | scroll mode |
 | `/` | search the focused pane |
+| `v` | copy mode: select and copy with the keys |
 | `!` | alert log, newest first; `Enter` goes to the pane |
 | `$` | cost of every session since the daemon started |
 | `i` | inspector: session, tokens by kind, tools, files written, recent events |
@@ -128,11 +129,43 @@ a plain `Enter`, since to some (`nano`) `Ctrl+J` is a command of its own.
 
 - Click a pane or its entry in the list to focus it.
 - Click `+ New agent`, a kind in its dialog, or a key in the footer to use it.
+- Drag over a pane to copy text; see [Copying text](#copying-text).
 - The wheel acts on the pane under the pointer. A program that asked for the mouse receives it, another full-screen
   program (a pager, an editor) gets arrow keys, and anywhere else it scrolls the history.
 
-Clicks and drags are not passed to programs. In a terminal, hold `Shift` while you drag to select text the way your
-terminal does.
+Clicks and drags are not passed to programs.
+
+## Copying text
+
+**With the mouse.** Drag over a pane's text and let go: it is copied, and stays marked until your next key or click.
+A double click takes a word, a path or an address; a triple click a line. A wrapped line is copied as one line, and
+blanks at the end of a line are left out. Drag above or below the pane and its history moves with you, a row each
+time the pointer moves. Holding `Shift` still selects the way your terminal does, across panes and borders.
+
+**With the keys.** `Ctrl-] v`, or `v` in scroll mode or at a search match, puts a cursor in the pane's text. The
+pane stands still and no key reaches its program.
+
+| | |
+|---|---|
+| arrows or `h` `j` `k` `l` | move |
+| `w` `b` | next and previous word |
+| `0` `$` or `Home` `End` | start and end of the line |
+| `PgUp` `PgDn`, `g` `G` | a page, the oldest line and the last |
+| `v` or `Space` | select from here; again to stop |
+| `V` | select whole lines |
+| `y` or `Enter` | copy what is selected, or else the cursor's line, and leave |
+| `/`, then `n` `N` | search, and put the cursor on the older or newer match |
+| `Esc` | stop selecting; again to leave. `q` leaves at once |
+
+**Where it goes.** In `stalldeck-app`, what you select with the mouse is the selection that the middle button
+pastes, and `Ctrl+Shift+C` puts it on the clipboard; what you copy with the keys goes to the clipboard at once. In a
+terminal, both go to the clipboard: `stalldeck` asks the terminal with `OSC 52`, and on a Wayland session of your
+own (not over SSH) gives the text to `wl-copy` too, when it is installed. GNOME's terminals ignore `OSC 52`, so
+there you need `wl-clipboard`; the footer says when the text went nowhere. This needs no `--osc52`, which is only
+about programs. At most 1 MiB is copied at once.
+
+Search and copy need a daemon of this version. One that an older version started has to be ended first
+(`stalldeck kill-server`, which ends its panes).
 
 ## Copying from a program
 
@@ -513,7 +546,9 @@ the two look the same. In tmux, `set -sg escape-time 10` helps.
 apart: GNOME's terminals (Ptyxis, GNOME Terminal and other VTE ones) do, whatever a program asks of them. Use
 `Alt+Enter` or `Ctrl+J`, which every agent takes for a new line, or `stalldeck-app`.
 
-**I cannot select text.** In a terminal, hold `Shift` while you drag. The window needs no `Shift`.
+**What I copy is not on my clipboard.** GNOME's terminals ignore the way a program in a terminal asks for that
+(`OSC 52`): install `wl-clipboard`. Over SSH, only `OSC 52` can reach your machine, so your terminal has to take it
+(`tmux` wants `set-clipboard on`). Holding `Shift` while you drag always selects the terminal's own way.
 
 **"daemon gone — r reconnect · q quit".** The daemon ended, or the connection to it broke. `r` connects again, and
 starts a daemon if there is none. If the panes are gone, `stalldeck --last --resume` opens them again.

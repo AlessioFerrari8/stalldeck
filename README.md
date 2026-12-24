@@ -119,6 +119,7 @@ Less common commands take a prefix: press `Ctrl-]`, then the key.
 |---|---|
 | `[` | scroll through the pane's history |
 | `/` | search it: `n` goes to the older match, `N` to the newer one |
+| `v` | copy mode: move a cursor with the arrows or `hjkl`, select with `v`, copy with `y` |
 | `!` | alert log |
 | `$` | cost of every session |
 | `i` | details of the focused pane: tokens, tools, files written |
@@ -137,7 +138,7 @@ The [guide](docs/guide.md#keys) has the full list.
 stalldeck-app --install      # adds StallDeck to your applications (--uninstall removes it)
 ```
 
-It uses the same daemon as the terminal program, and both can be open at once. Select text with the mouse, copy
+It uses the same daemon as the terminal program, and both can be open at once. Select text with the mouse, copy it
 with `Ctrl+Shift+C`, paste with `Ctrl+Shift+V`, and change the text size with `Ctrl` `+`, `-` and `0`.
 
 ## Configuration
@@ -214,7 +215,8 @@ one could read another pane or type into it. tmux has the same model.
 - **No images.** Programs in a pane get the mouse wheel, but no clicks.
 - **Programs cannot set your clipboard** unless you let them: `--osc52 ask` asks for each request and `--osc52 on`
   takes them all (`OSC 52`).
-- **In a terminal, hold `Shift` to select text.** The deck uses the mouse itself.
+- **Copying in GNOME's terminals needs `wl-clipboard`.** Drag over a pane, or use copy mode: the text goes to the
+  terminal (`OSC 52`, which GNOME's ignore) and on Wayland to `wl-copy` too.
 - **Agents change their file formats.** The tests use stand-in agents, so a new release of an agent can break its
   figures before a test notices. Compare the limits with `/usage` or `/status` before you rely on them.
 

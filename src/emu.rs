@@ -48,6 +48,8 @@ const KEY_STACK_MAX: usize = 16;
 /// The longest text that is searched for, in bytes, and the most matches of it that are kept.
 pub const SEARCH_MAX: usize = 1024;
 const MATCHES_MAX: usize = 10_000;
+/// The most of a selection that is copied, in bytes.
+pub const PICK_MAX: usize = 1 << 20;
 
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xe6,
@@ -834,6 +836,76 @@ impl Emulator {
             found.push_back((spot(*one.start()), spot(*one.end())));
         }
         found.into()
+    }
+
+    /// The numbers of the oldest line of the history and of the bottom line of the screen (see [`Spot`]).
+    pub fn lines(&self) -> (i64, i64) {
+        let pushed = self.pushed as i64;
+        let grid = self.term.grid();
+        (
+            pushed - grid.history_size() as i64,
+            pushed + grid.screen_lines() as i64 - 1,
+        )
+    }
+
+    /// Where the program's cursor is, shown or not.
+    pub fn cursor_spot(&self) -> Spot {
+        let point = self.term.grid().cursor.point;
+        Spot {
+            line: self.pushed as i64 + i64::from(point.line.0),
+            col: point.column.0 as u16,
+        }
+    }
+
+    /// The character of a cell, and whether the cell is the second half of a wide one, which has the character
+    /// of the first. A blank where there is no such cell.
+    pub fn cell(&self, at: Spot) -> (char, bool) {
+        let Some(point) = self.point(at) else {
+            return (' ', false);
+        };
+        let grid = self.term.grid();
+        let cell = &grid[point.line][point.column];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+            return (grid[point.line][point.column - 1].c, true);
+        }
+        (cell.c, false)
+    }
+
+    /// Whether `line` goes on in the next one.
+    pub fn wraps(&self, line: i64) -> bool {
+        let last = Spot {
+            line,
+            col: self.term.grid().columns().saturating_sub(1) as u16,
+        };
+        let flags = |point: Point| self.term.grid()[point.line][point.column].flags;
+        self.point(last)
+            .is_some_and(|point| flags(point).contains(Flags::WRAPLINE))
+    }
+
+    /// The text from `from` to `to`, both included: a wrapped line is one line, blanks at the end of a line
+    /// are left out, and no control character but tab and line feed is in it. Cut to [`PICK_MAX`] bytes,
+    /// which the second value tells.
+    pub fn text(&self, from: Spot, to: Spot) -> (String, bool) {
+        let (Some(from), Some(to)) = (self.point(from), self.point(to)) else {
+            return (String::new(), false);
+        };
+        let mut text = self.term.bounds_to_string(from, to);
+        text.retain(|c| !c.is_control() || c == '\n' || c == '\t');
+        let cut = text.len() > PICK_MAX;
+        if cut {
+            text.truncate((0..=PICK_MAX).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0));
+        }
+        (text, cut)
+    }
+
+    /// The cell of the grid that `at` names, when it is still there.
+    fn point(&self, at: Spot) -> Option<Point> {
+        let (first, last) = self.lines();
+        let line = at.line.checked_sub(self.pushed as i64)?;
+        let col = usize::from(at.col).min(self.term.grid().columns().saturating_sub(1));
+        (first..=last)
+            .contains(&at.line)
+            .then(|| Point::new(Line(line as i32), Column(col)))
     }
 
     /// The text of the last `history_rows` rows of history and the screen, for a scan. Rows

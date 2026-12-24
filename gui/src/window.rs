@@ -127,6 +127,8 @@ fn show(way: Option<Way>, deck: Deck) -> Result<()> {
         mouse: PhysicalPosition::default(),
         wheel: 0.0,
         clicks: (0, None),
+        held_left: false,
+        pointer: Position::default(),
         selection: None,
         chosen: String::new(),
         next: None,
@@ -142,11 +144,16 @@ fn show(way: Option<Way>, deck: Deck) -> Result<()> {
     app.failed.map_or(Ok(()), Err)
 }
 
-/// Hands `store` what `deck` has to go to the clipboard, where `--osc52` lets it (spec §3.3).
-fn store_copy(deck: &mut Deck, store: impl FnOnce(String)) {
+/// Hands `store` what `deck` has to go to the clipboard, each with whether it is for the middle click only:
+/// what a program asks for, where `--osc52` lets it (spec §3.3), and what the user has copied, which needs no
+/// flag. Returns the latter, for `Ctrl+Shift+C`.
+fn store_copy(deck: &mut Deck, mut store: impl FnMut(String, bool)) -> Option<String> {
     if let Some(text) = deck.pending_copy.take() {
-        store(text);
+        store(text, false);
     }
+    let copied = deck.copied.take()?;
+    store(copied.text.clone(), copied.by_mouse);
+    Some(copied.text)
 }
 
 /// The size of letters of `points` on a screen that shows everything `scale` times as large.
@@ -189,6 +196,9 @@ struct App {
     mouse: PhysicalPosition<f64>,
     /// Turns of the wheel that are not a whole notch yet.
     wheel: f64,
+    /// Whether the left button is down, and the cell the pointer was last at while it is.
+    held_left: bool,
+    pointer: Position,
     /// How many clicks came in a row, and when and where the last one was.
     clicks: (u32, Option<(Instant, Position)>),
     selection: Option<Selection>,
@@ -298,7 +308,7 @@ impl App {
             return;
         }
         let more = self.deck.exchange(link);
-        self.copy_for_program();
+        self.copy_out();
         let (Some(way), Some(link)) = (&self.way, &self.link) else {
             return;
         };
@@ -311,15 +321,18 @@ impl App {
         }
     }
 
-    /// Sees to what a program wants on the clipboard, which a message of the daemon brings, or under
-    /// `--osc52 ask` the user's own input lets through.
-    fn copy_for_program(&mut self) {
+    /// Sees to what the user has copied or a program wants on the clipboard, which a message of the daemon
+    /// brings, or under `--osc52 ask` the user's own input lets through.
+    fn copy_out(&mut self) {
         let clipboard = &self.clipboard;
-        store_copy(&mut self.deck, |text| {
+        let selected = store_copy(&mut self.deck, |text, primary| {
             if let Some(clipboard) = clipboard {
-                clipboard.store(text, false);
+                clipboard.store(text, primary);
             }
         });
+        if let Some(text) = selected {
+            self.chosen = text;
+        }
     }
 
     fn redraw(&self) {
@@ -443,7 +456,7 @@ impl App {
         if self.deck.pending_detach {
             event_loop.exit();
         }
-        self.copy_for_program();
+        self.copy_out();
         // At once, and not with the next frame: the program's answer is what is waited for.
         if let Some(link) = self.link.as_ref().filter(|_| self.deck.lost.is_none()) {
             self.deck.send(link);
@@ -514,13 +527,24 @@ impl App {
                 // A click that takes a dialog away selects nothing: what was on screen there was the dialog.
                 let plain = matches!(self.deck.mode, Mode::Normal | Mode::Scroll);
                 self.mouse(MouseEventKind::Down(Button::Left), event_loop);
-                let inside = self.inside(at).filter(|_| plain && self.deck.lost.is_none());
+                (self.held_left, self.pointer) = (true, at);
+                // A daemon that cannot select leaves the window to select in the cells it shows.
+                let here = plain && self.deck.lost.is_none() && !self.deck.selects();
+                let inside = self.inside(at).filter(|_| here);
                 self.selection = inside.map(|area| Selection::new(area, at, count));
             }
-            (MouseButton::Left, ElementState::Released) => self.select(),
+            (MouseButton::Left, ElementState::Released) => {
+                self.held_left = false;
+                self.mouse(MouseEventKind::Up(Button::Left), event_loop);
+                self.select();
+            }
             (MouseButton::Middle, ElementState::Pressed) if self.inside(self.at()).is_some() => {
-                // Into the pane under the mouse.
-                self.mouse(MouseEventKind::Down(Button::Left), event_loop);
+                // Into the pane under the mouse, which is no click for a selection.
+                let frames = ui::layout(self.area(), &self.deck);
+                if let Some(i) = frames.focus_at(self.at()) {
+                    self.deck.click(i);
+                    self.act(Action::None, event_loop);
+                }
                 self.paste(true);
             }
             _ => {}
@@ -670,13 +694,21 @@ impl ApplicationHandler<News> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = position;
                 let at = self.at();
-                if let Some(selection) = self.selection.as_mut().filter(|s| s.held) {
+                if self.held_left && self.deck.gripped().is_some() {
+                    if std::mem::replace(&mut self.pointer, at) != at {
+                        self.mouse(MouseEventKind::Drag(Button::Left), event_loop);
+                    }
+                } else if let Some(selection) = self.selection.as_mut().filter(|s| s.held) {
                     if selection.drag(at) {
                         self.redraw();
                     }
                 } else if let Some(view) = &self.view {
                     let text = self.deck.lost.is_none() && self.inside(at).is_some();
-                    let over_text = text && matches!(self.deck.mode, Mode::Normal | Mode::Scroll);
+                    let selects = matches!(
+                        self.deck.mode,
+                        Mode::Normal | Mode::Scroll | Mode::Found { .. } | Mode::Copy { .. }
+                    );
+                    let over_text = text && selects;
                     let icon = if over_text {
                         CursorIcon::Text
                     } else {
@@ -713,6 +745,7 @@ impl ApplicationHandler<News> for App {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent};
+    use stalldeck::app::Copied;
 
     #[test]
     fn what_stopped_the_window_from_starting_is_said_in_it() {
@@ -729,8 +762,28 @@ mod tests {
         let mut deck = never_attached(&anyhow!("no daemon"));
         let mut stored = Vec::new();
         deck.pending_copy = Some("hello".into());
-        store_copy(&mut deck, |text| stored.push(text));
-        store_copy(&mut deck, |text| stored.push(text));
-        assert_eq!((stored, deck.pending_copy), (vec!["hello".to_string()], None));
+        for _ in 0..2 {
+            assert_eq!(
+                store_copy(&mut deck, |text, primary| stored.push((text, primary))),
+                None
+            );
+        }
+        assert_eq!(
+            (stored, deck.pending_copy.take()),
+            (vec![("hello".to_string(), false)], None)
+        );
+        // What the mouse selected is for the middle click; what the keys copied is for the clipboard.
+        for by_mouse in [true, false] {
+            let mut stored = Vec::new();
+            deck.copied = Some(Copied {
+                text: "mine".into(),
+                by_mouse,
+            });
+            let chosen = store_copy(&mut deck, |text, primary| stored.push((text, primary)));
+            assert_eq!(
+                (chosen.as_deref(), stored),
+                (Some("mine"), vec![("mine".to_string(), by_mouse)])
+            );
+        }
     }
 }
