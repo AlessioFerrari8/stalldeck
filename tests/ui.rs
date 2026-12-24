@@ -308,7 +308,7 @@ fn a_running_shell_is_drawn_in_its_pane() {
     // The deck draws a `$` of its own only once there is a cost.
     common::wait_for("the prompt", || screen(&mut d, 120, 30).contains('$'));
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains(&format!("• {} · shell · running", project())), "{text}");
+    assert!(text.contains(&format!("• 1 {} · shell · running", project())), "{text}");
 }
 
 #[test]
@@ -533,8 +533,8 @@ fn a_click_on_an_entry_lands_on_its_pane() {
             let row = text.lines().nth(r.y.into()).unwrap().trim_start_matches('"');
             let name = ["one", "two", "three"][*i];
             assert_eq!(
-                row.chars().skip(3).take(name.len()).collect::<String>(),
-                name,
+                row.chars().skip(3).take(name.len() + 2).collect::<String>(),
+                format!("{} {name}", i + 1),
                 "{w}x{h}: {text}"
             );
             for y in r.y..r.bottom() {
@@ -605,8 +605,8 @@ fn a_renamed_pane_shows_its_name_in_the_title_and_the_list() {
     d.hub.with(|h| h.panes[0].name = Some("logs".into()));
     d.settle();
     let text = screen(&mut d, 120, 30);
-    assert!(text.contains("• logs · shell · running"), "{text}");
-    assert!(text.contains("▌• logs"), "{text}");
+    assert!(text.contains("• 1 logs · shell · running"), "{text}");
+    assert!(text.contains("▌• 1 logs"), "{text}");
 }
 
 #[test]
@@ -620,10 +620,10 @@ fn the_focused_tile_is_marked() {
     (d.grid, d.sidebar) = (true, false);
     let title = |d: &mut Attached| screen(d, 100, 30).lines().next().unwrap().to_string();
     let first = title(&mut d);
-    assert!(first.contains(" • one") && first.contains("▌• two"), "{first}");
+    assert!(first.contains(" • 1 one") && first.contains("▌• 2 two"), "{first}");
     d.focus_index(0);
     let first = title(&mut d);
-    assert!(first.contains("▌• one") && first.contains(" • two"), "{first}");
+    assert!(first.contains("▌• 1 one") && first.contains(" • 2 two"), "{first}");
 }
 
 #[test]
@@ -1124,7 +1124,12 @@ fn the_limits_shrink_and_go_before_an_entry_does() {
         assert_eq!(frames(&d, 120, height).entries.len(), 3);
         assert_eq!(rows.last().unwrap(), last, "{height}: {rows:?}");
     }
+    // The entries take one row each before the limits go, so that these do not come back with another pane.
     let rows = list_rows(&mut d, 120, 9);
+    assert!(frames(&d, 120, 9).entries.iter().all(|(_, r)| r.height == 1));
+    assert_eq!(rows.last().unwrap(), "cl 62% · cx 12% · ge 100%", "{rows:?}");
+    let rows = list_rows(&mut d, 120, 6);
+    assert_eq!(frames(&d, 120, 6).entries.len(), 3);
     assert_eq!(new(&rows), rows.len() - 1, "no room is left: {rows:?}");
     for height in 1..9 {
         // Nothing panics, however short it is.

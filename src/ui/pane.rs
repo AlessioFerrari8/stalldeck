@@ -70,7 +70,16 @@ struct Part {
 struct Title {
     left: Vec<Part>,
     right: Vec<Part>,
+    /// What the note of being scrolled back says where its long form has no room.
+    short_note: Option<Span<'static>>,
 }
+
+/// How long the state stays, and the note that a pane is scrolled back: the only sign on the pane that what it
+/// shows is old. The note turns short before the state goes, and the name is cut for it.
+const STATE: u8 = 90;
+const NOTE: u8 = 95;
+/// Cells of a name that the note leaves at least, or all of a shorter one.
+const NAME_MIN: usize = 4;
 
 /// Between two parts.
 const DOT: &str = " · ";
@@ -94,6 +103,7 @@ impl Title {
             vec![
                 Span::styled(mark, mark_style),
                 Span::raw(" "),
+                Span::styled(info.digit(), theme::muted()),
                 Span::styled(info.display_name().to_string(), name_style),
             ],
         );
@@ -109,11 +119,12 @@ impl Title {
         {
             state = format!("{state} for {}", fmt::age(waited));
         }
-        title.left(90, vec![Span::styled(state, state_style(info))]);
+        title.left(STATE, vec![Span::styled(state, state_style(info))]);
 
         if offset > 0 {
             let up = format!("scrollback · {offset} lines up");
-            title.right(95, vec![Span::styled(up, Style::new().fg(t.accent))]);
+            title.right(NOTE, vec![Span::styled(up, Style::new().fg(t.accent))]);
+            title.short_note = Some(Span::styled(format!("↑{offset}"), Style::new().fg(t.accent)));
         } else if info.exited && info.focused {
             title.right(80, exit_keys(info.kind == Kind::Shell));
         }
@@ -153,14 +164,27 @@ impl Title {
     fn fitted(mut self, width: usize) -> Vec<Span<'static>> {
         while self.width() > width {
             let parts = self.left.iter().chain(&self.right);
-            let Some(lowest) = parts.map(|part| part.stays).min().filter(|&stays| stays < 100) else {
-                break;
-            };
+            let lowest = parts.map(|part| part.stays).min().filter(|&stays| stays < 100);
+            if lowest.is_none_or(|stays| stays >= STATE)
+                && let Some(short) = self.short_note.take()
+            {
+                let notes = self.right.iter_mut().filter(|part| part.stays == NOTE);
+                notes.for_each(|part| part.spans = vec![short.clone()]);
+                continue;
+            }
+            let Some(lowest) = lowest else { break };
+            if lowest == NOTE {
+                let name = self.left.first().and_then(|part| part.spans.last());
+                let name = name.map_or(0, Span::width);
+                if name.saturating_sub(self.width() - width) >= name.min(NAME_MIN) {
+                    break;
+                }
+            }
             self.left.retain(|part| part.stays != lowest);
             self.right.retain(|part| part.stays != lowest);
         }
+        let over = self.width().saturating_sub(width);
         let mut spans = joined(self.left);
-        let over = spans_width(&spans).saturating_sub(width);
         if over > 0
             && let Some(name) = spans.last_mut()
         {
@@ -456,19 +480,53 @@ mod tests {
         };
         assert_eq!(
             says(100),
-            "○ work · claude · opus-5-5 · idle 22% context · $0.05 · 44k tokens · ~/work"
+            "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05 · 44k tokens · ~/work"
         );
         assert_eq!(
-            says(65),
-            "○ work · claude · opus-5-5 · idle 22% context · $0.05 · ~/work"
+            says(67),
+            "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05 · ~/work"
         );
-        assert_eq!(says(55), "○ work · claude · opus-5-5 · idle 22% context · $0.05");
-        assert_eq!(says(45), "○ work · claude · idle 22% context · $0.05");
-        assert_eq!(says(30), "○ work · claude · idle");
-        assert_eq!(says(15), "○ work · idle");
-        assert_eq!(says(8), "○ work");
-        assert_eq!(says(5), "○ wo…");
-        says(3);
+        assert_eq!(says(57), "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05");
+        assert_eq!(says(47), "○ 1 work · claude · idle 22% context · $0.05");
+        assert_eq!(says(30), "○ 1 work · claude · idle");
+        assert_eq!(says(15), "○ 1 work · idle");
+        assert_eq!(says(8), "○ 1 work");
+        assert_eq!(says(7), "○ 1 wo…");
+        says(5);
+    }
+
+    #[test]
+    fn a_scrolled_back_tile_says_so_however_narrow_it_is() {
+        let named = Info {
+            name: Some("abcdefghijkl".into()),
+            ..info()
+        };
+        let tile = Place {
+            tiled: true,
+            panes: 4,
+            ..ALONE
+        };
+        // A tile 34 wide leaves 32 cells to its title.
+        let text = title(&named, tile, 7, false, 32);
+        assert!(text.contains("abcdefghijkl") && text.ends_with("↑7"), "{text}");
+        let text = title(&named, tile, 5000, false, 17);
+        assert!(
+            text.contains("abc") && text.contains('…') && text.ends_with("↑5000"),
+            "{text}"
+        );
+        for width in 5..17 {
+            title(&named, tile, 5000, false, width);
+        }
+    }
+
+    #[test]
+    fn a_title_has_the_number_that_goes_to_its_pane() {
+        let at = |number| {
+            let info = Info { number, ..info() };
+            title(&info, ALONE, 0, false, 15)
+        };
+        assert!(at(9).starts_with("○ 9 work"), "{}", at(9));
+        assert!(at(10).starts_with("○ work"), "no key goes there: {}", at(10));
     }
 
     #[test]
@@ -481,7 +539,7 @@ mod tests {
         let keys = "Alt+R restart  Alt+⇧R resume  Alt+W close";
         let text = title(&gone, ALONE, 0, false, 90);
         assert!(
-            text.starts_with("× work · claude") && text.contains("exited (3)"),
+            text.starts_with("× 1 work · claude") && text.contains("exited (3)"),
             "{text}"
         );
         assert!(text.contains(keys), "{text}");

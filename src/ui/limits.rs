@@ -28,7 +28,7 @@ pub fn dock_lines(
         return Vec::new();
     }
     if known.len() > rows {
-        return first_that_fits(vec![cx.all(&known)], width).into_iter().collect();
+        return cx.one_line(known, width).into_iter().collect();
     }
     let names = known.iter().map(|a| a.agent.label().len()).max().unwrap_or(0);
     let lines = known.iter().filter_map(|a| {
@@ -39,6 +39,11 @@ pub fn dock_lines(
         Some(Line::from(spans))
     });
     lines.collect()
+}
+
+/// Whether anything is known that [`dock_lines`] would say.
+pub fn any(view: &LimitsView) -> bool {
+    view.agents.iter().any(|a| most_used(a).is_some())
 }
 
 /// The first of `lines` that has no more than `width` cells: they go from the one that says most to the
@@ -123,12 +128,27 @@ impl Ctx<'_> {
         lines
     }
 
-    /// `claude 62% · codex 12%`: the highest of each.
-    fn all(&self, agents: &[&AgentLimits]) -> Vec<Span<'static>> {
+    /// One line for `agents` in `width` cells: closer together where that is what it takes, then without the
+    /// least used of them.
+    fn one_line(&self, mut agents: Vec<&AgentLimits>, width: usize) -> Option<Line<'static>> {
+        let used = |a: &AgentLimits| most_used(a).map_or(0, |(_, most)| Self::pct(&most));
+        while !agents.is_empty() {
+            let lines = [" · ", "  "].map(|apart| self.all(&agents, apart));
+            if let Some(line) = first_that_fits(lines.into(), width) {
+                return Some(line);
+            }
+            let least = (0..agents.len()).min_by_key(|&i| used(agents[i]))?;
+            agents.remove(least);
+        }
+        None
+    }
+
+    /// `cl 62% · cx 12%`: the highest of each, with `apart` between two.
+    fn all(&self, agents: &[&AgentLimits], apart: &'static str) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
         for (agent, (_, most)) in agents.iter().filter_map(|a| Some((a.agent, most_used(a)?))) {
             if !spans.is_empty() {
-                spans.push(Span::styled(" · ", Style::new().fg(self.theme.faint)));
+                spans.push(Span::styled(apart, Style::new().fg(self.theme.faint)));
             }
             spans.push(Span::styled(format!("{} ", short_name(agent)), self.muted()));
             spans.push(self.figure(&most));
@@ -271,6 +291,12 @@ mod tests {
         };
         assert_eq!(texts(three(), 3, 29)[2], "gemini  at its limit · 1h40m");
         assert_eq!(texts(three(), 2, 29), ["cl 62% · cx 12% · ge 100%"]);
+        // The list of a screen 80 columns wide has 23 cells for them.
+        assert_eq!(texts(three(), 2, 23), ["cl 62%  cx 12%  ge 100%"]);
+        // And then the least used goes first.
+        assert_eq!(texts(three(), 2, 22), ["cl 62% · ge 100%"]);
+        assert_eq!(texts(three(), 2, 7), ["ge 100%"]);
+        assert!(texts(three(), 2, 6).is_empty());
     }
 
     #[test]

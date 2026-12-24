@@ -238,6 +238,9 @@ pub struct Deck {
     /// In the grid, the focused pane shown alone for a while; `z` or `Enter` tiles again.
     pub zoom: bool,
     pub sidebar: bool,
+    /// The first pane among the entries of the list, as the last draw had it: it stays while the focus is in
+    /// what is shown of a list that is too long.
+    pub list_first: usize,
     pub mode: Mode,
     pub prefix: Prefix,
     pub flash: Option<(String, Instant)>,
@@ -290,6 +293,7 @@ impl Deck {
             grid: false,
             zoom: false,
             sidebar: true,
+            list_first: 0,
             mode: Mode::Normal,
             prefix,
             flash: None,

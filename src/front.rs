@@ -187,6 +187,11 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
                 if dialog.contains(at) {
                     return Action::None;
                 }
+                // The footer is the dialog's: nothing there is read as a chord of the row it has without one.
+                if frames.footer.contains(at) {
+                    let key = ui::footer_key(deck, frames.footer.width, at.x - frames.footer.x);
+                    return key.map_or(Action::None, |key| deck.on_key(key));
+                }
                 deck.mode = Mode::Normal;
             }
             let column = at.x - frames.footer.x;
@@ -333,6 +338,75 @@ mod tests {
         deck.unread = 3;
         click(&mut deck, Rect::new(0, 0, 100, 30), 95, 29);
         assert_eq!((deck.mode, deck.unread), (Mode::Log { sel: 0 }, 0));
+    }
+
+    #[test]
+    fn the_footer_of_the_new_agent_dialog_is_not_read_as_the_chords_under_it() {
+        let area = Rect::new(0, 0, 100, 30);
+        // Running, then exited: a shell closes at once, and an agent would be resumed.
+        for exited in [None, Some(WireKind::Shell), Some(WireKind::Claude)] {
+            let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+            let mut first = meta(1);
+            if let Some(kind) = exited {
+                (first.kind, first.exited) = (kind, true);
+            }
+            deck.take(Incoming::Msg(DaemonMsg::Panes(vec![first, meta(2)])));
+            deck.unread = 3;
+            deck.take_outgoing();
+            let footer = ui::layout(area, &deck).footer;
+            let cancels: Vec<u16> = (0..area.width)
+                .filter(|&column| {
+                    deck.mode = Mode::NewKind;
+                    let action = click(&mut deck, area, column, footer.y);
+                    assert!(matches!(action, Action::None), "{exited:?} {column}");
+                    assert_eq!(deck.focus, 0, "{exited:?} {column}");
+                    assert_eq!(deck.take_outgoing(), [], "{exited:?} {column}");
+                    assert!(matches!(deck.mode, Mode::NewKind | Mode::Normal), "{exited:?} {column}");
+                    deck.mode == Mode::Normal
+                })
+                .collect();
+            // ` New agent   c g x a o s start   Esc cancel`
+            assert_eq!(cancels, (33..43).collect::<Vec<_>>(), "{exited:?}");
+            assert_eq!(deck.unread, 3);
+        }
+    }
+
+    #[test]
+    fn a_second_click_on_what_opened_the_dialog_leaves_it_open() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        let area = Rect::new(0, 0, 100, 30);
+        let frames = ui::layout(area, &deck);
+        let new = frames.new.expect("a list");
+        for (column, row) in [(new.x + 3, new.y), (2, frames.footer.y)] {
+            deck.mode = Mode::Normal;
+            click(&mut deck, area, column, row);
+            click(&mut deck, area, column, row);
+            assert_eq!(deck.mode, Mode::NewKind, "{column} {row}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_an_entry_does_not_move_a_list_that_is_too_long() {
+        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
+        deck.take(Incoming::Msg(DaemonMsg::Panes((1..=30).map(meta).collect())));
+        deck.focus = 29;
+        let area = Rect::new(0, 0, 100, 24);
+        let draw = |deck: &mut Deck| {
+            let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui::render(f, deck, Utc::now())).unwrap();
+            ui::layout(area, deck).entries
+        };
+        let shown = draw(&mut deck);
+        let (first, row) = shown[0];
+        click(&mut deck, area, row.x + 3, row.y);
+        assert_eq!(deck.focus, first);
+        assert_eq!(draw(&mut deck), shown);
+        // A focus that leaves what is shown takes the list along, no further than it has to.
+        deck.focus = first - 1;
+        assert_eq!(draw(&mut deck)[0].0, first - 1);
+        deck.focus = 29;
+        assert_eq!(draw(&mut deck), shown);
     }
 
     fn meta(id: u64) -> PaneMeta {

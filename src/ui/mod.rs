@@ -34,8 +34,9 @@ pub fn list_width(width: u16) -> u16 {
 
 /// The entries of the list, in the rows `room`: (pane index, rect), and the last row when it is to say how many
 /// panes are not among them. Two rows each with a blank one between them, two rows, or one, whichever still has
-/// them all. When not even that does, those around the pane `focus`.
-fn entries(room: Rect, n: usize, focus: usize) -> (Vec<(usize, Rect)>, Option<Rect>) {
+/// them all and leaves `spare` rows under them, or else has them all. When not even that does, as many as there
+/// are rows for, from the pane `first` on, or from as near to it as has the pane `focus` among them.
+fn entries(room: Rect, n: usize, focus: usize, first: usize, spare: usize) -> (Vec<(usize, Rect)>, Option<Rect>) {
     let rows = usize::from(room.height);
     if n == 0 || rows == 0 {
         return (Vec::new(), None);
@@ -45,13 +46,16 @@ fn entries(room: Rect, n: usize, focus: usize) -> (Vec<(usize, Rect)>, Option<Re
         height,
         ..room
     };
-    for (height, pitch) in [(2, 3), (2, 2), (1, 1)] {
-        if (n - 1) * pitch + usize::from(height) <= rows {
-            return ((0..n).map(|i| (i, row(i * pitch, height))).collect(), None);
+    for spare in [spare, 0] {
+        for (height, pitch) in [(2, 3), (2, 2), (1, 1)] {
+            if (n - 1) * pitch + usize::from(height) + spare <= rows {
+                return ((0..n).map(|i| (i, row(i * pitch, height))).collect(), None);
+            }
         }
     }
     let shown = rows - 1;
-    let first = (focus + 1).saturating_sub(shown);
+    // It moves only for a focus that would be outside: a click on an entry leaves it under the pointer.
+    let first = first.min(focus).max((focus + 1).saturating_sub(shown)).min(n - shown);
     let seen = (first..first + shown).enumerate();
     (seen.map(|(y, i)| (i, row(y, 1))).collect(), Some(row(shown, 1)))
 }
@@ -179,7 +183,10 @@ fn lay_out_list(frames: &mut Frames, list: Rect, deck: &Deck) {
         height: (bottom - top).saturating_sub(1 + air),
         ..list
     };
-    (frames.entries, frames.more) = entries(room, deck.remote.panes.len(), deck.focus);
+    // A blank row and one of limits, where there are any to show.
+    let spare = if limits::any(&deck.remote.limits) { 2 } else { 0 };
+    let n = deck.remote.panes.len();
+    (frames.entries, frames.more) = entries(room, n, deck.focus, deck.list_first, spare);
     let last = frames
         .entries
         .iter()
@@ -289,6 +296,15 @@ impl Info {
     /// The pane's name, or its project when it has none.
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.project)
+    }
+
+    /// What stands before the name of one of the first nine: the digit that goes to it, with `Alt` or after the
+    /// prefix, and which tells apart panes that read the same.
+    pub fn digit(&self) -> String {
+        match self.number {
+            1..=9 => format!("{} ", self.number),
+            _ => String::new(),
+        }
     }
 
     /// The project, when a name stands in for it and says something else.
@@ -407,6 +423,9 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
         (deck.remote.panes[*i].state.id, inside.height, inside.width)
     });
     deck.shown = shown.collect();
+    if let Some((first, _)) = frames.entries.first() {
+        deck.list_first = *first;
+    }
     // The first pane gets the size it will have here.
     let inside = inside(frames.panes.first().map_or(frames.body, |(_, r)| *r));
     deck.pane_size = (inside.height.max(2), inside.width.max(2));
@@ -559,6 +578,14 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
     })
 }
 
+/// The footer of `width` cells while a dialog is open: its name, and the keys of it that fit.
+fn dialog_row(mode: &Mode, width: usize) -> Option<(Label, Vec<&'static Hint>)> {
+    let (title, hints) = dialog_footer(mode)?;
+    let label = (title, theme::loud(theme::t().accent));
+    let room = width.saturating_sub(INDENT + label_width(Some(label)));
+    Some((label, fit_hints(hints, room)))
+}
+
 /// Blank cells between two hints.
 const APART: usize = 3;
 
@@ -626,13 +653,9 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         if chip.is_some() {
             spans.extend(hint_spans(&[&JUMP]));
         }
-    } else if let Some((title, hints)) = dialog_footer(&deck.mode) {
-        let label = (title, theme::loud(t.accent));
+    } else if let Some((label, hints)) = dialog_row(&deck.mode, area.width.into()) {
         spans.extend(label_spans(Some(label)));
-        spans.extend(hint_spans(&fit_hints(
-            hints,
-            width.saturating_sub(label_width(Some(label))),
-        )));
+        spans.extend(hint_spans(&hints));
     } else {
         let (label, hints) = chord_row(deck, area.width.into()).unwrap_or_else(|| {
             let (label, hints) = match deck.mode {
@@ -729,19 +752,30 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static H
     Some((label, fit_hints(hints, room)))
 }
 
-/// The chord that a left click at column `x` of a footer `width` cells wide stands for.
+/// The key that a left click at column `x` of a footer `width` cells wide stands for: a chord, or the `Esc` that
+/// takes away the dialog asking for a kind.
 pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
     let x = usize::from(x);
     if let Some((_, chip)) = alert_bar(deck, width.into()) {
         let on_chip = chip.is_some_and(|at| (at..at + hint_width(&JUMP) - APART).contains(&x));
         return on_chip.then(|| clicked(JUMP.0, 0));
     }
+    if deck.mode == Mode::NewKind && deck.lost.is_none() {
+        let (label, hints) = dialog_row(&deck.mode, width.into())?;
+        let (hint, _) = hint_at(&hints, INDENT + label_width(Some(label)), x)?;
+        return (hint.0 == "Esc").then(|| KeyCode::Esc.into());
+    }
     let (label, hints) = chord_row(deck, width.into())?;
-    let mut at = INDENT + label_width(label);
-    for hint in hints {
+    let (hint, column) = hint_at(&hints, INDENT + label_width(label), x)?;
+    Some(clicked(hint.0, column))
+}
+
+/// The hint that column `x` shows, of `hints` written from column `at` on, and how far into it that is.
+fn hint_at(hints: &[&'static Hint], mut at: usize, x: usize) -> Option<(&'static Hint, usize)> {
+    for &hint in hints {
         // Without the blank before the next.
         if (at..at + hint_width(hint) - APART).contains(&x) {
-            return Some(clicked(hint.0, x - at));
+            return Some((hint, x - at));
         }
         at += hint_width(hint);
     }
@@ -766,6 +800,10 @@ fn clicked(chip: &str, column: usize) -> KeyEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Incoming;
+    use crate::limits::{AgentLimits, Shown, Source};
+    use crate::model::Agent;
+    use crate::proto::{DaemonMsg, PaneMeta, WireKind};
 
     #[test]
     fn tiles_and_the_rules_between_them_cover_the_area_without_overlap() {
@@ -813,7 +851,7 @@ mod tests {
     }
 
     fn list_of(height: u16, n: usize, focus: usize) -> (Vec<(usize, Rect)>, Option<Rect>) {
-        entries(Rect::new(0, 2, 31, height), n, focus)
+        entries(Rect::new(0, 2, 31, height), n, focus, 0, 0)
     }
 
     #[test]
@@ -831,6 +869,56 @@ mod tests {
     }
 
     #[test]
+    fn the_limits_do_not_go_and_come_back_as_agents_are_added() {
+        let five_hour = Shown {
+            used_pct: 62.0,
+            resets_at: None,
+            source: Source::StatusLine,
+            observed_at: Utc::now(),
+        };
+        let claude = AgentLimits {
+            agent: Agent::Claude,
+            five_hour: Some(five_hour),
+            weekly: None,
+            quota: None,
+        };
+        for height in [24, 30] {
+            let shown = |n| {
+                let mut deck = Deck::new(crate::app::Prefix(']'), "/".into());
+                deck.take(Incoming::Msg(DaemonMsg::Panes((1..=n).map(meta).collect())));
+                deck.remote.limits.agents = vec![claude];
+                let frames = layout(Rect::new(0, 0, 100, height), &deck);
+                // A blank row and one for the limits.
+                frames.dock.is_some_and(|dock| dock.height >= 2)
+            };
+            let shown: Vec<bool> = (1..30).map(shown).collect();
+            let gone = shown.iter().position(|shown| !shown).expect("too many at last");
+            assert!(gone >= 9, "{height}: {shown:?}");
+            assert!(shown[gone..].iter().all(|shown| !shown), "{height}: {shown:?}");
+        }
+    }
+
+    fn meta(id: u64) -> PaneMeta {
+        PaneMeta {
+            id,
+            kind: WireKind::Shell,
+            cwd: "/".into(),
+            name: None,
+            title: String::new(),
+            pid: None,
+            exited: false,
+            exit_code: None,
+            rows: 24,
+            cols: 80,
+            history: 0,
+            last_session: None,
+            spawned_at: Utc::now(),
+            workspace: None,
+            busy: None,
+        }
+    }
+
+    #[test]
     fn a_list_that_is_too_long_follows_the_focus() {
         let seen = |focus| {
             let (entries, more) = list_of(4, 9, focus);
@@ -844,6 +932,20 @@ mod tests {
         assert_eq!(seen(8), [6, 7, 8]);
         assert_eq!(list_of(0, 9, 3), (vec![], None));
         assert_eq!(list_of(1, 9, 3).0, [], "only how many there are");
+    }
+
+    #[test]
+    fn a_list_that_is_too_long_moves_only_for_a_focus_outside_it() {
+        let seen = |first, focus| {
+            let (entries, _) = entries(Rect::new(0, 2, 31, 4), 9, focus, first, 0);
+            entries.iter().map(|(i, _)| *i).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(4, 4), [4, 5, 6]);
+        assert_eq!(seen(4, 6), [4, 5, 6]);
+        assert_eq!(seen(4, 7), [5, 6, 7]);
+        assert_eq!(seen(4, 2), [2, 3, 4]);
+        // Panes that were closed leave no hole at its end.
+        assert_eq!(seen(8, 8), [6, 7, 8]);
     }
 
     #[test]

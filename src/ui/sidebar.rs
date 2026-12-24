@@ -97,11 +97,13 @@ fn entry_lines(info: &Info, width: usize, short: bool, now: DateTime<Utc>, zone:
     let room = |right: &Span| width.saturating_sub(INDENT + 2 + right.width() + 2);
     let name_style = if info.focused { theme::bold() } else { Style::new() };
     let first = |right: Span<'static>| {
-        let name = clip(info.display_name(), room(&right));
+        let digit = info.digit();
+        let name = clip(info.display_name(), room(&right).saturating_sub(cells(&digit)));
         let left = vec![
             bar(),
             Span::styled(mark, style),
             Span::raw(" "),
+            Span::styled(digit, theme::muted()),
             Span::styled(name, name_style),
         ];
         between(left, right, width)
@@ -114,7 +116,8 @@ fn entry_lines(info: &Info, width: usize, short: bool, now: DateTime<Utc>, zone:
     vec![first(kind), between(second, context, width)]
 }
 
-/// What the program is doing, in `width` cells: the request it waits with, the tool it uses, or its state.
+/// What the program is doing, in `width` cells: the request it waits with, the tool it uses, or its state. Of one
+/// that runs and of which no more than that is known, the window title it has set, if it has.
 fn doing(info: &Info, width: usize, now: DateTime<Utc>, zone: FixedOffset) -> Vec<Span<'static>> {
     /// Fewer cells of a request say nothing.
     const REQUEST_MIN: usize = 5;
@@ -131,6 +134,9 @@ fn doing(info: &Info, width: usize, now: DateTime<Utc>, zone: FixedOffset) -> Ve
         }
         Some(status @ Status::Working { .. }) if !status.is_quiet() => {
             vec![Span::styled(clip(tool(info).unwrap_or(&state), width), theme::muted())]
+        }
+        None if !info.exited && !info.window_title.is_empty() => {
+            vec![Span::styled(clip(&info.window_title, width), theme::muted())]
         }
         _ => vec![Span::styled(state, state_style(info))],
     }
@@ -252,9 +258,9 @@ mod tests {
         busy.focused = true;
         assert_eq!(
             rows(&busy, 25, false),
-            ["▌● demo           claude", "▌  Read server.rs    22%"]
+            ["▌● 1 demo         claude", "▌  Read server.rs    22%"]
         );
-        assert_eq!(rows(&busy, 25, true), ["▌● demo              22%"]);
+        assert_eq!(rows(&busy, 25, true), ["▌● 1 demo            22%"]);
         busy.focused = false;
         assert!(rows(&busy, 25, false).iter().all(|row| row.starts_with(' ')));
         busy.session.as_mut().unwrap().recent_events.clear();
@@ -287,7 +293,7 @@ mod tests {
             (claude(waits, |_| {}), "!", "needs you  Bash(npm…"),
         ] {
             let rows = rows(&info, 25, false);
-            assert!(rows[0].starts_with(&format!(" {mark} demo ")), "{rows:?}");
+            assert!(rows[0].starts_with(&format!(" {mark} 1 demo ")), "{rows:?}");
             assert_eq!(rows[1].trim(), word, "{rows:?}");
         }
     }
@@ -306,10 +312,44 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_has_the_number_that_goes_to_its_pane() {
+        let at = |number, short| {
+            let shell = Info {
+                number,
+                ..info(Kind::Shell, false)
+            };
+            rows(&shell, 25, short)[0].clone()
+        };
+        assert!(at(9, false).starts_with(" • 9 demo "), "{}", at(9, false));
+        assert!(at(9, true).starts_with(" • 9 demo "), "{}", at(9, true));
+        assert!(
+            at(10, false).starts_with(" • demo "),
+            "no key goes there: {}",
+            at(10, false)
+        );
+    }
+
+    #[test]
+    fn the_window_title_tells_apart_programs_of_which_nothing_else_is_known() {
+        let titled = |title: &str, exited| Info {
+            window_title: title.into(),
+            exited,
+            ..info(Kind::Shell, false)
+        };
+        assert_eq!(rows(&titled("npm run dev", false), 25, false)[1].trim(), "npm run dev");
+        let long = &rows(&titled(&"x".repeat(60), false), 25, false)[1];
+        assert!(long.chars().count() <= 25 && long.contains('…'), "{long}");
+        assert_eq!(rows(&titled("npm run dev", true), 25, false)[1].trim(), "exited");
+        let mut busy = claude(Status::Idle, |_| {});
+        busy.window_title = "Claude Code".into();
+        assert_eq!(rows(&busy, 25, false)[1].trim_start().split(' ').next(), Some("idle"));
+    }
+
+    #[test]
     fn what_does_not_fit_is_cut_and_the_right_stays() {
         let mut long = info(Kind::Opencode, false);
         long.name = Some("a-very-long-project-name".into());
-        assert_eq!(rows(&long, 25, false)[0], " • a-very-long… opencode");
+        assert_eq!(rows(&long, 25, false)[0], " • 1 a-very-lo… opencode");
         for width in 0..12 {
             // Nothing panics, however narrow it is.
             rows(&long, width, false);

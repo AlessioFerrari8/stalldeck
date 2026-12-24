@@ -266,13 +266,13 @@ That is what `--summary` and `kill-server` print.
 ```
  StallDeck                $0.05
 
-▌● api                   claude
+▌● 1 api                 claude
 ▌  Read server.rs           22%
 
- ! web                   claude
+ ! 2 web                 claude
    needs you  Bash(npm t…   31%
 
- ○ docs                     agy
+ ○ 3 docs                   agy
    idle
 
  + New agent
@@ -282,11 +282,13 @@ That is what `--summary` and `kill-server` print.
 |---|---|
 | Top | the cost of every session so far, API-equivalent |
 | Mark | `●` working, `◐` working but quiet, `!` **needs you**, `■` rate-limited, `○` idle, `×` ended, `•` a shell that runs |
-| Second line | the request it waits with; otherwise its latest tool call while it works; otherwise its state |
+| Number | on the first nine: `Alt+1`-`9`, or the prefix and the digit, goes there |
+| Second line | the request it waits with; otherwise its latest tool call while it works; otherwise its state, or for a program of which only `running` is known the window title it set |
 | Percentage | the latest prompt over the model's window; amber at 60 %, red at 85 % |
 
-The list needs 72 columns. The title line of a pane has its name, kind, model and state, then context,
-cost, tokens and folder as far as there is room. How a
+The list needs 72 columns. The title line of a pane has its number, name, kind, model and state, then
+context, cost, tokens and folder as far as there is room; a pane that is scrolled back says so there,
+as `↑7` where that is all that fits. How a
 session is matched to its pane is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## The limits
@@ -300,7 +302,8 @@ weekly limits is used, and when a window that is nearly full resets:
  gemini  at its limit · 2h07m
 ```
 
-A window nobody reported is not shown, nor is an agent with nothing. The numbers are
+Where there is no row for each, the agents share one, and the least used are left out of it if it
+is too narrow for all. A window nobody reported is not shown, nor is an agent with nothing. The numbers are
 read locally: Codex's session log, a rate-limited session, a limit message on a pane's screen,
 and for Claude a **status-line tap**. A Claude pane starts as `claude --settings <file>`, which
 makes Claude run `stalldeck __statusline` as its status line; that command keeps the session id
