@@ -9,6 +9,7 @@ use crate::platform;
 use crate::pty::Kind;
 use crate::ui::theme::Palette;
 use clap::ValueEnum;
+use crossterm::event::{KeyCode, KeyModifiers};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -205,6 +206,10 @@ pub fn parse(text: &str) -> Result<Config, Wrong> {
         }
         if prefix.is_some_and(|prefix| prefix.matches(&key.event())) {
             return Err("that is the prefix".to_string());
+        }
+        // Fixed, and looked at before the chords: a key pressed out of habit would be a yes.
+        if matches!(key.code, KeyCode::Char('y' | 'Y')) && key.mods == KeyModifiers::ALT {
+            return Err("that answers the question of a program that asks for the clipboard".to_string());
         }
         Ok(())
     };
@@ -471,6 +476,13 @@ detach = "D"
             ("[chords]\nfly = \"alt+f\"\n", 2, "nothing called `fly`"),
             ("[chords]\nnew = \"n\"\n", 2, "typed to the pane"),
             ("[chords]\nnew = \"ctrl+]\"\n", 2, "prefix"),
+            // It would say yes to a program that asks for the clipboard.
+            ("[chords]\ngrid = \"alt+y\"\n", 2, "clipboard"),
+            (
+                "osc52 = \"off\"\n[chords]\ngrid = [\"alt+g\", \"alt+shift+y\"]\n",
+                3,
+                "clipboard",
+            ),
             ("[chords]\nnew = true\n", 2, "false to switch it off"),
             ("[chords]\nnew = [\"alt+n\", 3]\n", 2, "false to switch it off"),
             ("[commands]\nnew = \"hyper+n\"\n", 2, "is no key"),

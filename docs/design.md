@@ -1080,7 +1080,9 @@ prefix, the scrollback, the default of `--osc52`, notifications and the shares o
   name that a spec already reads as a built-in kind is refused.
 - **Keys.** A name in `[chords]` or `[commands]` gets the keys given and no others; `false` is none. The footer,
   the help, the hints on a pane and the clicks on them are made from the same map. A chord must have Alt or Ctrl,
-  or be a function key, and cannot be the prefix. The keys of dialogs and of the modes of a pane are not in it.
+  or be a function key, and cannot be the prefix, nor `Alt+Y`, the fixed yes to the clipboard question. A key in
+  `[commands]` can be neither the prefix nor a chord in force, which after the prefix go to the program, and a file
+  that takes the last key of `detach` without saying so is wrong. The keys of dialogs and of the modes of a pane are not in it.
 
 ### 4.9 Presets and marked panes
 
