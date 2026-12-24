@@ -1140,7 +1140,10 @@ impl Deck {
             return;
         };
         let rows = pane.picture.as_ref().map_or(pane.state.size.0, |p| p.frame.rows);
-        let page = i32::from(rows.saturating_sub(1).max(1));
+        // What is seen of them, when another client has made the pane higher than it is here.
+        let here = self.shown.iter().find(|(id, ..)| *id == pane.state.id);
+        let seen = here.map_or(rows, |&(_, here, _)| rows.min(here));
+        let page = i32::from(seen.saturating_sub(1).max(1));
         let by = match key.code {
             KeyCode::Up | KeyCode::Char('k') => 1,
             KeyCode::Down | KeyCode::Char('j') => -1,
@@ -2648,6 +2651,22 @@ mod tests {
         d.on_key(key('x'));
         let typed = d.take_outgoing();
         assert!(matches!(typed[..], [ClientMsg::Key { pane: 1, .. }]), "{typed:?}");
+    }
+
+    /// What another client has made higher than the window here shows only its top rows, and a page of all of it
+    /// would leave some that are never seen.
+    #[test]
+    fn a_page_is_what_can_be_seen_of_the_pane() {
+        let mut d = deck_with(&[1, 2]);
+        d.hears(DaemonMsg::Frame(frame(1, 1, "x", 0)));
+        d.mode = Mode::Scroll;
+        for (window, page) in [(10, 9), (24, 23), (60, 23), (1, 1)] {
+            d.shown = vec![(2, 5, 80), (1, window, 80)];
+            for (code, by) in [(KeyCode::PageUp, page), (KeyCode::PageDown, -page)] {
+                d.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+                assert_eq!(d.take_outgoing(), [ClientMsg::Scroll { pane: 1, by }], "{window} rows");
+            }
+        }
     }
 
     #[test]
