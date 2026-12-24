@@ -1398,6 +1398,7 @@ fn what_a_program_says_of_itself_counts_with_or_without_a_session() {
         pane,
         status: Some(status.clone()),
         failed: false,
+        finished: false,
     };
     assert!(remote.apply(DaemonMsg::Reports(vec![report(9, &asks)])).is_none());
     assert_eq!(remote.needs_you(), 1);

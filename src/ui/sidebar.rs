@@ -144,7 +144,8 @@ fn doing(info: &Info, width: usize, now: DateTime<Utc>, zone: FixedOffset) -> Ve
 
 /// The colour of a state in words: only what somebody has to deal with has one.
 pub(super) fn state_style(info: &Info) -> Style {
-    let quiet = !info.exited && matches!(info.status(), Some(Status::Idle | Status::Dead { .. }) | None);
+    let rests = matches!(info.status(), Some(Status::Idle | Status::Dead { .. }) | None);
+    let quiet = !info.exited && !info.finished && rests;
     let working = !info.exited
         && info
             .status()
@@ -226,6 +227,7 @@ mod tests {
             busy: None,
             reported: None,
             failed: false,
+            finished: false,
         }
     }
 

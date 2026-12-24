@@ -151,6 +151,7 @@ impl From<SessionView> for Session {
             files_touched: s.files_touched.into_iter().map(PathBuf::from).collect(),
             recent_events: s.recent_events.into_iter().map(Event::from).collect(),
             tokens_per_minute: s.tokens_per_minute,
+            by_silence: false,
         }
     }
 }
@@ -161,6 +162,7 @@ impl From<&PaneReport> for PaneReportView {
             pane: report.pane,
             status: report.status.as_ref().map(StatusView::from),
             failed: report.failed,
+            finished: report.finished,
         }
     }
 }
@@ -171,7 +173,7 @@ impl From<PaneReportView> for PaneReport {
             pane: view.pane,
             status: view.status.map(Status::from),
             failed: view.failed,
-            finished: false,
+            finished: view.finished,
         }
     }
 }
@@ -507,6 +509,7 @@ mod tests {
                 text: "cargo test".into(),
             }],
             tokens_per_minute: vec![0, 8, 9],
+            by_silence: false,
         }
     }
 

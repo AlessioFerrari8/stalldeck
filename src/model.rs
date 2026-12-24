@@ -179,6 +179,9 @@ pub struct Session {
     pub recent_events: Vec<Event>,
     /// Tokens per minute for the last 60 minutes, oldest first.
     pub tokens_per_minute: Vec<u64>,
+    /// Its status is guessed from how long ago its log was written, which cannot tell that work has been
+    /// finished. Only the daemon looks at this.
+    pub by_silence: bool,
 }
 
 impl Session {
@@ -202,6 +205,7 @@ impl Session {
             files_touched: BTreeSet::new(),
             recent_events: Vec::new(),
             tokens_per_minute: vec![0; 60],
+            by_silence: false,
         }
     }
 }

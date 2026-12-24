@@ -49,6 +49,39 @@ impl Budget {
     }
 }
 
+/// What a change that was heard calls for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// It asks for something new: the text of the alert.
+    Asks(String),
+    /// It has finished while nobody looked at it.
+    Finished { failed: bool, body: String },
+}
+
+/// What an agent was last heard to do, by whoever says such things: its program, or the files of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Working,
+    Blocked,
+    Idle,
+    Done,
+    Failed,
+    /// Nothing that a finish can come from or be.
+    Other,
+}
+
+impl From<State> for Phase {
+    fn from(state: State) -> Phase {
+        match state {
+            State::Idle => Phase::Idle,
+            State::Working => Phase::Working,
+            State::Done => Phase::Done,
+            State::Blocked => Phase::Blocked,
+            State::Error => Phase::Failed,
+        }
+    }
+}
+
 /// One pane, as far as it is watched.
 #[derive(Debug, Default)]
 pub struct Watch {
@@ -56,27 +89,103 @@ pub struct Watch {
     told: Option<Told>,
     /// Since when it has been asking, for one that is.
     since: Option<DateTime<Utc>>,
+    /// The session whose files were last asked; `None` while the program says it itself.
+    source: Option<String>,
+    last: Option<Phase>,
+    /// Set while it has finished and nobody has looked: whether it failed.
+    unseen: Option<bool>,
     asks: Budget,
     notes: Budget,
+    finishes: Budget,
 }
 
 impl Watch {
-    /// Takes a change of what the program says of itself. Returns the text of an alert when it now asks for
-    /// something new and one is allowed.
-    pub fn hear(&mut self, told: Option<Told>, now: Instant, utc: DateTime<Utc>) -> Option<String> {
+    /// Takes a change of what the program says of itself. `looked` says whether somebody has the pane before
+    /// them. Returns what to alert, when something is to be and may be.
+    pub fn hear(&mut self, told: Option<Told>, looked: bool, now: Instant, utc: DateTime<Utc>) -> Option<Heard> {
         let blocked = |told: &Option<Told>| told.as_ref().filter(|t| t.state == State::Blocked).cloned();
         let (before, asked) = (blocked(&self.told), blocked(&told));
+        if self.source.take().is_some() {
+            self.last = None;
+        }
+        let phase = told.as_ref().map(|t| Phase::from(t.state));
+        let said = told.as_ref().map(|t| t.msg.clone()).unwrap_or_default();
         self.told = told;
+        let finished = match phase {
+            Some(phase) => self.enter(phase, &said, looked, now),
+            None => {
+                self.last = None;
+                None
+            }
+        };
         let Some(asked) = asked else {
             self.since = None;
-            return None;
+            return finished;
         };
         self.since.get_or_insert(utc);
         let new = before.is_none_or(|before| (before.need, &before.msg) != (asked.need, &asked.msg));
-        (new && self.asks.take(now)).then(|| match asked.msg.is_empty() {
-            true => wants(&asked).into(),
-            false => asked.msg,
+        (new && self.asks.take(now)).then(|| {
+            Heard::Asks(match asked.msg.is_empty() {
+                true => wants(&asked).into(),
+                false => asked.msg,
+            })
         })
+    }
+
+    /// Takes what the files of the session `key` say, for a pane whose program says nothing.
+    pub fn logged(&mut self, key: &str, status: &Status, looked: bool, now: Instant) -> Option<Heard> {
+        if self.reports() {
+            return None;
+        }
+        if self.source.as_deref() != Some(key) {
+            self.source = Some(key.into());
+            self.last = None;
+        }
+        let phase = match status {
+            Status::Working { .. } => Phase::Working,
+            Status::NeedsYou { .. } => Phase::Blocked,
+            Status::Idle => Phase::Idle,
+            Status::RateLimited { .. } | Status::Dead { .. } => Phase::Other,
+        };
+        self.enter(phase, "", looked, now)
+    }
+
+    /// The finish, if `phase` is one after what came before.
+    fn enter(&mut self, phase: Phase, said: &str, looked: bool, now: Instant) -> Option<Heard> {
+        let before = self.last.replace(phase);
+        let failed = match phase {
+            Phase::Working | Phase::Blocked => {
+                self.unseen = None;
+                return None;
+            }
+            Phase::Done if before != Some(Phase::Done) => false,
+            Phase::Failed if before != Some(Phase::Failed) => true,
+            Phase::Idle if before == Some(Phase::Working) => false,
+            _ => return None,
+        };
+        if looked {
+            return None;
+        }
+        self.unseen = Some(failed);
+        let body = match (said, failed) {
+            ("", false) => "finished",
+            ("", true) => "failed",
+            (said, _) => said,
+        };
+        self.finishes.take(now).then(|| Heard::Finished {
+            failed,
+            body: body.into(),
+        })
+    }
+
+    /// Somebody has the pane before them. Returns whether there was something they had not seen.
+    pub fn seen(&mut self) -> bool {
+        self.unseen.take().is_some()
+    }
+
+    /// Of a pane that has finished unseen, whether it failed.
+    pub fn finished(&self) -> Option<bool> {
+        self.unseen
     }
 
     /// Whether a notification of the program may be an alert, which it then is taken as.
@@ -146,7 +255,23 @@ mod tests {
 
     fn hear(watch: &mut Watch, told: Option<Told>, secs: u64) -> Option<String> {
         let (now, utc) = at(secs);
-        watch.hear(told, now, utc)
+        match watch.hear(told, false, now, utc) {
+            Some(Heard::Asks(body)) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Says `state` while nobody looks, and gives what is raised for having finished.
+    fn says(watch: &mut Watch, state: State, secs: u64) -> Option<Heard> {
+        let (now, utc) = at(secs);
+        watch.hear(told(state, None, ""), false, now, utc)
+    }
+
+    fn done(body: &str) -> Option<Heard> {
+        Some(Heard::Finished {
+            failed: false,
+            body: body.into(),
+        })
     }
 
     #[test]
@@ -226,5 +351,103 @@ mod tests {
         assert_eq!(taken(&mut budget, 0), 3);
         assert_eq!(taken(&mut budget, 25), 2);
         assert_eq!(taken(&mut budget, 3600), 3);
+    }
+
+    #[test]
+    fn going_from_work_to_rest_unseen_is_to_have_finished() {
+        let mut watch = Watch::default();
+        assert_eq!(says(&mut watch, State::Idle, 0), None, "it has not worked");
+        assert_eq!(watch.finished(), None);
+        assert_eq!(says(&mut watch, State::Working, 1), None);
+        assert_eq!(says(&mut watch, State::Idle, 2), done("finished"));
+        assert_eq!(watch.finished(), Some(false));
+        // Said again in other words it is the same finish.
+        assert_eq!(says(&mut watch, State::Done, 3), done("finished"));
+        assert_eq!(says(&mut watch, State::Idle, 4), None);
+        assert_eq!(watch.finished(), Some(false), "until it is looked at");
+        assert!(watch.seen() && !watch.seen());
+        assert_eq!(watch.finished(), None);
+    }
+
+    #[test]
+    fn done_and_failed_are_finishes_of_their_own() {
+        let mut watch = Watch::default();
+        let (now, utc) = at(0);
+        let heard = watch.hear(told(State::Done, None, "3 files changed"), false, now, utc);
+        assert_eq!(heard, done("3 files changed"));
+        assert_eq!(says(&mut watch, State::Working, 1), None);
+        assert_eq!(watch.finished(), None, "it is at it again");
+        let failed = Some(Heard::Finished {
+            failed: true,
+            body: "failed".into(),
+        });
+        assert_eq!(says(&mut watch, State::Error, 2), failed);
+        assert_eq!(watch.finished(), Some(true));
+        let asks = Some(Heard::Asks("input".into()));
+        assert_eq!(
+            says(&mut watch, State::Blocked, 3),
+            asks,
+            "a question has its own alert"
+        );
+        assert_eq!(watch.finished(), None);
+        assert_eq!(
+            says(&mut watch, State::Idle, 4),
+            None,
+            "an answer that ends it is no finish"
+        );
+    }
+
+    #[test]
+    fn what_is_looked_at_and_what_merely_stops_reporting_is_not_marked() {
+        let mut watch = Watch::default();
+        let (now, utc) = at(0);
+        watch.hear(told(State::Working, None, ""), true, now, utc);
+        assert_eq!(watch.hear(told(State::Done, None, ""), true, now, utc), None);
+        assert_eq!(watch.finished(), None);
+        says(&mut watch, State::Working, 1);
+        assert_eq!(watch.hear(None, false, now, utc), None, "gone, not done");
+        assert_eq!(watch.finished(), None);
+    }
+
+    #[test]
+    fn the_files_of_a_session_say_it_too_unless_its_program_does() {
+        let working = Status::Working { quiet_secs: 0 };
+        let asks = Status::NeedsYou {
+            what: "x".into(),
+            since: at(0).1,
+        };
+        let logged = |watch: &mut Watch, key: &str, status: &Status| watch.logged(key, status, false, at(0).0);
+        let mut watch = Watch::default();
+        assert_eq!(logged(&mut watch, "claude:a", &working), None);
+        assert_eq!(logged(&mut watch, "claude:b", &Status::Idle), None, "another session");
+        assert_eq!(logged(&mut watch, "claude:b", &asks), None);
+        assert_eq!(
+            logged(&mut watch, "claude:b", &Status::Idle),
+            None,
+            "it was not working"
+        );
+        logged(&mut watch, "claude:b", &working);
+        assert_eq!(logged(&mut watch, "claude:b", &Status::Idle), done("finished"));
+        assert_eq!(logged(&mut watch, "claude:b", &Status::Idle), None);
+        assert_eq!(watch.finished(), Some(false));
+        logged(&mut watch, "claude:b", &working);
+        assert_eq!(watch.finished(), None);
+        // From when the program says it itself, the files are not asked.
+        says(&mut watch, State::Working, 1);
+        assert_eq!(logged(&mut watch, "claude:b", &Status::Idle), None);
+        assert_eq!(watch.finished(), None);
+    }
+
+    #[test]
+    fn a_program_that_finishes_without_pause_raises_an_alert_now_and_then() {
+        let mut watch = Watch::default();
+        let finishes = (0..30)
+            .filter(|&secs| {
+                says(&mut watch, State::Working, secs);
+                says(&mut watch, State::Done, secs).is_some()
+            })
+            .count();
+        assert_eq!(finishes, 5);
+        assert_eq!(watch.finished(), Some(false), "marked all the same");
     }
 }

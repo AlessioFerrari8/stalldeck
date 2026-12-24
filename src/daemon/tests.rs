@@ -4098,3 +4098,50 @@ fn the_state_a_program_reports_beats_the_one_read_of_its_session() {
         _ => None,
     });
 }
+
+/// Reads until the reports have `pane` marked as finished, or not.
+fn finished(client: &mut TestClient, pane: PaneId, marked: bool) {
+    client.recv_until("the mark", |msg| match msg {
+        DaemonMsg::Reports(reports) => {
+            let has = reports.iter().any(|r| r.pane == pane && r.finished);
+            (has == marked).then_some(())
+        }
+        _ => None,
+    });
+}
+
+#[test]
+fn a_finish_is_marked_until_a_client_has_the_pane_before_its_user() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    // Each line typed is one piece of work, done at once.
+    let script = "while read x; do printf '\\033]7501;state=working\\007\\033]7501;state=done\\007%s-done\\n' $x; done";
+    if client.run(script).is_none() {
+        return;
+    }
+    let pane = daemon.panes()[0].id;
+    client.view(Some(pane), false, true);
+    let work = |what: &str| {
+        daemon.feed(pane, &format!("{what}\n"));
+        daemon.prints(pane, &format!("{what}-done"));
+    };
+    // Looked at: nothing to mark.
+    wait_until("the view", || daemon.with_hub(|hub, _| hub.is_looked_at(pane)));
+    work("one");
+    daemon.settle();
+    assert_eq!(daemon.with_hub(|hub, _| hub.log.len()), 0);
+    // The terminal is left for another window.
+    client.send(&ClientMsg::Looking(false));
+    wait_until("to be told", || !daemon.with_hub(|hub, _| hub.is_looked_at(pane)));
+    work("two");
+    finished(&mut client, pane, true);
+    client.send(&ClientMsg::Looking(true));
+    finished(&mut client, pane, false);
+    // Typing into a pane is looking at it, whatever was said before.
+    client.send(&ClientMsg::Looking(false));
+    wait_until("to be told", || !daemon.with_hub(|hub, _| hub.is_looked_at(pane)));
+    work("three");
+    finished(&mut client, pane, true);
+    client.send(&ClientMsg::Paste { pane, text: " ".into() });
+    finished(&mut client, pane, false);
+}

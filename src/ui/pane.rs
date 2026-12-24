@@ -455,6 +455,7 @@ mod tests {
             busy: None,
             reported: None,
             failed: false,
+            finished: false,
         }
     }
 

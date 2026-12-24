@@ -87,6 +87,9 @@ pub enum ClientMsg {
     /// program has asked for: it types the wheel to one that wants to hear of the mouse or has the whole screen to
     /// itself, and moves this client's view through the history otherwise. Since [`WHEEL_MINOR`].
     Wheel { pane: PaneId, up: bool, row: u16, col: u16 },
+    /// Whether the client is before its user: `false` once its window has lost the focus. Until it says so it is
+    /// taken to be. Since [`REPORT_MINOR`].
+    Looking(bool),
 }
 
 /// The part of a client's view that is saved with a layout and that the next client to attach
@@ -249,6 +252,8 @@ pub struct PaneReportView {
     /// `None` when it says nothing of what it does.
     pub status: Option<StatusView>,
     pub failed: bool,
+    /// It has finished a piece of work that nobody has looked at.
+    pub finished: bool,
 }
 
 /// The variant of [`DaemonMsg::Frame`] in a body.
@@ -957,6 +962,7 @@ pub(crate) mod tests {
                 row: 23,
                 col: u16::MAX,
             },
+            ClientMsg::Looking(false),
         ]
     }
 
@@ -1019,6 +1025,7 @@ pub(crate) mod tests {
                 pane: 7,
                 status: Some(StatusView::Working { quiet_secs: 0 }),
                 failed: false,
+                finished: true,
             }]),
         ]
     }

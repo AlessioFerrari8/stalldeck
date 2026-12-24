@@ -545,7 +545,7 @@ impl CodexProvider {
                 let turn_open = turn.map(|(open, _)| open);
                 let status = codex_status(s.dead_since, r.limit.as_ref(), turn_open, last_write, now);
                 let id = r.thread_id.clone().unwrap_or_else(|| format!("pid-{pid}"));
-                into_session(
+                let session = into_session(
                     Agent::Codex,
                     &id,
                     Some(*pid),
@@ -554,7 +554,12 @@ impl CodexProvider {
                     status,
                     &activity,
                     now,
-                )
+                );
+                // A log that names no turns is judged like a Gemini chat.
+                Session {
+                    by_silence: turn_open.is_none(),
+                    ..session
+                }
             })
             .collect();
         sessions.sort_by(|a, b| a.id.cmp(&b.id));

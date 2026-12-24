@@ -294,6 +294,8 @@ pub struct Info {
     pub reported: Option<Status>,
     /// Its program says that it failed.
     pub failed: bool,
+    /// It has finished a piece of work that nobody has looked at.
+    pub finished: bool,
 }
 
 impl Info {
@@ -351,6 +353,8 @@ impl Info {
         match self.status() {
             _ if self.exited && self.exit_code.is_some_and(|code| code != 0) => ("×", Style::new().fg(theme::t().bad)),
             _ if self.exited => ("×", theme::muted()),
+            _ if self.finished && self.failed => ("▲", theme::loud(theme::t().bad)),
+            _ if self.finished => ("✓", theme::loud(theme::t().good)),
             Some(status) => theme::status_mark(status),
             None => ("•", theme::muted()),
         }
@@ -369,6 +373,8 @@ impl Info {
             Some(status @ Status::Working { quiet_secs }) if status.is_quiet() => {
                 format!("quiet for {}", fmt::age(*quiet_secs as i64))
             }
+            _ if self.finished && !self.failed => "done".into(),
+            _ if self.finished => "failed".into(),
             Some(Status::Idle) if self.failed => "failed".into(),
             Some(status) => status.label().into(),
             // A shell, or an agent that has written nothing to be read yet.
@@ -388,6 +394,7 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
             Info {
                 reported: report.and_then(|r| r.status.clone()),
                 failed: report.is_some_and(|r| r.failed),
+                finished: report.is_some_and(|r| r.finished),
                 number: i + 1,
                 kind: p.kind,
                 project: crate::model::project_name(&p.cwd),
@@ -852,6 +859,7 @@ mod tests {
             busy,
             reported: None,
             failed: false,
+            finished: false,
         };
         let working = Status::Working { quiet_secs: 0 };
         assert_eq!(info(Some(&idle), Some(true)).status(), Some(&working));
@@ -889,6 +897,7 @@ mod tests {
             busy: None,
             reported: Some(reported),
             failed,
+            finished: false,
         };
         let zone = FixedOffset::east_opt(0).unwrap();
         let asks = Status::NeedsYou {
@@ -898,6 +907,36 @@ mod tests {
         assert!(info(asks, false).needs_you());
         assert_eq!(info(Status::Idle, false).state(Utc::now(), zone), "idle");
         assert_eq!(info(Status::Idle, true).state(Utc::now(), zone), "failed");
+    }
+
+    #[test]
+    fn a_pane_that_finished_unseen_is_marked_like_no_other() {
+        let info = |finished, failed| Info {
+            number: 1,
+            kind: Kind::Claude,
+            name: None,
+            project: "p".into(),
+            window_title: String::new(),
+            cwd: "/p".into(),
+            focused: false,
+            exited: false,
+            exit_code: None,
+            pid: None,
+            session: None,
+            ctx_level: 0,
+            busy: None,
+            reported: Some(Status::Idle),
+            failed,
+            finished,
+        };
+        let zone = FixedOffset::east_opt(0).unwrap();
+        for (info, mark, state) in [
+            (info(false, false), "○", "idle"),
+            (info(true, false), "✓", "done"),
+            (info(true, true), "▲", "failed"),
+        ] {
+            assert_eq!((info.mark().0, info.state(Utc::now(), zone).as_str()), (mark, state));
+        }
     }
 
     #[test]

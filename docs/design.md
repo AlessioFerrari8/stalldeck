@@ -250,6 +250,12 @@ notify` and kitty's `OSC 99`, whose pieces are put together. The question `OSC 9
 opencode asks it, and a program that hears an answer sends notifications besides its status, so that each question
 of an agent would be told twice.
 
+**Finished.** A pane is marked when its agent goes from working to done while nobody looks at it, by a reported
+state or else by the session's files where they record it (Claude's status file, the turns of Codex's log). Never by
+silence: the statuses stalltop guesses from the age of a log (`by_silence`) are left out. "Looking" is the focused
+pane of a client that has said what it shows and has not said `Looking(false)` since; typing is looking. The mark
+goes when somebody looks or the agent works or asks again. The daemon keeps it, so that it holds with no client.
+
 All of it comes from untrusted output, which `cat` of a file is: every sequence is at most 4096 bytes, texts are
 cut and stripped of controls and of characters that turn text around, alerts are limited per pane (3 at once, then
 one in 10 s, for questions and for notifications each), and nothing but the answer to the query is written back.
@@ -555,6 +561,7 @@ Client → daemon (after the handshake):
 | `Resync { pane }` | send the full frame again |
 | `Req { id: u32, req: Request }` | commands: new pane, close, restart, resume, rename, save layout, load layout, the leftovers of a daemon that died (list them, end some of them), search, git, worktree, workspace, usage, palette items, kill-server… A new pane carries its `name`, the `args` of its program, the client's `env` (§4.3) and its first `size` |
 | `Detach` | polite goodbye |
+| `Looking(bool)` | since 2.3: the client's window has or has lost the focus (§3.4) |
 
 Daemon → client:
 
@@ -571,7 +578,7 @@ Daemon → client:
 | `Usage(UsageView)`, `Git(Vec<(PaneId, GitView)>)` | §6 and §7; not built |
 | `Reply { id, result: Result<ReplyBody, String> }` | answer to a `Req` |
 | `Bye { reason }` | daemon going away |
-| `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does (§3.4), the whole list; its state also stands in the linked session of `Stats`, which is all that an older client sees of it |
+| `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does or has finished unseen (§3.4), the whole list; a reported state also stands in the linked session of `Stats`, which is all that an older client sees of it |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds

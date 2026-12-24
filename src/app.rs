@@ -7,7 +7,9 @@ use crate::keys;
 use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
-use crate::proto::{ClientMsg, DaemonMsg, Leftover, PaneId, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd};
+use crate::proto::{
+    ClientMsg, DaemonMsg, Leftover, PaneId, REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd,
+};
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
@@ -266,6 +268,8 @@ pub struct Deck {
     pub pending_bell: bool,
     /// Leaving was found in what had been held, once it was let go: the main loop leaves.
     pub pending_detach: bool,
+    /// Whether this client is before its user, as far as its window can tell.
+    looking: bool,
     /// The daemon is gone, and why. What it had last stays on the screen.
     pub lost: Option<String>,
     /// It went without a goodbye: whether it lives, and its panes with it, is not known.
@@ -311,6 +315,7 @@ impl Deck {
             bell: false,
             pending_bell: false,
             pending_detach: false,
+            looking: true,
             lost: None,
             cut_off: false,
             listed: false,
@@ -345,6 +350,10 @@ impl Deck {
             return Err(e);
         }
         self.cut_off = false;
+        // A daemon takes every client that attaches to be looked at.
+        if !self.looking {
+            self.tell_looking();
+        }
         if news && let Some(entry) = self.remote.log.back().cloned() {
             self.flash_alert(&entry);
             self.unread = self.remote.log.len();
@@ -744,6 +753,20 @@ impl Deck {
             let panes = view.0.clone();
             self.outgoing.push(ClientMsg::View { panes, ui });
             self.reported = Some(view);
+        }
+    }
+
+    /// The window of this client has got or lost the focus: what a pane finishes meanwhile is marked.
+    pub fn looking(&mut self, looking: bool) {
+        if self.looking != looking {
+            self.looking = looking;
+            self.tell_looking();
+        }
+    }
+
+    fn tell_looking(&mut self) {
+        if self.lost.is_none() && self.remote.minor >= REPORT_MINOR {
+            self.outgoing.push(ClientMsg::Looking(self.looking));
         }
     }
 
@@ -3231,6 +3254,22 @@ mod tests {
         d.on_key(key('x'));
         let typed = d.take_outgoing();
         assert!(matches!(typed[..], [ClientMsg::Key { pane: 1, .. }]), "{typed:?}");
+    }
+
+    #[test]
+    fn leaving_and_coming_back_to_the_window_is_told_to_a_daemon_that_knows_of_it() {
+        let mut d = deck_with(&[1]);
+        d.remote.minor = REPORT_MINOR - 1;
+        d.looking(false);
+        d.looking(true);
+        assert_eq!(d.take_outgoing(), []);
+        d.remote.minor = REPORT_MINOR;
+        d.looking(true);
+        assert_eq!(d.take_outgoing(), [], "it was taken to be");
+        d.looking(false);
+        d.looking(false);
+        d.looking(true);
+        assert_eq!(d.take_outgoing(), [ClientMsg::Looking(false), ClientMsg::Looking(true)]);
     }
 
     #[test]

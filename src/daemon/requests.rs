@@ -115,6 +115,10 @@ impl Shared {
                     self.begin_end("the daemon was told to end");
                 }
             }
+            ClientMsg::Looking(looking) => self.with_hub(|hub, audience| {
+                audience.looking(client.id, looking);
+                audience.look(hub);
+            }),
             // A broadcast reaches no pane, and `Detach` ends the reading before it gets here.
             ClientMsg::Broadcast { .. } | ClientMsg::Detach => {}
         }
@@ -129,6 +133,7 @@ impl Shared {
         let attaching = client.attaches_showing();
         let resizes: Vec<Resize> = self.with_hub(|hub, audience| {
             audience.viewed(hub, client.id, ui);
+            audience.look(hub);
             let resized = hub.panes.iter_mut().filter_map(|pane| {
                 let Some(&(rows, cols)) = sizes.get(&pane.id) else {
                     pane.unwatch(client.id);
@@ -175,6 +180,9 @@ impl Shared {
             if !typed(hub) {
                 return (false, None);
             }
+            // Typing into a pane is looking at it.
+            audience.looking(client.id, true);
+            audience.look(hub);
             (true, claim(hub, audience, client.id, pane))
         });
         if there {

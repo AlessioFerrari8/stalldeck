@@ -133,10 +133,19 @@ Below that is what the agent waits for, the tool it is using, or its state, and 
 | `!` | needs you |
 | `■` | at a usage limit |
 | `○` | idle |
+| `✓` | done: it has finished and you have not looked yet |
+| `▲` | failed, and you have not looked yet |
 | `×` | ended |
 | `•` | a shell that runs |
 
 The list needs a terminal at least 72 columns wide.
+
+**Finished.** When an agent goes from working to done in a pane you are not looking at, the list marks it until you
+do, and StallDeck raises an alert. You look at a pane when it has the focus in a client whose window (or terminal) has
+the focus too; typing into it counts. It takes an agent's word for it: a report (below), Claude Code's status file,
+or the turns in Codex's log. That a program has printed nothing for a while never counts, so Gemini CLI, agy and an
+opencode that reports nothing are not marked. A terminal that does not say when it loses the focus (inside `tmux`
+without `focus-events`, for one) is taken to have it.
 
 How the state is known depends on the agent. A program that **says itself** what it does is believed before
 anything else. It does so with `OSC 7501`, the
@@ -167,6 +176,7 @@ An alert appears in the footer, goes into the alert log (`Ctrl-]` `!`), and ring
 | Alert | Agents | Desktop notification |
 |---|---|---|
 | needs you | Claude Code, and any program that reports it | yes |
+| finished or failed, in a pane you are not looking at | Claude Code, Codex, and any program that reports it | yes |
 | a notification the program sends (`OSC 9`, `OSC 777`, `OSC 99`) | any program | yes |
 | hit a limit, can resume | Claude Code, Codex | yes |
 | context at 85 %, and again at 95 % | Claude Code, Codex, Gemini CLI | no |

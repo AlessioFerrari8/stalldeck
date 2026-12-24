@@ -42,6 +42,8 @@ impl Shared {
                     .iter()
                     .any(|p| p.name.as_deref() == Some(super::tests::PANIC_ROUND))
             );
+            // Before anything is heard of the panes: what is finished before somebody's eyes is not marked.
+            audience.look(hub);
             if hub.poll_stats() {
                 audience.refresh_stats(hub);
             }

@@ -32,7 +32,7 @@ use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_placeholder_id, is_s
 use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
-use crate::watch::Watch;
+use crate::watch::{Heard, Watch};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use crossterm::event::KeyEvent;
@@ -399,6 +399,8 @@ pub struct Hub {
     pub desktop: bool,
     /// Per pane id, what its program says of itself and what has been made of that.
     watches: HashMap<u64, Watch>,
+    /// The panes somebody has before them now.
+    looked: HashSet<u64>,
     /// Per pane id, the `Pane::rev` last scanned and when.
     scans: HashMap<u64, (u64, Instant)>,
     /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
@@ -464,6 +466,7 @@ impl Hub {
             rung: HashMap::new(),
             desktop: false,
             watches: HashMap::new(),
+            looked: HashSet::new(),
             #[cfg(test)]
             scans_done: 0,
             #[cfg(test)]
@@ -1025,14 +1028,13 @@ impl Hub {
                 continue;
             }
             let watch = self.watches.entry(pane.id).or_default();
-            // Two agents in one folder have one project: the number tells them apart.
-            let name = pane.name.clone().unwrap_or_else(|| project_name(&pane.cwd));
-            let who = format!("{} {name}", i + 1);
+            let who = who(i, pane);
             let reported = watch.reports();
+            let looked = self.looked.contains(&pane.id);
             for told in news.told {
                 changed = true;
-                if let Some(body) = watch.hear(told, now, utc) {
-                    alerts.push((pane.id, LogLevel::Warn, format!("{who} needs you"), body));
+                if let Some(heard) = watch.hear(told, looked, now, utc) {
+                    alerts.push(alert_of(pane.id, &who, heard));
                 }
             }
             reporting_changed |= reported != watch.reports();
@@ -1057,6 +1059,20 @@ impl Hub {
         changed
     }
 
+    /// Marks pane `i` when the files of its session say that it has done its work.
+    fn check_finished(&mut self, i: usize, s: &Session) {
+        if s.by_silence {
+            return;
+        }
+        let pane = &self.panes[i];
+        let (id, looked) = (pane.id, self.looked.contains(&pane.id));
+        let watch = self.watches.entry(id).or_default();
+        if let Some(heard) = watch.logged(&s.key, &s.status, looked, Instant::now()) {
+            let (pane, level, title, body) = alert_of(id, &who(i, &self.panes[i]), heard);
+            self.announce(pane, level, title, body);
+        }
+    }
+
     /// An alert that rings and goes to the desktop.
     fn announce(&mut self, pane: u64, level: LogLevel, title: String, body: String) {
         self.alert(Some(pane), level, title.clone(), body.clone());
@@ -1064,18 +1080,35 @@ impl Hub {
         self.events.push(HubEvent::Notify { title, body });
     }
 
-    /// What the daemon has of each pane whose program says something of itself, in the order of the panes.
+    /// What the daemon has of each pane whose program says something of itself or has finished unseen, in the
+    /// order of the panes. A program that is gone says nothing.
     pub fn reports(&self) -> Vec<PaneReport> {
         let report = |pane: &Pane| {
-            let watch = self.watches.get(&pane.id).filter(|watch| watch.reports())?;
-            Some(PaneReport {
+            let watch = self.watches.get(&pane.id).filter(|_| !pane.exited())?;
+            (watch.reports() || watch.finished().is_some()).then(|| PaneReport {
                 pane: pane.id,
                 status: watch.status(),
-                failed: watch.failed(),
-                finished: false,
+                failed: watch.finished().unwrap_or(watch.failed()),
+                finished: watch.finished().is_some(),
             })
         };
         self.panes.iter().filter_map(report).collect()
+    }
+
+    #[cfg(test)]
+    pub fn is_looked_at(&self, pane: u64) -> bool {
+        self.looked.contains(&pane)
+    }
+
+    /// Says which panes somebody has before them from now on. Returns whether one of them had something that
+    /// nobody had seen.
+    pub fn looked_at(&mut self, panes: HashSet<u64>) -> bool {
+        self.looked = panes;
+        let mut seen = false;
+        for id in &self.looked {
+            seen |= self.watches.get_mut(id).is_some_and(Watch::seen);
+        }
+        seen
     }
 
     /// When the next pane that counts as working for what it prints stops doing so, at `now`, for who does not
@@ -1277,6 +1310,7 @@ impl Hub {
             .collect();
         for (i, s) in &linked {
             self.check_context(*i, s);
+            self.check_finished(*i, s);
         }
         let mut relinked = false;
         for (i, s) in linked {
@@ -1435,6 +1469,21 @@ fn quoted(text: &str) -> String {
 }
 
 /// What the tests of the Hub and those of the deck on top of it share.
+/// What an alert calls pane `i`: two agents in one folder have one project, and the number tells them apart.
+fn who(i: usize, pane: &Pane) -> String {
+    let name = pane.name.clone().unwrap_or_else(|| project_name(&pane.cwd));
+    format!("{} {name}", i + 1)
+}
+
+/// The alert for what was heard of `pane`, which is called `who`: its pane, level, title and text.
+fn alert_of(pane: u64, who: &str, heard: Heard) -> (u64, LogLevel, String, String) {
+    match heard {
+        Heard::Asks(body) => (pane, LogLevel::Warn, format!("{who} needs you"), body),
+        Heard::Finished { failed: false, body } => (pane, LogLevel::Info, format!("{who} finished"), body),
+        Heard::Finished { failed: true, body } => (pane, LogLevel::Bad, format!("{who} failed"), body),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -3230,6 +3279,84 @@ mod tests {
             return;
         };
         shows(&h, i, "E]7501;?EB");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_program_that_is_done_unseen_is_marked_until_looked_at() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=working\\007\\033]7501;state=done\\007'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        wait_until("it to be done", || {
+            h.hear_programs(Instant::now(), Utc::now());
+            !h.log.is_empty()
+        });
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.level, entry.body.as_str()),
+            (Some(id), LogLevel::Info, "finished")
+        );
+        assert!(entry.title.ends_with(" finished"), "{}", entry.title);
+        assert!(h.take_events().contains(&HubEvent::Bell));
+        assert!(h.reports().iter().all(|r| r.finished && !r.failed), "{:?}", h.reports());
+        h.looked_at(HashSet::from([id]));
+        assert!(h.reports().iter().all(|r| !r.finished), "{:?}", h.reports());
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_program_that_is_done_while_looked_at_is_not_marked() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=working\\007\\033]7501;state=done\\007'; echo over; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        h.looked_at(HashSet::from([h.panes[i].id]));
+        shows(&h, i, "over");
+        h.hear_programs(Instant::now(), Utc::now());
+        assert!(h.log.is_empty(), "{:?}", h.log);
+        assert!(h.reports().iter().all(|r| !r.finished));
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_session_whose_files_say_it_has_done_its_work_is_marked() {
+        use crate::model::{Agent, Snapshot};
+        let mut h = hub();
+        let id = add(&mut h, &std::env::temp_dir());
+        let poll = |status: Status, by_silence| {
+            let now = Utc::now();
+            let mut session = Session::new(Agent::Claude, "abc", Path::new("/tmp"), now, status);
+            session.by_silence = by_silence;
+            Update {
+                snapshot: Snapshot {
+                    at: now,
+                    sessions: vec![session],
+                },
+                links: HashMap::from([(id, 0)]),
+                alerts: vec![],
+                limits: vec![],
+            }
+        };
+        let working = Status::Working { quiet_secs: 0 };
+        // Silence alone says nothing of having finished.
+        h.absorb(poll(working.clone(), true));
+        h.absorb(poll(Status::Idle, true));
+        assert_eq!((h.log.len(), h.reports()), (0, vec![]));
+        h.absorb(poll(working, false));
+        h.absorb(poll(Status::Idle, false));
+        let entry = h.log.back().unwrap();
+        assert_eq!((entry.pane, entry.body.as_str()), (Some(id), "finished"));
+        let report = PaneReport {
+            pane: id,
+            status: None,
+            failed: false,
+            finished: true,
+        };
+        assert_eq!(h.reports(), [report]);
         stop(&mut h);
     }
 

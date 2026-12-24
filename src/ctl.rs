@@ -101,8 +101,11 @@ fn list(panes: &[PaneMeta], remote: &Remote) -> String {
         let project = || project_name(Path::new(&pane.cwd));
         let state = match (pane.exited, pane.exit_code) {
             (false, _) => {
-                let failed = remote.report(pane.id).is_some_and(|r| r.failed);
+                let report = remote.report(pane.id);
+                let failed = report.is_some_and(|r| r.failed);
                 match remote.status(pane.id, pane.busy) {
+                    _ if failed && report.is_some_and(|r| r.finished) => "failed".into(),
+                    _ if report.is_some_and(|r| r.finished) => "done".into(),
                     Some(Status::Idle) if failed => "failed".into(),
                     status => status.map_or("running", Status::label).into(),
                 }
@@ -820,6 +823,7 @@ mod tests {
             pane,
             status: Some(status),
             failed,
+            finished: false,
         };
         let mut remote = Remote::new();
         let asks = StatusView::NeedsYou {
@@ -834,6 +838,13 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].contains("needs you"), "{out}");
         assert!(lines[1].contains("failed"), "{out}");
+        remote.apply(DaemonMsg::Reports(vec![PaneReportView {
+            pane: 4,
+            status: None,
+            failed: false,
+            finished: true,
+        }]));
+        assert!(list(&[pane(4)], &remote).contains("done"));
     }
 
     #[test]

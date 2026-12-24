@@ -42,6 +42,8 @@ struct Member {
     minor: u16,
     /// What it last reported of its own.
     ui: Option<UiState>,
+    /// Whether it is before its user, as far as it has said.
+    looking: bool,
 }
 
 /// Held by the thread that loads a layout, so that the load is over however it ends.
@@ -93,6 +95,7 @@ impl Audience {
             client: client.clone(),
             minor,
             ui: None,
+            looking: true,
         });
         self.attached.insert(client.id);
         self.had_client = true;
@@ -221,6 +224,22 @@ impl Audience {
             member.ui = Some(self.ui);
         }
         self.ui
+    }
+
+    /// Takes what `client` says of being before its user.
+    pub fn looking(&mut self, client: u64, looking: bool) {
+        if let Some(member) = self.members.iter_mut().find(|m| m.client.id == client) {
+            member.looking = looking;
+        }
+    }
+
+    /// Tells the Hub which panes somebody has before them: the focused one of each client that has said what it
+    /// shows and is being looked at. The clients are told when that takes a mark off a pane.
+    pub fn look(&mut self, hub: &mut Hub) {
+        let looking = self.members.iter().filter(|m| m.looking);
+        if hub.looked_at(looking.filter_map(|m| m.ui?.focus).collect()) {
+            self.refresh(hub);
+        }
     }
 
     /// The view that is kept with the panes, for the next daemon: the one that the next client gets.

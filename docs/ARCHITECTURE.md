@@ -62,7 +62,7 @@ it is not compared: it chooses which daemon is meant.
 | `osc.rs` | finds, beside the parser, the escape sequences that the daemon acts on itself |
 | `reported.rs` | what a program says of itself (`OSC 7501`): parsing, the records, the one state shown |
 | `notices.rs` | the notifications a program asks for (`OSC 9`, `777`, `99`) |
-| `watch.rs` | per pane, when what its program says is an alert, and at what rate |
+| `watch.rs` | per pane, when what is heard of its agent is an alert, the finished mark, and at what rate |
 | `keys.rs` | a key → the bytes a terminal sends; paste wrapping |
 | `link.rs` | which session belongs to which pane |
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis |
@@ -180,6 +180,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Resync { pane }` | send the next frame whole |
 | `Req { id, request }` | new pane, close, restart, rename, save layout, load layout, kill-server, leftovers, end leftovers |
 | `Detach` | goodbye |
+| `Looking` | since 2.3: whether the client's window has the focus |
 | `Wheel { pane, up, row, col }` | since 2.1: a notch of the wheel at a cell of the pane's screen; the daemon types it to a program that asked for the mouse or is on the alternate screen, and moves the client's view otherwise |
 
 | Daemon → client | |
@@ -190,7 +191,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Alert`, `Reply` | queued in order; a client with more than 1,000 messages or 8 MiB waiting is disconnected |
 | `Clipboard` | a program's request to set the clipboard; nothing sends it yet |
 | `Bye { reason }` | the daemon is going away |
-| `Reports` | since 2.3: what the panes' programs say of themselves, the whole list |
+| `Reports` | since 2.3: what the panes' programs say of themselves and which have finished unseen, the whole list |
 
 **Frames.** For each client and each pane it shows, the daemon keeps a hash of every row it
 sent. When the pane changes, that client's sender builds the screen at that client's offset and

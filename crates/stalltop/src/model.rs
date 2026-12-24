@@ -250,6 +250,8 @@ pub struct Session {
     pub recent_events: Vec<Event>,
     /// Tokens per minute for the last 60 minutes, oldest first.
     pub tokens_per_minute: Vec<u64>,
+    /// The status is guessed from how long ago the log was written: its end of work is silence and no more.
+    pub by_silence: bool,
 }
 
 impl Session {
@@ -301,6 +303,7 @@ pub fn into_session(
         files_touched: activity.files_touched.clone(),
         recent_events: activity.events.iter().cloned().collect(),
         tokens_per_minute,
+        by_silence: false,
     }
 }
 

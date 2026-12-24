@@ -324,7 +324,7 @@ impl AntigravityProvider {
                 let status = gemini_status(s.dead_since, last_write, now);
                 let id = conv.cloned().unwrap_or_else(|| format!("pid-{pid}"));
                 let started = transcript.activity.first_activity.unwrap_or(s.started_at);
-                into_session(
+                let session = into_session(
                     Agent::Antigravity,
                     &id,
                     Some(*pid),
@@ -333,7 +333,12 @@ impl AntigravityProvider {
                     status,
                     &transcript.activity,
                     now,
-                )
+                );
+                // Judged like a Gemini chat.
+                Session {
+                    by_silence: true,
+                    ..session
+                }
             })
             .collect();
         sessions.sort_by(|a, b| a.id.cmp(&b.id));

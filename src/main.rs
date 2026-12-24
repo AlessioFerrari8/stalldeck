@@ -4,7 +4,8 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgGroup, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture, Event, KeyEventKind,
 };
 use crossterm::execute;
 use ratatui::layout::Rect;
@@ -437,8 +438,13 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
-    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
-    // That hook restores raw mode and the screen, but not the two modes switched on above:
+    let _ = execute!(
+        std::io::stdout(),
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        EnableFocusChange
+    );
+    // That hook restores raw mode and the screen, but not the three modes switched on above:
     // without this a panic would leave the shell printing mouse reports.
     // The hook runs on the thread that panics. Only the main thread's panic ends the deck: a
     // pane's reader that panics ends that pane alone, and restoring the terminal under a deck
@@ -453,12 +459,12 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
             }
             return;
         }
-        let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        restore_modes();
         restore_screen(info);
     }));
     let tty = TtyWatch::open();
     let result = run(&mut terminal, &mut deck, &mut link, &way, &stop, tty.as_ref());
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+    restore_modes();
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
         let _ = writeln!(std::io::stderr(), "stalldeck: cannot restore the terminal: {e}");
@@ -484,6 +490,16 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         }
     }
     result.map(|()| ExitCode::SUCCESS)
+}
+
+/// Switches off what the deck asked of the terminal beyond raw mode and its own screen.
+fn restore_modes() {
+    let _ = execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        DisableFocusChange,
+        DisableMouseCapture
+    );
 }
 
 /// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
@@ -574,6 +590,14 @@ fn run(
                 Event::Mouse(m) => on_mouse(terminal.size()?.into(), deck, m),
                 Event::Paste(text) => {
                     deck.on_paste(&text);
+                    Action::None
+                }
+                Event::FocusGained => {
+                    deck.looking(true);
+                    Action::None
+                }
+                Event::FocusLost => {
+                    deck.looking(false);
                     Action::None
                 }
                 _ => Action::None,

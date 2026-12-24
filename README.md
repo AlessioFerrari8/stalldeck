@@ -23,6 +23,8 @@ Rust and runs on Linux.
   get a desktop notification, and `Alt+J` takes you to it. Claude Code is read from its files; recent Claude
   Code, Codex and opencode also say it themselves, with the `OSC 7501` program status sequence, as any program
   can. A program's own notifications (`OSC 9`, `777`, `99`) show up as alerts of its pane.
+- **Shows who has finished.** An agent that is done in a pane you were not looking at keeps a `✓` until you do,
+  and you are notified.
 - **Keeps agents running.** Close the terminal, come back later, run `stalldeck`: same panes, same screens, same
   history.
 - **Tracks context and cost.** You see the context percentage and API-equivalent cost of each session, and a

@@ -625,6 +625,7 @@ impl ApplicationHandler<News> for App {
             WindowEvent::ScaleFactorChanged { .. } => self.resize_text(self.points),
             WindowEvent::Focused(active) => {
                 self.active = active;
+                self.deck.looking(active);
                 self.redraw();
             }
             WindowEvent::ModifiersChanged(held) => self.held = held.state(),

@@ -22,6 +22,8 @@ All notable changes to this project are written down here. The format follows
   Code, Codex and opencode do, so that a Codex or opencode pane turns amber when it waits for you. A reported
   state goes before what is read from files or guessed from output.
 - A program's notifications (`OSC 9`, `OSC 777`, `OSC 99`) are alerts of its pane.
+- An agent that finishes in a pane you are not looking at is marked in the list until you look, and you are
+  notified.
 - The limits panel reads more agents: agy's 5-hour and weekly quota (through a status line named for
   the session, `STALLDECK_AGY_TAP`), the daily percentage in Gemini CLI's footer, and opencode's free
   limit with the time it ends. It names every agent that has a pane, with `no data` where there is no

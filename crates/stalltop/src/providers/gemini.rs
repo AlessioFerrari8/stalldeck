@@ -589,7 +589,7 @@ impl GeminiProvider {
                 }
                 let status = gemini_status(s.dead_since, last_write, now);
                 let id = chat.session_id.clone().unwrap_or_else(|| format!("pid-{pid}"));
-                into_session(
+                let session = into_session(
                     Agent::Gemini,
                     &id,
                     Some(*pid),
@@ -598,7 +598,11 @@ impl GeminiProvider {
                     status,
                     &activity,
                     now,
-                )
+                );
+                Session {
+                    by_silence: true,
+                    ..session
+                }
             })
             .collect();
         sessions.sort_by(|a, b| a.id.cmp(&b.id));

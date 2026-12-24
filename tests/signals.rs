@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
 const MOUSE_OFF: &[u8] = b"\x1b[?1000l";
+const FOCUS_REPORTS_OFF: &[u8] = b"\x1b[?1004l";
 const ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
 const MAIN_SCREEN: &[u8] = b"\x1b[?1049l";
 /// Ctrl-], the prefix.
@@ -67,6 +68,7 @@ fn assert_restored(out: &[u8], after: &str) {
     for (what, code) in [
         ("bracketed paste", BRACKETED_PASTE_OFF),
         ("mouse reporting", MOUSE_OFF),
+        ("focus reporting", FOCUS_REPORTS_OFF),
         ("alternate screen", MAIN_SCREEN),
     ] {
         assert!(has(out, code), "{what} left on after {after}: {text:?}");

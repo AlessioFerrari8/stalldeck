@@ -416,6 +416,7 @@ mod from_stalltop {
                     })
                     .collect(),
                 tokens_per_minute: s.tokens_per_minute.clone(),
+                by_silence: s.by_silence,
             }
         }
     }
@@ -575,6 +576,7 @@ mod from_stalltop {
                     },
                 ],
                 tokens_per_minute: vec![0, 7, 3],
+                by_silence: true,
             };
             let ours = model::Session::from(&theirs);
             assert_eq!(
@@ -616,6 +618,7 @@ mod from_stalltop {
                         },
                     ],
                     tokens_per_minute: vec![0, 7, 3],
+                    by_silence: true,
                 }
             );
             // An agent stalldeck does not run keeps its key.
