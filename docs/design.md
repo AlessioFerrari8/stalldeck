@@ -98,7 +98,7 @@ v2 answered "which of my agents needs me, and what has it cost". What v2 users s
 | Scrollback position | Per client, not per pane: the daemon renders a client's frame at that client's offset | `Term::scroll_display` moves one offset per pane: one client scrolling would scroll every other one |
 | Git | The `git` CLI with `GIT_OPTIONAL_LOCKS=0`, porcelain v2 | `git2` (libgit2, C build) or `gix`: big dependencies for four commands; the CLI also follows the user's own git config. `GIT_OPTIONAL_LOCKS=0` keeps status from taking the index lock under an agent that is committing (documented in `git(1)`, checked on git 2.51.0 **[src: man page]**) |
 | Fuzzy matching | `nucleo-matcher` 0.3.1 (MPL-2.0, file-level copyleft, used unmodified) **[cargo]** | Writing a matcher: scoring is the hard part |
-| Config | `$XDG_CONFIG_HOME/stalldeck/config.toml` (`toml` 1.2 **[cargo]**), every key optional | Flags only (v2): budgets, thresholds and ntfy need persistent settings |
+| Config | `$XDG_CONFIG_HOME/stalldeck/config.toml` (`toml` 1.1 **[cargo]**), every key optional (§4.8) | Flags only (v2): budgets, thresholds and ntfy need persistent settings |
 | HTTP for ntfy | Run `curl` (present on the machine, `/usr/bin/curl`) with a timeout, arguments as an argv, never through a shell | `ureq` 3.6: its default `rustls` feature pulls `aws-lc-rs` **[cargo: feature list]**, a C/assembly crypto build, for one POST |
 | Where limit figures come from | What the agents themselves report, read locally: the status-line JSON of Claude and agy through a tap (`--settings`), Codex's session log, limit messages and Gemini's footer on a pane's screen (§6.5) | Anthropic's usage endpoint with the login stored on disk: a credential read and a network call. Transcripts alone: they hold no window and no cap, so every figure would be a guess (§6.1) |
 | Platforms | Linux is the reference; macOS and Windows follow. One module, `src/platform/`, holds every `cfg(unix)`, `cfg(windows)`, `libc` and `windows-sys` use, and a test fails when one appears elsewhere | `cfg` blocks scattered through the code: each feature would add Unix-only code that the Windows port must then undo. A fork per system: three code bases |
@@ -1060,6 +1060,23 @@ A list is at most 100 words and 16 KiB.
   those: what runs is what was read. A client too old to show them is refused. `y` counts only once the last
   line of the list has been drawn, and what was typed while the question was on its way is dropped.
   A command opened by name (`Alt+N r`, `stalldeck --`) is not asked about: the user has just typed it.
+
+### 4.8 The configuration file
+
+One TOML file in the user's configuration directory (`config.rs`), with the keys (`keymap.rs`), the theme, the
+prefix, the scrollback, the default of `--osc52`, notifications and the shares of a limit that are warned of.
+
+- **Only the user's.** A folder that is worked in is not the user's to the same degree: a repository that could
+  bind keys or switch `osc52` on would be able to act for the user.
+- **All or nothing.** A file with anything wrong in it counts for nothing, so that no half of a key map applies.
+  The line is told: before the screen, in the alert log (by the client and by a daemon that starts), and by
+  `stalldeck config`. An unknown name is wrong, which catches the misspelt one.
+- **Who reads it.** The client, for what it does itself and for what a daemon is started with: it passes that as
+  flags, so a flag beats the file by the usual path. The daemon reads only the limit shares. A file changed
+  while a daemon runs counts for the daemon when the next one starts.
+- **Keys.** A name in `[chords]` or `[commands]` gets the keys given and no others; `false` is none. The footer,
+  the help, the hints on a pane and the clicks on them are made from the same map. A chord must have Alt or Ctrl,
+  or be a function key, and cannot be the prefix. The keys of dialogs and of the modes of a pane are not in it.
 
 ## 5. Migration of v2 modules
 

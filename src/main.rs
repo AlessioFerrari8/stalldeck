@@ -14,13 +14,16 @@ use stalldeck::app::{Action, Deck, Opening, Osc52, Prefix};
 use stalldeck::client::Link;
 use stalldeck::clip;
 use stalldeck::command::CommandLine;
+use stalldeck::config::{self, Chosen, Config, Loaded};
 use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
 use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
 use stalldeck::hub::clean_name;
+use stalldeck::keymap::Act;
 use stalldeck::keys;
 use stalldeck::layout;
 use stalldeck::limits::tap::Tapped;
+use stalldeck::limits::warn::Warnings;
 use stalldeck::platform::{self, Tty, TtyWatch};
 use stalldeck::proto::{self, TermCaps};
 use stalldeck::pty::Kind;
@@ -84,6 +87,9 @@ struct Args {
     /// Which start-up flags were typed, for a daemon that runs already.
     #[arg(skip)]
     typed: Typed,
+    /// Which of the settings that the configuration file also has came from a flag or a variable.
+    #[arg(skip)]
+    given: Vec<&'static str>,
 }
 
 /// What is asked for in words. The name of a pane's kind is never one of these.
@@ -93,6 +99,8 @@ enum Command {
     Attach,
     /// List the panes of the running daemon.
     Ls,
+    /// Say where the configuration file is and what applies, with the flags given here.
+    Config,
     /// End the running daemon and the programs in its panes.
     ///
     /// A background job that a shell has let go of (nohup, disown, setsid) goes on, and nothing lists it.
@@ -106,6 +114,9 @@ enum Command {
     Daemon(Flags),
 }
 
+/// The subcommands that are a deck, or say what one would do: they take its flags.
+const DECK_LIKE: [&str; 2] = ["attach", "config"];
+
 /// The arguments of the deck that `attach` does not take: they open panes.
 const OPENS_PANES: [&str; 5] = ["specs", "run", "layout", "last", "resume"];
 
@@ -116,17 +127,21 @@ fn attach_takes(command: &clap::Command) -> impl Iterator<Item = &clap::Arg> {
         .filter(|a| !OPENS_PANES.contains(&a.get_id().as_str()))
 }
 
-/// The shape of the command line. What `attach` takes can be typed after its name as well as before it.
+/// The shape of the command line. What `attach` and `config` take can be typed after their name as well as
+/// before it.
 fn command() -> clap::Command {
-    let command = Args::command();
+    let mut command = Args::command();
     // `--socket` is global, and stands there already.
     let own: Vec<clap::Arg> = attach_takes(&command).filter(|a| !a.is_global_set()).cloned().collect();
-    command.mut_subcommand("attach", |attach| attach.args(own))
+    for name in DECK_LIKE {
+        command = command.mut_subcommand(name, |of| of.args(own.clone()));
+    }
+    command
 }
 
-/// The line of an `attach` with all that was typed before the name, which is how it is read. Of a flag typed
-/// on both sides the one after the name counts.
-fn all_before_attach(before: &ArgMatches, after: &ArgMatches) -> Vec<OsString> {
+/// The line of an `attach` or `config` with all that was typed before the name, which is how it is read. Of a
+/// flag typed on both sides the one after the name counts.
+fn all_before(name: &str, before: &ArgMatches, after: &ArgMatches) -> Vec<OsString> {
     let mut line = vec![OsString::from("stalldeck")];
     let command = Args::command();
     for arg in attach_takes(&command) {
@@ -145,7 +160,7 @@ fn all_before_attach(before: &ArgMatches, after: &ArgMatches) -> Vec<OsString> {
             line.push(word);
         }
     }
-    line.push("attach".into());
+    line.push(name.into());
     line
 }
 
@@ -160,7 +175,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Er
     let mut command = command();
     let mut matches = command.try_get_matches_from_mut(args)?;
     if let Some(subcommand) = matches.subcommand_name() {
-        let taken = |id: &str| id == "socket" || subcommand == "attach" && !OPENS_PANES.contains(&id);
+        let taken = |id: &str| id == "socket" || DECK_LIKE.contains(&subcommand) && !OPENS_PANES.contains(&id);
         let stray = command
             .get_arguments()
             .find(|a| !taken(a.get_id().as_str()) && was_typed(&matches, a.get_id().as_str()));
@@ -169,9 +184,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Er
             return Err(command.error(ErrorKind::ArgumentConflict, text));
         }
     }
-    if let Some(after) = matches.subcommand_matches("attach") {
-        let line = all_before_attach(&matches, after);
-        matches = command.try_get_matches_from_mut(line)?;
+    for name in DECK_LIKE {
+        if let Some(after) = matches.subcommand_matches(name) {
+            let line = all_before(name, &matches, after);
+            matches = command.try_get_matches_from_mut(line)?;
+            break;
+        }
     }
     let typed = |id: &str| was_typed(&matches, id);
     let typed = Typed {
@@ -180,18 +198,75 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, clap::Er
         home: typed("home"),
         no_notify: typed("no_notify"),
     };
+    let given = ["theme", "prefix", "osc52", "history"].into_iter().filter(|id| {
+        let source = matches.value_source(id);
+        matches!(source, Some(ValueSource::CommandLine | ValueSource::EnvVariable))
+    });
+    let given = given.collect();
     let mut args = Args::from_arg_matches(&matches)?;
     args.typed = typed;
+    args.given = given;
     Ok(args)
 }
 
+/// Reads the configuration file and puts what it says where no flag or variable has a say.
+fn settle(args: &mut Args) -> Loaded {
+    let loaded = config::load(&platform::process_env);
+    let given = |id: &str| args.given.contains(&id);
+    loaded.config.fill(
+        given,
+        Chosen {
+            theme: &mut args.theme,
+            prefix: &mut args.prefix,
+            osc52: &mut args.osc52,
+            history: &mut args.start.history,
+            no_notify: &mut args.start.no_notify,
+        },
+    );
+    args.no_bell |= loaded.config.bell == Some(false);
+    loaded
+}
+
+/// `stalldeck config`: where the file is and what applies, written as a file that says just that. False when the
+/// file is wrong.
+fn say_config(args: &mut Args, out: &mut dyn Write) -> Result<bool> {
+    let loaded = settle(args);
+    let shares = loaded
+        .config
+        .warn_at
+        .clone()
+        .unwrap_or_else(|| Warnings::default().shares().into());
+    let applies = Config {
+        theme: Some(args.theme),
+        prefix: Some(args.prefix.clone()),
+        history: Some(args.start.history),
+        osc52: Some(args.osc52),
+        desktop: Some(!args.start.no_notify),
+        bell: Some(!args.no_bell),
+        warn_at: Some(shares),
+        keys: loaded.config.keys,
+    };
+    match &loaded.path {
+        Some(path) if loaded.there => writeln!(out, "# {}", path.display())?,
+        Some(path) => writeln!(out, "# {} is not there: the defaults apply", path.display())?,
+        None => writeln!(out, "# {}: the defaults apply", platform::config_dir_missing())?,
+    }
+    if let Some(why) = &loaded.error {
+        writeln!(out, "# wrong, so nothing of it applies: {why}")?;
+    }
+    write!(out, "{}", applies.written())?;
+    Ok(loaded.error.is_none())
+}
+
 /// Does what the command line asks for. The exit code is 0 when it has been done, and 1 when not.
-fn run_command(args: &Args) -> Result<ExitCode> {
-    let place = || Place::find(&platform::process_env, args.start.socket.as_deref());
+fn run_command(args: &mut Args) -> Result<ExitCode> {
+    let socket = args.start.socket.clone();
+    let place = || Place::find(&platform::process_env, socket.as_deref());
     let out = &mut std::io::stdout();
     let done = match &args.command {
         None => return deck(args, true),
         Some(Command::Attach) => return deck(args, false),
+        Some(Command::Config) => say_config(args, out),
         Some(Command::Ls) => ctl::ls(&place()?, out).map(|()| true),
         Some(Command::KillServer { yes }) => ctl::kill_server(&place()?, *yes, &mut std::io::stdin().lock(), out),
         Some(Command::Daemon(flags)) => process::run(flags).map(|()| true),
@@ -402,12 +477,13 @@ fn main() -> Result<ExitCode> {
         }
         statusline(of, next.map(PathBuf::from));
     }
-    let args = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
-    run_command(&args)
+    let mut args = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    run_command(&mut args)
 }
 
 /// The deck, on this terminal. With `starts` a daemon is started when there is none.
-fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
+fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
+    let loaded = settle(args);
     let start = &args.start;
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
@@ -430,6 +506,8 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
 
     // All that can go wrong with the daemon does so before the screen changes, and is a plain error.
     let mut deck = Deck::new(prefix, cwd.clone());
+    deck.keys = loaded.config.keys;
+    deck.wrong_config.clone_from(&loaded.error);
     deck.bell = !args.no_bell;
     deck.osc52 = args.osc52;
     let (env, left_out) = platform::client_env();
@@ -451,9 +529,11 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         daemon_env: Vec::new(),
     };
     if way.place.is_around(&platform::process_env) {
+        let help = deck.key_for(Act::Help);
+        let help = help.map_or(String::new(), |key| format!("press {key} for its commands, "));
         bail!(
-            "this is a pane of the running deck: press Alt+H for its commands, use --socket for another daemon, \
-             or unset {} if this is not a pane",
+            "this is a pane of the running deck: {help}use --socket for another daemon, or unset {} if this is not \
+             a pane",
             runtime::PANE_OF
         );
     }
@@ -472,6 +552,10 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     ) {
         link.detach(GOODBYE);
         return Err(e);
+    }
+    if let Some(why) = loaded.error {
+        // Printed before the screen is taken, where it stays to be read; the deck has it in its alert log.
+        eprintln!("stalldeck: {why}");
     }
     if !left_out.is_empty() {
         // Never the values, which can be secrets.
@@ -828,6 +912,23 @@ mod tests {
         let args = parse(&["--", "ls", "--last"]).unwrap();
         assert_eq!((args.command, args.last, args.run.len()), (None, false, 2));
         assert_eq!(parse(&["attach", "--", "ls"]).err(), Some(ErrorKind::UnknownArgument));
+    }
+
+    #[test]
+    fn what_was_typed_is_known_from_what_was_left_out() {
+        let args = parse(&["--theme", "nord", "--history=900"]).unwrap();
+        assert_eq!(args.given, ["theme", "history"]);
+        // `config` says what these would make of the deck, on either side of its name.
+        for line in [["--theme", "nord", "config"], ["config", "--theme", "nord"]] {
+            let args = parse(&line).unwrap();
+            assert_eq!(
+                (args.command, args.given),
+                (Some(Command::Config), vec!["theme"]),
+                "{line:?}"
+            );
+        }
+        assert_eq!(parse(&["config", "shell"]).err(), Some(ErrorKind::UnknownArgument));
+        assert_eq!(parse(&["--last", "config"]).err(), Some(ErrorKind::ArgumentConflict));
     }
 
     #[test]

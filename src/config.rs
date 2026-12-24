@@ -1,0 +1,428 @@
+//! The configuration file, `config.toml` in the user's configuration directory and nowhere else: nothing in a
+//! project's folder can change what the keys do or what a program may do. Every key of it is optional. A file
+//! that is wrong counts for nothing: the defaults apply, and the line that is wrong is told.
+
+use crate::app::{Osc52, Prefix};
+use crate::keymap::{Act, Key, Keymap, Table};
+use crate::platform;
+use crate::ui::theme::Palette;
+use clap::ValueEnum;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::path::PathBuf;
+use toml::Spanned;
+
+/// The name of the file in the configuration directory.
+pub const FILE: &str = "config.toml";
+/// A larger file is not one that somebody wrote.
+const CAP: u64 = 64 << 10;
+/// The most shares of a limit that can be warned of.
+const WARNINGS_MAX: usize = 4;
+
+/// What the file says; `None` where it says nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config {
+    pub theme: Option<Palette>,
+    pub prefix: Option<String>,
+    pub history: Option<usize>,
+    pub osc52: Option<Osc52>,
+    /// Desktop notifications.
+    pub desktop: Option<bool>,
+    /// The terminal bell.
+    pub bell: Option<bool>,
+    /// The percentages of a usage limit that are warned of, the lowest first.
+    pub warn_at: Option<Vec<u8>>,
+    /// The default keys as the file changes them.
+    pub keys: Keymap,
+}
+
+/// The file as it was found.
+#[derive(Debug)]
+pub struct Loaded {
+    /// Where it is looked for; None when this user has no configuration directory.
+    pub path: Option<PathBuf>,
+    pub there: bool,
+    pub config: Config,
+    /// Why the file does not count, with its path.
+    pub error: Option<String>,
+}
+
+/// What is wrong in a file, and on which line, the first being 1.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Wrong {
+    pub line: usize,
+    pub what: String,
+}
+
+/// The settings of a deck that the flags and the file both have a say in.
+pub struct Chosen<'a> {
+    pub theme: &'a mut Palette,
+    pub prefix: &'a mut String,
+    pub osc52: &'a mut Osc52,
+    pub history: &'a mut usize,
+    pub no_notify: &'a mut bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    theme: Option<Spanned<String>>,
+    prefix: Option<Spanned<String>>,
+    history: Option<Spanned<i64>>,
+    osc52: Option<Spanned<String>>,
+    #[serde(default)]
+    notifications: Notifications,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default)]
+    chords: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
+    #[serde(default)]
+    commands: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Notifications {
+    desktop: Option<bool>,
+    bell: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    warn_at: Option<Spanned<Vec<u8>>>,
+}
+
+/// Reads the file of this user.
+pub fn load(env: platform::Env) -> Loaded {
+    let path = platform::config_dir(env).map(|dir| dir.join(FILE));
+    let mut loaded = Loaded {
+        path,
+        there: false,
+        config: Config::default(),
+        error: None,
+    };
+    let Some(path) = &loaded.path else {
+        return loaded;
+    };
+    let refused = |why: String| Some(format!("{}: {why}", path.display()));
+    match platform::read_regular_capped_following(path, CAP) {
+        Ok(None) if !path.exists() => {}
+        Ok(None) => loaded.error = refused(format!("not a file of at most {} KiB", CAP >> 10)),
+        Err(e) => loaded.error = refused(e.to_string()),
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Err(_) => loaded.error = refused("not UTF-8".into()),
+            Ok(text) => match parse(&text) {
+                Ok(config) => loaded.config = config,
+                Err(Wrong { line, what }) => loaded.error = refused(format!("line {line}: {what}")),
+            },
+        },
+    }
+    loaded.there = loaded.error.is_some() || path.exists();
+    loaded
+}
+
+/// What the file `text` says.
+pub fn parse(text: &str) -> Result<Config, Wrong> {
+    let wrong = |span: Range<usize>, what: String| {
+        let before = &text.as_bytes()[..span.start.min(text.len())];
+        Wrong {
+            line: 1 + before.iter().filter(|&&b| b == b'\n').count(),
+            what,
+        }
+    };
+    let file: File = toml::from_str(text).map_err(|e| wrong(e.span().unwrap_or_default(), e.message().into()))?;
+    let mut config = Config {
+        desktop: file.notifications.desktop,
+        bell: file.notifications.bell,
+        ..Config::default()
+    };
+    if let Some(theme) = file.theme {
+        let named = Palette::from_str(theme.get_ref(), false);
+        let why = |_| wrong(theme.span(), "theme is ember, mocha, nord or mono".into());
+        config.theme = Some(named.map_err(why)?);
+    }
+    if let Some(osc52) = file.osc52 {
+        let named = Osc52::from_str(osc52.get_ref(), false);
+        let why = |_| wrong(osc52.span(), "osc52 is off, ask or on".into());
+        config.osc52 = Some(named.map_err(why)?);
+    }
+    let mut prefix = Prefix::parse("ctrl-]");
+    if let Some(named) = file.prefix {
+        prefix = Prefix::parse(named.get_ref());
+        if prefix.is_none() {
+            return Err(wrong(named.span(), "prefix is a key with Ctrl, like ctrl-b".into()));
+        }
+        config.prefix = Some(named.into_inner());
+    }
+    if let Some(history) = file.history {
+        let lines = usize::try_from(*history.get_ref()).ok();
+        let lines = lines.filter(|n| (100..=100_000).contains(n));
+        let why = || wrong(history.span(), "history is a number of lines from 100 to 100000".into());
+        config.history = Some(lines.ok_or_else(why)?);
+    }
+    if let Some(warn_at) = file.limits.warn_at {
+        let shares = warn_at.get_ref();
+        let rising = shares.windows(2).all(|two| two[0] < two[1]);
+        if shares.len() > WARNINGS_MAX || !rising || !shares.iter().all(|n| (1..=100).contains(n)) {
+            let why = format!("warn_at is at most {WARNINGS_MAX} percentages from 1 to 100, each above the one before");
+            return Err(wrong(warn_at.span(), why));
+        }
+        config.warn_at = Some(warn_at.into_inner());
+    }
+    let chord = |key: Key| {
+        if !key.is_chord() {
+            return Err("a chord has alt or ctrl, or is a function key: alone it is typed to the pane".to_string());
+        }
+        if prefix.is_some_and(|prefix| prefix.matches(&key.event())) {
+            return Err("that is the prefix".to_string());
+        }
+        Ok(())
+    };
+    choose(&mut config.keys.chords, file.chords, chord, &wrong)?;
+    choose(&mut config.keys.commands, file.commands, |_| Ok(()), &wrong)?;
+    Ok(config)
+}
+
+/// Gives the keys of `table` as `named` says, each of them one that `fits`.
+fn choose(
+    table: &mut Table,
+    named: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
+    fits: impl Fn(Key) -> Result<(), String>,
+    wrong: &impl Fn(Range<usize>, String) -> Wrong,
+) -> Result<(), Wrong> {
+    let mut named: Vec<_> = named.into_iter().collect();
+    // In the order of the file, so that of two with one key the later line is the wrong one.
+    named.sort_by_key(|(name, _)| name.span().start);
+    let mut chosen = Vec::new();
+    let mut spans = Vec::new();
+    for (name, value) in named {
+        let act = Act::named(name.get_ref())
+            .ok_or_else(|| wrong(name.span(), format!("there is nothing called `{}`", name.get_ref())))?;
+        let shape = || wrong(value.span(), "a key, a list of keys, or false to switch it off".into());
+        let written = match value.get_ref() {
+            toml::Value::Boolean(false) => Vec::new(),
+            toml::Value::String(one) => vec![one.as_str()],
+            toml::Value::Array(all) => all
+                .iter()
+                .map(toml::Value::as_str)
+                .collect::<Option<_>>()
+                .ok_or_else(shape)?,
+            _ => return Err(shape()),
+        };
+        let mut keys = Vec::new();
+        for text in written {
+            let key = Key::parse(text).ok_or_else(|| wrong(value.span(), format!("`{text}` is no key")))?;
+            fits(key).map_err(|why| wrong(value.span(), format!("`{text}`: {why}")))?;
+            keys.push(key);
+        }
+        spans.push(value.span());
+        chosen.push((act, keys));
+    }
+    table.choose(&chosen).map_err(|(at, other)| {
+        let why = format!("a key of `{}` is also given to `{}`", chosen[at].0.name(), other.name());
+        wrong(spans[at].clone(), why)
+    })
+}
+
+impl Config {
+    /// Puts what the file says where `given` has nothing from a flag or a variable.
+    pub fn fill(&self, given: impl Fn(&str) -> bool, chosen: Chosen) {
+        if let Some(theme) = self.theme.filter(|_| !given("theme")) {
+            *chosen.theme = theme;
+        }
+        if let Some(prefix) = self.prefix.as_ref().filter(|_| !given("prefix")) {
+            chosen.prefix.clone_from(prefix);
+        }
+        if let Some(osc52) = self.osc52.filter(|_| !given("osc52")) {
+            *chosen.osc52 = osc52;
+        }
+        if let Some(history) = self.history.filter(|_| !given("history")) {
+            *chosen.history = history;
+        }
+        // The flag only switches them off, so there is none that the file could overrule.
+        *chosen.no_notify |= self.desktop == Some(false);
+    }
+
+    /// This as a file: what has a value, and every key.
+    pub fn written(&self) -> String {
+        let quoted = |text: &str| toml::Value::String(text.into()).to_string();
+        let mut out = String::new();
+        let value_name = |value: Option<clap::builder::PossibleValue>| value.map(|v| v.get_name().to_string());
+        if let Some(name) = self.theme.and_then(|t| value_name(t.to_possible_value())) {
+            let _ = writeln!(out, "theme = {}", quoted(&name));
+        }
+        if let Some(prefix) = &self.prefix {
+            let _ = writeln!(out, "prefix = {}", quoted(prefix));
+        }
+        if let Some(history) = self.history {
+            let _ = writeln!(out, "history = {history}");
+        }
+        if let Some(name) = self.osc52.and_then(|o| value_name(o.to_possible_value())) {
+            let _ = writeln!(out, "osc52 = {}", quoted(&name));
+        }
+        out.push_str("\n[notifications]\n");
+        for (name, on) in [("desktop", self.desktop), ("bell", self.bell)] {
+            if let Some(on) = on {
+                let _ = writeln!(out, "{name} = {on}");
+            }
+        }
+        out.push_str("\n[limits]\n");
+        if let Some(warn_at) = &self.warn_at {
+            let _ = writeln!(out, "warn_at = {warn_at:?}");
+        }
+        for (title, table) in [("chords", &self.keys.chords), ("commands", &self.keys.commands)] {
+            let _ = writeln!(out, "\n[{title}]");
+            for act in Act::ALL {
+                let keys: Vec<String> = table.keys(act).map(|key| quoted(&key.written())).collect();
+                let value = match &keys[..] {
+                    [] => "false".to_string(),
+                    [one] => one.clone(),
+                    all => format!("[{}]", all.join(", ")),
+                };
+                let _ = writeln!(out, "{} = {value}", act.name());
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::testing::TempDir;
+    use std::ffi::OsString;
+
+    fn chosen(config: &Config, given: &[&str]) -> (Palette, String, Osc52, usize, bool) {
+        let mut theme = Palette::Ember;
+        let mut prefix = "ctrl-]".to_string();
+        let (mut osc52, mut history, mut no_notify) = (Osc52::Off, 5000, false);
+        config.fill(
+            |id| given.contains(&id),
+            Chosen {
+                theme: &mut theme,
+                prefix: &mut prefix,
+                osc52: &mut osc52,
+                history: &mut history,
+                no_notify: &mut no_notify,
+            },
+        );
+        (theme, prefix, osc52, history, no_notify)
+    }
+
+    const FILLED: &str = r#"
+theme = "nord"
+prefix = "ctrl-b"
+history = 20000
+osc52 = "ask"
+
+[notifications]
+desktop = false
+bell = false
+
+[limits]
+warn_at = [50, 90]
+
+[chords]
+close = false
+new = ["alt+t", "f2"]
+
+[commands]
+detach = "D"
+"#;
+
+    #[test]
+    fn a_file_says_every_setting_and_the_flags_beat_it() {
+        let config = parse(FILLED).unwrap();
+        assert_eq!(config.bell, Some(false));
+        assert_eq!(config.warn_at, Some(vec![50, 90]));
+        assert_eq!(config.keys.chords.label(Act::Close), None);
+        assert_eq!(config.keys.chords.label(Act::New), Some("Alt+T"));
+        assert_eq!(config.keys.commands.label(Act::Detach), Some("D"));
+        assert_eq!(
+            chosen(&config, &[]),
+            (Palette::Nord, "ctrl-b".into(), Osc52::Ask, 20000, true)
+        );
+        assert_eq!(
+            chosen(&config, &["theme", "prefix", "osc52", "history"]),
+            (Palette::Ember, "ctrl-]".into(), Osc52::Off, 5000, true)
+        );
+        assert_eq!(parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_wrong_file_says_which_line_is_wrong() {
+        for (text, line, said) in [
+            ("theme = \"nord\"\nhistory = 5\n", 2, "history"),
+            ("\n\nthem = \"nord\"\n", 3, "them"),
+            ("theme = \"solar\"\n", 1, "theme"),
+            ("osc52 = \"yes\"\n", 1, "osc52"),
+            ("prefix = \"b\"\n", 1, "prefix"),
+            ("history = \"many\"\n", 1, "invalid type"),
+            ("[limits]\nwarn_at = [90, 80]\n", 2, "warn_at"),
+            ("[limits]\nwarn_at = [0]\n", 2, "warn_at"),
+            ("[chords]\nfly = \"alt+f\"\n", 2, "nothing called `fly`"),
+            ("[chords]\nnew = \"n\"\n", 2, "typed to the pane"),
+            ("[chords]\nnew = \"ctrl+]\"\n", 2, "prefix"),
+            ("[chords]\nnew = true\n", 2, "false to switch it off"),
+            ("[chords]\nnew = [\"alt+n\", 3]\n", 2, "false to switch it off"),
+            ("[commands]\nnew = \"hyper+n\"\n", 2, "is no key"),
+            (
+                "[chords]\nzoom = \"alt+x\"\n\nnew = \"alt+x\"\n",
+                4,
+                "also given to `zoom`",
+            ),
+            ("[chords]\nnew = \"alt+n\"\nnew = \"alt+m\"\n", 3, "duplicate"),
+            ("theme = \"nord\"\n[chords\n", 2, ""),
+        ] {
+            let wrong = parse(text).expect_err(text);
+            assert_eq!(wrong.line, line, "{text:?}: {wrong:?}");
+            assert!(wrong.what.contains(said), "{text:?}: {wrong:?}");
+        }
+    }
+
+    #[test]
+    fn what_applies_is_written_as_a_file_that_says_the_same() {
+        let said = parse(FILLED).unwrap().written();
+        assert_eq!(parse(&said).unwrap().written(), said);
+        for line in [
+            "close = false",
+            "new = [\"alt+t\", \"f2\"]",
+            "warn_at = [50, 90]",
+            "theme = \"nord\"",
+        ] {
+            assert!(said.contains(line), "{line}: {said}");
+        }
+        let defaults = Config::default().written();
+        assert_eq!(parse(&defaults).unwrap().written(), defaults);
+    }
+
+    #[test]
+    fn the_file_is_the_users_and_a_wrong_one_counts_for_nothing() {
+        let dir = TempDir::new("config");
+        let config_home = dir.path().to_path_buf();
+        let env = move |name: &str| (name == "XDG_CONFIG_HOME").then(|| OsString::from(&config_home));
+        let loaded = load(&env);
+        let path = dir.path().join("stalldeck").join(FILE);
+        assert_eq!(
+            (loaded.path.as_deref(), loaded.there, loaded.error),
+            (Some(path.as_path()), false, None)
+        );
+
+        std::fs::create_dir(dir.path().join("stalldeck")).unwrap();
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let loaded = load(&env);
+        assert_eq!((loaded.there, loaded.config.theme), (true, Some(Palette::Nord)));
+
+        std::fs::write(&path, "theme = \"nord\"\nnope = 1\n").unwrap();
+        let loaded = load(&env);
+        assert_eq!(loaded.config, Config::default(), "nothing of a wrong file applies");
+        let error = loaded.error.unwrap();
+        assert!(error.starts_with(&format!("{}: line 2: ", path.display())), "{error}");
+
+        std::fs::write(&path, vec![b'#'; CAP as usize + 1]).unwrap();
+        assert!(load(&env).error.unwrap().contains("at most 64 KiB"));
+    }
+}

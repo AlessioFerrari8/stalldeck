@@ -1,31 +1,40 @@
-//! When a usage limit is to be warned of (spec §6.3): at 80 % and at 95 %, once for each window and level, and
-//! only from a figure that is new. Pure: the clock is passed in.
+//! When a usage limit is to be warned of (spec §6.3): at 80 % and at 95 %, or at the shares that the
+//! configuration file names, once for each window and level, and only from a figure that is new. Pure: the clock
+//! is passed in.
 
 use super::snapshot::same_window;
 use super::{LimitAgent, LimitsView, Shown, Source, Window};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
-/// The shares of a limit that are warned of, the lower one first.
-const LEVELS: [f32; 2] = [80.0, 95.0];
-/// Of a window whose end is not known, use below this says that it is another one.
-const ANOTHER_BELOW: f32 = 75.0;
+/// The shares of a limit that are warned of when the file names none, the lower one first.
+const LEVELS: [u8; 2] = [80, 95];
+/// Of a window whose end is not known, use this far below the lowest share says that it is another one.
+const ANOTHER_UNDER: f32 = 5.0;
 
 /// One warning that is due.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Warning {
     pub agent: LimitAgent,
     pub window: Window,
-    /// 1 at the lower of the two shares, 2 at the higher.
+    /// 1 at the lowest of the shares that are warned of, 2 at the next, and so on.
     pub level: u8,
     pub used_pct: f32,
     pub resets_at: Option<DateTime<Utc>>,
 }
 
 /// What has been warned of already.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Warnings {
+    /// The shares that are warned of, the lowest first.
+    shares: Vec<u8>,
     said: HashMap<(LimitAgent, Window), Said>,
+}
+
+impl Default for Warnings {
+    fn default() -> Warnings {
+        Warnings::at(LEVELS.into())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +45,24 @@ struct Said {
 }
 
 impl Warnings {
+    /// Warnings at these shares, the lowest first; none of an empty list.
+    pub fn at(shares: Vec<u8>) -> Warnings {
+        Warnings {
+            shares,
+            said: HashMap::new(),
+        }
+    }
+
+    /// The shares that are warned of.
+    pub fn shares(&self) -> &[u8] {
+        &self.shares
+    }
+
+    /// Whether a warning of this level is of the last share there is, above others.
+    pub fn is_last(&self, level: u8) -> bool {
+        level > 1 && usize::from(level) == self.shares.len()
+    }
+
     /// The warnings that the figures in `view` call for at `now`.
     pub fn check(&mut self, view: &LimitsView, now: DateTime<Utc>) -> Vec<Warning> {
         let windows = view.agents.iter().flat_map(|a| {
@@ -57,6 +84,10 @@ impl Warnings {
         }
         let key = (agent, window);
         let used = shown.used_pct;
+        let another = self
+            .shares
+            .first()
+            .map_or(0.0, |&lowest| f32::from(lowest) - ANOTHER_UNDER);
         let over = self
             .said
             .get(&key)
@@ -64,15 +95,13 @@ impl Warnings {
                 (Some(before), Some(after)) => !same_window(before, after),
                 // Of a window whose end has not been told.
                 _ => {
-                    said.resets_at.is_some_and(|end| end <= now)
-                        || used < ANOTHER_BELOW
-                        || now - said.at > window.max_ahead()
+                    said.resets_at.is_some_and(|end| end <= now) || used < another || now - said.at > window.max_ahead()
                 }
             });
         if over {
             self.said.remove(&key);
         }
-        let level = LEVELS.iter().filter(|&&share| used >= share).count() as u8;
+        let level = self.shares.iter().filter(|&&share| used >= f32::from(share)).count() as u8;
         if level <= self.said.get(&key).map_or(0, |said| said.level) {
             return None;
         }
@@ -208,6 +237,36 @@ mod tests {
                 (LimitAgent::Claude, Window::Weekly),
                 (LimitAgent::Codex, Window::Weekly)
             ]
+        );
+    }
+
+    #[test]
+    fn the_shares_that_are_warned_of_can_be_chosen() {
+        let now = Utc::now();
+        let shown = |used_pct| Shown {
+            used_pct,
+            resets_at: None,
+            observed_at: now,
+            source: Source::StatusLine,
+        };
+        let mut warnings = Warnings::at(vec![30, 60, 90]);
+        let mut said = |used| {
+            let warning = warnings.due(LimitAgent::Claude, Window::Weekly, shown(used), now);
+            warning.map(|w| (w.level, warnings.is_last(w.level)))
+        };
+        assert_eq!(said(29.0), None);
+        assert_eq!(said(30.0), Some((1, false)));
+        // Five under the lowest share is still the same window, so nothing is said twice.
+        assert_eq!(said(26.0), None);
+        assert_eq!(said(61.0), Some((2, false)));
+        assert_eq!(said(95.0), Some((3, true)));
+        assert_eq!(said(24.0), None);
+        assert_eq!(said(30.0), Some((1, false)), "another window");
+        let mut none = Warnings::at(Vec::new());
+        assert_eq!(none.due(LimitAgent::Claude, Window::Weekly, shown(100.0), now), None);
+        assert!(
+            !Warnings::at(vec![50]).is_last(1),
+            "a single share is a warning, no more"
         );
     }
 }

@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
 use stalldeck::app::{Deck, Osc52, Prefix};
+use stalldeck::config::{self, Chosen, Loaded};
 use stalldeck::ctl;
 use stalldeck::daemon::process::Flags;
 use stalldeck::front::{Typed, Way};
@@ -67,6 +68,26 @@ fn size(text: &str) -> Result<(u32, u32), String> {
     sides.ok_or_else(|| "two numbers from 100 to 8000, like 1280x800".into())
 }
 
+/// Puts what the configuration file says where no flag or variable has a say.
+fn settle(args: &mut Args, matches: &ArgMatches) -> Loaded {
+    let loaded = config::load(&platform::process_env);
+    let given = |id: &str| {
+        let source = matches.value_source(id);
+        matches!(source, Some(ValueSource::CommandLine | ValueSource::EnvVariable))
+    };
+    loaded.config.fill(
+        given,
+        Chosen {
+            theme: &mut args.theme,
+            prefix: &mut args.prefix,
+            osc52: &mut args.osc52,
+            history: &mut args.start.history,
+            no_notify: &mut args.start.no_notify,
+        },
+    );
+    loaded
+}
+
 fn typed(matches: &ArgMatches) -> Typed {
     let typed = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     Typed {
@@ -79,13 +100,21 @@ fn typed(matches: &ArgMatches) -> Typed {
 
 fn main() -> Result<()> {
     let matches = Args::command().get_matches();
-    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if args.install || args.uninstall {
         return install::run(args.install);
     }
+    let loaded = settle(&mut args, &matches);
     // Before the first frame: a window shows every colour.
     theme::init(args.theme, Depth::Truecolor);
-    let setup = setup(&args, typed(&matches));
+    let setup = setup(&args, typed(&matches)).map(|(way, mut deck)| {
+        deck.keys = loaded.config.keys;
+        if let Some(why) = &loaded.error {
+            eprintln!("stalldeck-app: {why}");
+        }
+        deck.wrong_config = loaded.error;
+        (way, deck)
+    });
     match &args.snapshot {
         Some(file) => {
             let (way, deck) = setup?;

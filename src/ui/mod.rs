@@ -8,6 +8,7 @@ pub mod theme;
 
 use crate::app::{Deck, Ending, Mode};
 use crate::command::CommandLine;
+use crate::keymap::{Act, Key, Keymap};
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
@@ -19,6 +20,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// Below this width the list would crowd the panes out.
@@ -293,6 +295,8 @@ pub struct Info {
     pub busy: Option<bool>,
     /// What it runs, when it is a command.
     pub command: Option<CommandLine>,
+    /// The chords that restart it, resume its session and close it, those that are not switched off.
+    pub ends: [Option<String>; 3],
     /// What its program says it does (spec §3.4).
     pub reported: Option<Status>,
     /// Its program says that it failed.
@@ -410,6 +414,7 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
             let report = deck.remote.report(p.id);
             Info {
                 command: deck.remote.command(p.id).cloned(),
+                ends: [Act::Restart, Act::Resume, Act::Close].map(|act| deck.keys.chords.label(act).map(String::from)),
                 reported: report.and_then(|r| r.status.clone()),
                 failed: report.is_some_and(|r| r.failed),
                 finished: report.is_some_and(|r| r.finished),
@@ -530,58 +535,84 @@ pub fn steady_for(deck: &Deck, now: DateTime<Utc>) -> Duration {
 
 /// A footer hint: (key, what it does, priority). The lowest priority goes first when the row
 /// is too narrow.
-type Hint = (&'static str, &'static str, u8);
+type Hint<'a> = (Cow<'a, str>, &'static str, u8);
 
-const HINTS_PREFIX: &[Hint] = &[
-    ("n", "new", 9),
-    ("1-9", "go", 7),
-    ("␣", "waiting", 8),
-    ("tab", "next", 5),
-    ("z", "grid", 6),
-    ("⏎", "zoom", 4),
-    ("s", "sidebar", 3),
-    ("[", "scroll", 4),
-    ("/", "search", 4),
-    ("v", "copy", 4),
-    ("x", "close", 5),
-    ("r", "restart", 3),
-    (",", "rename", 2),
-    ("$", "costs", 3),
-    ("w", "save", 2),
-    ("!", "log", 4),
-    ("i", "inspect", 2),
-    ("?", "help", 9),
-    ("q", "detach", 7),
+/// A hint whose key is always the same: those of the dialogs, which the configuration does not change.
+type Fixed = (&'static str, &'static str, u8);
+
+fn fixed(row: &[Fixed]) -> Vec<Hint<'static>> {
+    row.iter()
+        .map(|&(key, what, priority)| (key.into(), what, priority))
+        .collect()
+}
+
+/// The keys after the prefix that the footer names, in its order.
+const PREFIX_ROW: &[(Act, &str, u8)] = &[
+    (Act::New, "new", 9),
+    (Act::Pane(1), "go", 7),
+    (Act::Waiting, "waiting", 8),
+    (Act::Next, "next", 5),
+    (Act::Grid, "grid", 6),
+    (Act::Zoom, "zoom", 4),
+    (Act::Sidebar, "sidebar", 3),
+    (Act::Scroll, "scroll", 4),
+    (Act::Search, "search", 4),
+    (Act::Copy, "copy", 4),
+    (Act::Close, "close", 5),
+    (Act::Restart, "restart", 3),
+    (Act::Rename, "rename", 2),
+    (Act::Costs, "costs", 3),
+    (Act::Save, "save", 2),
+    (Act::Log, "log", 4),
+    (Act::Inspect, "inspect", 2),
+    (Act::Help, "help", 9),
+    (Act::Detach, "detach", 7),
 ];
-/// The chords, which need no prefix. A click on one does it.
-const HINTS_NORMAL: &[Hint] = &[
-    ("Alt+N", "new", 8),
-    ("Alt+↑↓", "switch", 6),
-    ("Alt+W", "close", 5),
-    ("Alt+Z", "grid", 4),
-    ("Alt+H", "help", 9),
-    ("Alt+Q", "quit", 7),
+/// The chords, which need no prefix. A click on one does it. `Next` stands for the previous one as well.
+const CHORD_ROW: &[(Act, &str, u8)] = &[
+    (Act::New, "new", 8),
+    (Act::Next, "switch", 6),
+    (Act::Close, "close", 5),
+    (Act::Grid, "grid", 4),
+    (Act::Help, "help", 9),
+    (Act::Detach, "quit", 7),
 ];
 /// The same while the focused pane's program has ended: what can be done with it comes first.
-const HINTS_EXITED: &[Hint] = &[
-    ("Alt+R", "restart", 9),
-    ("Alt+⇧R", "resume", 8),
-    ("Alt+W", "close", 8),
-    ("Alt+N", "new", 6),
-    ("Alt+↑↓", "switch", 5),
-    ("Alt+H", "help", 7),
-    ("Alt+Q", "quit", 4),
+const EXITED_ROW: &[(Act, &str, u8)] = &[
+    (Act::Restart, "restart", 9),
+    (Act::Resume, "resume", 8),
+    (Act::Close, "close", 8),
+    (Act::New, "new", 6),
+    (Act::Next, "switch", 5),
+    (Act::Help, "help", 7),
+    (Act::Detach, "quit", 4),
 ];
-/// The same for a shell, which has no session to resume.
-const HINTS_EXITED_SHELL: &[Hint] = &[
-    ("Alt+R", "restart", 9),
-    ("Alt+W", "close", 8),
-    ("Alt+N", "new", 6),
-    ("Alt+↑↓", "switch", 5),
-    ("Alt+H", "help", 7),
-    ("Alt+Q", "quit", 4),
-];
-const HINTS_SCROLL: &[Hint] = &[
+
+/// The hints of the chords of `row`, with the keys they have; one that is switched off is left out.
+fn chord_hints<'a>(keys: &'a Keymap, row: &[(Act, &'static str, u8)]) -> Vec<Hint<'a>> {
+    let hint = |&(act, what, priority): &(Act, &'static str, u8)| {
+        let key = match act {
+            Act::Next => Cow::Owned(keys.switch_label()?),
+            _ => Cow::Borrowed(keys.chords.label(act)?),
+        };
+        Some((key, what, priority))
+    };
+    row.iter().filter_map(hint).collect()
+}
+
+/// The hints of the keys after the prefix.
+fn prefix_hints(keys: &Keymap) -> Vec<Hint<'_>> {
+    let hint = |&(act, what, priority): &(Act, &'static str, u8)| {
+        let key = match act {
+            Act::Pane(_) => Cow::Owned(keys.places_label()?),
+            _ => Cow::Borrowed(keys.commands.label(act)?),
+        };
+        Some((key, what, priority))
+    };
+    PREFIX_ROW.iter().filter_map(hint).collect()
+}
+
+const HINTS_SCROLL: &[Fixed] = &[
     ("↑↓", "line", 9),
     ("PgUp PgDn", "page", 7),
     ("g", "top", 5),
@@ -590,7 +621,7 @@ const HINTS_SCROLL: &[Hint] = &[
     ("v", "copy", 7),
     ("Esc", "back", 9),
 ];
-const HINTS_COPY: &[Hint] = &[
+const HINTS_COPY: &[Fixed] = &[
     ("v", "select", 9),
     ("V", "lines", 6),
     ("y", "copy", 9),
@@ -598,35 +629,35 @@ const HINTS_COPY: &[Hint] = &[
     ("/", "search", 5),
     ("Esc", "back", 9),
 ];
-const HINTS_SEARCH: &[Hint] = &[("⏎", "find", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
-const HINTS_FOUND: &[Hint] = &[
+const HINTS_SEARCH: &[Fixed] = &[("⏎", "find", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_FOUND: &[Fixed] = &[
     ("n", "older", 9),
     ("N", "newer", 8),
     ("/", "search", 7),
     ("Esc", "back", 9),
 ];
 
-const HINTS_NEW_KIND: &[Hint] = &[("c g x a o s r", "start", 9), ("Esc", "cancel", 9)];
-const HINTS_CONFIRM: &[Hint] = &[("↑↓", "read", 8), ("y", "run them", 9), ("Esc", "do not", 9)];
-const HINTS_NEW_DIR: &[Hint] = &[
+const HINTS_NEW_KIND: &[Fixed] = &[("c g x a o s r", "start", 9), ("Esc", "cancel", 9)];
+const HINTS_CONFIRM: &[Fixed] = &[("↑↓", "read", 8), ("y", "run them", 9), ("Esc", "do not", 9)];
+const HINTS_NEW_DIR: &[Fixed] = &[
     ("⏎", "open", 9),
     ("tab", "complete", 8),
     ("↑↓", "recent", 7),
     ("^W", "drop a folder", 5),
     ("Esc", "cancel", 9),
 ];
-const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
-const HINTS_TYPE_COMMAND: &[Hint] = &[("⏎", "go on", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
-const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
+const HINTS_TYPE_NAME: &[Fixed] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_TYPE_COMMAND: &[Fixed] = &[("⏎", "go on", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_LOG: &[Fixed] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
 /// The same without a daemon.
-const HINTS_LOST: &[Hint] = &[("r", "reconnect", 9), ("q", "quit", 9)];
-const HINTS_ANY_KEY: &[Hint] = &[("any key", "closes", 9)];
-const HINTS_CLOSE: &[Hint] = &[("y", "close it", 9), ("Esc", "keep it", 9)];
-const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9)];
+const HINTS_LOST: &[Fixed] = &[("r", "reconnect", 9), ("q", "quit", 9)];
+const HINTS_ANY_KEY: &[Fixed] = &[("any key", "closes", 9)];
+const HINTS_CLOSE: &[Fixed] = &[("y", "close it", 9), ("Esc", "keep it", 9)];
+const HINTS_LEFTOVERS: &[Fixed] = &[("y", "end them", 9), ("Esc", "leave them", 9)];
 
 /// While a dialog is open it takes every key, so the footer names the dialog and lists its
 /// own keys, without the prefix. None outside a dialog.
-fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
+fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Fixed])> {
     Some(match mode {
         Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } | Mode::Copy { .. } => {
             return None;
@@ -651,11 +682,11 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
 }
 
 /// The footer of `width` cells while a dialog is open: its name, and the keys of it that fit.
-fn dialog_row(mode: &Mode, width: usize) -> Option<(Label, Vec<&'static Hint>)> {
+fn dialog_row(mode: &Mode, width: usize) -> Option<(Label, Vec<Hint<'static>>)> {
     let (title, hints) = dialog_footer(mode)?;
     let label = (title, theme::loud(theme::t().accent));
     let room = width.saturating_sub(INDENT + label_width(Some(label)));
-    Some((label, fit_hints(hints, room)))
+    Some((label, fit_hints(fixed(hints), room)))
 }
 
 /// Blank cells between two hints.
@@ -663,12 +694,12 @@ const APART: usize = 3;
 
 /// Cells a hint takes: the key, a space, what it does, and the blank before the next.
 fn hint_width(h: &Hint) -> usize {
-    cells(h.0) + 1 + cells(h.1) + APART
+    cells(&h.0) + 1 + cells(h.1) + APART
 }
 
 /// The hints that fit in `width` cells: the lowest priority (the rightmost of them first)
 /// goes until the rest fit. The order stays the original one.
-fn fit_hints(h: &[Hint], width: usize) -> Vec<&Hint> {
+fn fit_hints(h: Vec<Hint<'_>>, width: usize) -> Vec<Hint<'_>> {
     let mut keep = vec![true; h.len()];
     loop {
         let total: usize = h
@@ -691,14 +722,14 @@ fn fit_hints(h: &[Hint], width: usize) -> Vec<&Hint> {
             None => break,
         }
     }
-    h.iter().zip(keep).filter(|(_, k)| *k).map(|(h, _)| h).collect()
+    h.into_iter().zip(keep).filter(|(_, k)| *k).map(|(h, _)| h).collect()
 }
 
-fn hint_spans(h: &[&Hint]) -> Vec<Span<'static>> {
+fn hint_spans(h: &[Hint]) -> Vec<Span<'static>> {
     h.iter()
         .flat_map(|(k, what, _)| {
             [
-                Span::raw(*k),
+                Span::raw(k.to_string()),
                 Span::styled(format!(" {what}"), theme::muted()),
                 Span::raw(" ".repeat(APART)),
             ]
@@ -718,7 +749,7 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let mut spans = vec![Span::raw(" ".repeat(INDENT))];
     if let Some(why) = &deck.lost {
         let gone = "The daemon is gone";
-        let keys = hint_spans(&HINTS_LOST.iter().collect::<Vec<_>>());
+        let keys = hint_spans(&fixed(HINTS_LOST));
         let why = clip(why, width.saturating_sub(cells(gone) + spans_width(&keys) + APART));
         spans.extend([Span::styled(gone, theme::loud(t.bad)), Span::raw(" ".repeat(APART))]);
         spans.extend(keys);
@@ -726,7 +757,7 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     } else if let Some(question) = copy_question(deck) {
         spans.push(Span::styled(question, theme::loud(t.warn)));
         spans.push(Span::raw(" ".repeat(APART)));
-        spans.extend(hint_spans(&[&COPY]));
+        spans.extend(hint_spans(&fixed(&[COPY])));
         // After the key, which a narrow terminal then still has.
         if let Some((_, text)) = deck.copy_question() {
             let text = crate::reported::shown(text, PREVIEW);
@@ -735,7 +766,7 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     } else if let Some((text, chip)) = alert_bar(deck, area.width.into()) {
         spans = vec![Span::styled(text, theme::loud(t.warn))];
         if chip.is_some() {
-            spans.extend(hint_spans(&[&JUMP]));
+            spans.extend(jump(deck).map(|jump| hint_spans(&[jump])).unwrap_or_default());
         }
     } else if let Some(row) = search_row(&deck.mode, width) {
         spans.extend(row);
@@ -745,8 +776,8 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     } else {
         let (label, hints) = chord_row(deck, area.width.into()).unwrap_or_else(|| {
             let (label, hints) = match deck.mode {
-                Mode::Prefix => (("Prefix", theme::loud(t.accent)), HINTS_PREFIX),
-                _ => (("Scroll", theme::loud(t.accent)), HINTS_SCROLL),
+                Mode::Prefix => (("Prefix", theme::loud(t.accent)), prefix_hints(&deck.keys)),
+                _ => (("Scroll", theme::loud(t.accent)), fixed(HINTS_SCROLL)),
             };
             let room = width.saturating_sub(label_width(Some(label)));
             (Some(label), fit_hints(hints, room))
@@ -790,8 +821,8 @@ fn search_row(mode: &Mode, width: usize) -> Option<Vec<Span<'static>>> {
         _ => return None,
     };
     let room = width.saturating_sub(cells(&label) + 2 * APART);
-    let keys = fit_hints(hints, room.saturating_sub(cells(&text).min(room / 2)));
-    let room = room.saturating_sub(keys.iter().map(|hint| hint_width(hint)).sum());
+    let keys = fit_hints(fixed(hints), room.saturating_sub(cells(&text).min(room / 2)));
+    let room = room.saturating_sub(keys.iter().map(hint_width).sum());
     // Of a text that is too long the end is kept: that is where it is typed.
     let cut = cells(&text) > room;
     let mut tail = text;
@@ -832,11 +863,13 @@ pub fn is_alert_count(deck: &Deck, width: u16, x: u16) -> bool {
     count.is_some_and(|(at, text)| (at..at + cells(&text)).contains(&usize::from(x)))
 }
 
-/// What the alert bar offers.
-const JUMP: Hint = ("Alt+J", "jump", 9);
+/// What the alert bar offers, unless its chord is switched off.
+fn jump(deck: &Deck) -> Option<Hint<'_>> {
+    Some((deck.keys.chords.label(Act::Waiting)?.into(), "jump", 9))
+}
 
 /// What answers a program's wish to set the clipboard.
-const COPY: Hint = ("Alt+Y", "copy", 9);
+const COPY: Fixed = ("Alt+Y", "copy", 9);
 
 /// The question about the clipboard, as it stands before its hint.
 fn copy_question(deck: &Deck) -> Option<String> {
@@ -860,8 +893,10 @@ fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
         return None;
     }
     let text = deck.current_flash()?;
-    let jumps = deck.mode == Mode::Normal && !deck.remote.waiting().is_empty();
-    let hint = if jumps { hint_width(&JUMP) } else { 0 };
+    let waits = deck.mode == Mode::Normal && !deck.remote.waiting().is_empty();
+    let jump = jump(deck).filter(|_| waits);
+    let jumps = jump.is_some();
+    let hint = jump.map_or(0, |jump| hint_width(&jump));
     let blank = " ".repeat(APART);
     let text = format!(" {}{blank}", clip(text, width.saturating_sub(hint + INDENT + APART)));
     let chip = jumps.then(|| cells(&text));
@@ -881,25 +916,41 @@ fn label_spans(label: Option<Label>) -> Vec<Span<'static>> {
     spans.unwrap_or_default()
 }
 
+/// What can be done with a program that has ended: a shell or a command has no session to resume.
+fn exited_row(resumes_nothing: bool) -> &'static [(Act, &'static str, u8)] {
+    if resumes_nothing {
+        const WITHOUT: [(Act, &str, u8); 6] = [
+            EXITED_ROW[0],
+            EXITED_ROW[2],
+            EXITED_ROW[3],
+            EXITED_ROW[4],
+            EXITED_ROW[5],
+            EXITED_ROW[6],
+        ];
+        &WITHOUT
+    } else {
+        EXITED_ROW
+    }
+}
+
 /// The footer while no command, dialog, alert or lost daemon has the row: the label of what is special about
 /// the focused pane, and the chords, as many as fit in `width` cells.
-fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static Hint>)> {
+fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<Hint<'_>>)> {
     if deck.lost.is_some() || deck.mode != Mode::Normal || deck.current_flash().is_some() {
         return None;
     }
     let t = theme::t();
-    let (label, hints) = if deck.zoom && deck.grid {
-        (Some(("Zoomed", theme::loud(t.accent))), HINTS_NORMAL)
+    let (label, row) = if deck.zoom && deck.grid {
+        (Some(("Zoomed", theme::loud(t.accent))), CHORD_ROW)
     } else if let Some(pane) = deck.focused_pane().filter(|p| p.exited) {
-        let hints = if matches!(pane.kind, Kind::Shell | Kind::Command) {
-            HINTS_EXITED_SHELL
-        } else {
-            HINTS_EXITED
-        };
-        (Some(("Exited", theme::loud(t.bad))), hints)
+        (
+            Some(("Exited", theme::loud(t.bad))),
+            exited_row(matches!(pane.kind, Kind::Shell | Kind::Command)),
+        )
     } else {
-        (None, HINTS_NORMAL)
+        (None, CHORD_ROW)
     };
+    let hints = chord_hints(&deck.keys, row);
     let count = alert_count(deck, width).map_or(0, |(_, text)| cells(&text) + INDENT);
     let room = width.saturating_sub(INDENT + label_width(label) + count);
     Some((label, fit_hints(hints, room)))
@@ -913,12 +964,13 @@ pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
         && let Some(question) = copy_question(deck)
     {
         let at = INDENT + cells(&question) + APART;
-        let on_chip = (at..at + hint_width(&COPY) - APART).contains(&x);
+        let on_chip = (at..at + hint_width(&fixed(&[COPY])[0]) - APART).contains(&x);
         return on_chip.then(|| KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
     }
     if let Some((_, chip)) = alert_bar(deck, width.into()) {
-        let on_chip = chip.is_some_and(|at| (at..at + hint_width(&JUMP) - APART).contains(&x));
-        return on_chip.then(|| clicked(JUMP.0, 0));
+        let jump = jump(deck)?;
+        let on_chip = chip.is_some_and(|at| (at..at + hint_width(&jump) - APART).contains(&x));
+        return on_chip.then(|| clicked(&deck.keys, &jump.0, 0)).flatten();
     }
     if deck.mode == Mode::NewKind && deck.lost.is_none() {
         let (label, hints) = dialog_row(&deck.mode, width.into())?;
@@ -927,12 +979,12 @@ pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
     }
     let (label, hints) = chord_row(deck, width.into())?;
     let (hint, column) = hint_at(&hints, INDENT + label_width(label), x)?;
-    Some(clicked(hint.0, column))
+    clicked(&deck.keys, &hint.0, column)
 }
 
 /// The hint that column `x` shows, of `hints` written from column `at` on, and how far into it that is.
-fn hint_at(hints: &[&'static Hint], mut at: usize, x: usize) -> Option<(&'static Hint, usize)> {
-    for &hint in hints {
+fn hint_at<'h, 'a>(hints: &'h [Hint<'a>], mut at: usize, x: usize) -> Option<(&'h Hint<'a>, usize)> {
+    for hint in hints {
         // Without the blank before the next.
         if (at..at + hint_width(hint) - APART).contains(&x) {
             return Some((hint, x - at));
@@ -942,19 +994,22 @@ fn hint_at(hints: &[&'static Hint], mut at: usize, x: usize) -> Option<(&'static
     None
 }
 
-/// The chord that `chip` names, clicked `column` cells into it. The two arrows share a hint: a click on `↑`
-/// goes back, anywhere else on it goes on.
-fn clicked(chip: &str, column: usize) -> KeyEvent {
-    let (code, shift) = match chip {
-        "Alt+↑↓" if column == cells("Alt+") => (KeyCode::Up, KeyModifiers::NONE),
-        "Alt+↑↓" => (KeyCode::Down, KeyModifiers::NONE),
-        "Alt+⇧R" => (KeyCode::Char('R'), KeyModifiers::SHIFT),
-        _ => {
-            let c = chip.chars().next_back().map_or(' ', |c| c.to_ascii_lowercase());
-            (KeyCode::Char(c), KeyModifiers::NONE)
-        }
+/// The chord that `chip` names, clicked `column` cells into it. The previous and the next pane share a hint: a
+/// click on the first of its keys goes back, anywhere else on it goes on.
+fn clicked(keys: &Keymap, chip: &str, column: usize) -> Option<KeyEvent> {
+    let act = if keys.switch_label().as_deref() == Some(chip) {
+        let back = match keys.chords.label(Act::Previous) {
+            // `Alt+↑↓` has one arrow of each.
+            Some(_) if chip == "Alt+↑↓" => column == cells("Alt+"),
+            Some(previous) => column < cells(previous),
+            None => false,
+        };
+        let next = keys.chords.label(Act::Next).is_some();
+        if back || !next { Act::Previous } else { Act::Next }
+    } else {
+        keys.chords.shown_as(chip)?
     };
-    KeyEvent::new(code, KeyModifiers::ALT | shift)
+    keys.chords.key(act).map(Key::event)
 }
 
 #[cfg(test)]
@@ -1005,6 +1060,7 @@ mod tests {
             ctx_level: 0,
             busy,
             command: None,
+            ends: [None, None, None],
             reported: None,
             failed: false,
             finished: false,
@@ -1044,6 +1100,7 @@ mod tests {
             ctx_level: 0,
             busy: None,
             command: None,
+            ends: [None, None, None],
             reported: Some(reported),
             failed,
             finished: false,
@@ -1075,6 +1132,7 @@ mod tests {
             ctx_level: 0,
             busy: None,
             command: None,
+            ends: [None, None, None],
             reported: Some(Status::Idle),
             failed,
             finished,
@@ -1248,13 +1306,14 @@ mod tests {
 
     #[test]
     fn hints_fit_by_priority_and_keep_their_order() {
-        let fit = fit_hints(HINTS_PREFIX, 80);
+        let keys = Keymap::default();
+        let row = prefix_hints(&keys);
+        let fit = fit_hints(row.clone(), 80);
         assert!(fit.iter().map(|h| hint_width(h)).sum::<usize>() <= 80);
         assert!(fit.iter().any(|h| h.0 == "n") && fit.iter().any(|h| h.0 == "?"));
-        assert!(fit.len() < HINTS_PREFIX.len());
-        let all = fit_hints(HINTS_PREFIX, 240);
-        assert_eq!(all.into_iter().copied().collect::<Vec<_>>(), HINTS_PREFIX);
-        let order: Vec<_> = HINTS_PREFIX.iter().filter(|h| fit.contains(h)).collect();
+        assert!(fit.len() < row.len());
+        assert_eq!(fit_hints(row.clone(), 240), row);
+        let order: Vec<_> = row.iter().filter(|h| fit.contains(h)).cloned().collect();
         assert_eq!(order, fit, "the order is the original one");
     }
 

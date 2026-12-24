@@ -226,6 +226,7 @@ mod tests {
             ctx_level: 0,
             busy: None,
             command: None,
+            ends: [None, None, None],
             reported: None,
             failed: false,
             finished: false,

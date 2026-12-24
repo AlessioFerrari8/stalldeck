@@ -5,6 +5,7 @@ use crate::command::{self, CommandLine};
 use crate::emu::PICK_MAX;
 use crate::hub::{self, LogEntry, LogLevel, View, plain};
 use crate::kept::COMMAND_MAX;
+use crate::keymap::{Act, Keymap};
 use crate::keys;
 use crate::layout;
 use crate::model::PaneState;
@@ -249,37 +250,9 @@ impl Asked {
     }
 }
 
-/// Whether `key` leaves the deck, after the prefix.
-fn is_detach(key: &KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('d' | 'q'))
-}
-
-/// What the chord `key` does, as the key that follows the prefix for it. These are all the deck takes from the
-/// pane's program, which gets every other key: Ctrl with Alt too, which is how AltGr can arrive. It gets these
-/// as well when they follow the prefix.
-fn chord(key: &KeyEvent) -> Option<KeyCode> {
-    let alt = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT;
-    match key.code {
-        KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::ALT => Some(key.code),
-        KeyCode::Char(c) if alt => match c {
-            'n' | 'z' | 'r' | 'R' | 's' | 'q' | '1'..='9' => Some(key.code),
-            'w' => Some(KeyCode::Char('x')),
-            'j' => Some(KeyCode::Char(' ')),
-            'h' => Some(KeyCode::Char('?')),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Whether `key` says yes to what a dialog asks before it ends a program.
 fn is_yes(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('y' | 'Y')) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-}
-
-/// Whether `key` is the chord that closes a pane, which is `x` after the prefix.
-fn closes(key: &KeyEvent) -> bool {
-    chord(key) == Some(KeyCode::Char('x'))
 }
 
 /// How long what is typed waits for a change of the panes (see [`Deck::holds_input`]) before the user is
@@ -324,6 +297,10 @@ pub struct Deck {
     pub list_first: usize,
     pub mode: Mode,
     pub prefix: Prefix,
+    /// Which key does what, after the prefix and without it.
+    pub keys: Keymap,
+    /// Why the configuration file does not count, to be said at each attach.
+    pub wrong_config: Option<String>,
     pub flash: Option<(String, Instant)>,
     pub launch_cwd: PathBuf,
     /// Inner size (rows, cols) a new pane starts with; refreshed on every draw.
@@ -483,6 +460,8 @@ impl Deck {
             list_first: 0,
             mode: Mode::Normal,
             prefix,
+            keys: Keymap::default(),
+            wrong_config: None,
             flash: None,
             launch_cwd,
             pane_size: (24, 80),
@@ -670,9 +649,9 @@ impl Deck {
     fn hold(&mut self, typed: Typed) -> Action {
         let prefixed = self.held_prefix();
         // After the prefix a chord is for the program, so it does not leave.
-        let leaves = |key: &KeyEvent| match chord(key) {
-            Some(command) => !prefixed && command == KeyCode::Char('q'),
-            None => prefixed && is_detach(key),
+        let leaves = |key: &KeyEvent| match self.keys.chord(key) {
+            Some(act) => !prefixed && act == Act::Detach,
+            None => prefixed && self.keys.command(key) == Some(Act::Detach),
         };
         if matches!(&typed, Typed::Key(key) if leaves(key)) {
             // A prefix that waits was part of leaving, and is not typing that is lost.
@@ -684,7 +663,11 @@ impl Deck {
         self.held.push(typed);
         let late = |(asked, at): &(Asked, Instant)| asked.holds_input() && at.elapsed() >= HOLD_QUIETLY;
         if self.asked.values().any(late) {
-            self.flash("what you type waits until the daemon answers · Alt+Q leaves");
+            let waits = "what you type waits until the daemon answers";
+            self.flash(match self.key_for(Act::Detach) {
+                Some(key) => format!("{waits} · {key} leaves"),
+                None => waits.into(),
+            });
         }
         Action::None
     }
@@ -707,7 +690,7 @@ impl Deck {
             match typed {
                 // It was pressed on the pane that was focused then, and most likely is a repeat of the press
                 // that changed the panes: it never closes another one.
-                Typed::Key(key) if self.mode != Mode::Prefix && closes(&key) => {}
+                Typed::Key(key) if self.mode != Mode::Prefix && self.closes(&key) => {}
                 // Not all that leaves is known to when it is typed: the first prefix after `?` closes the help.
                 Typed::Key(key) => self.pending_detach = self.on_key(key) == Action::Detach,
                 Typed::Paste(text) => self.on_paste(&text),
@@ -746,7 +729,10 @@ impl Deck {
         }
         match effect {
             None => {}
-            Some(Effect::Attached(view)) => self.start_from(view),
+            Some(Effect::Attached(view)) => {
+                self.start_from(view);
+                self.say_wrong_config();
+            }
             Some(Effect::Alert(entry)) => self.alerted(&entry),
             Some(Effect::Bell) => self.pending_bell |= self.bell,
             Some(Effect::Clipboard { pane, text }) => self.copy_wanted(pane, text),
@@ -819,6 +805,17 @@ impl Deck {
         };
         self.remote.keep(entry.clone());
         self.alerted(&entry);
+    }
+
+    /// Puts what is wrong with the configuration file in the log, unless the daemon, which reads it as well, has.
+    fn say_wrong_config(&mut self) {
+        let Some(why) = self.wrong_config.clone() else {
+            return;
+        };
+        let said = |e: &LogEntry| e.title == "configuration" && e.body == why;
+        if !self.remote.log.iter().any(said) {
+            self.note("configuration", &why);
+        }
     }
 
     /// The connection is over: nothing more is asked or sent, and the picture stays.
@@ -1178,7 +1175,11 @@ impl Deck {
             return;
         };
         if !pane.exited {
-            self.flash("still running · Alt+W closes it");
+            let running = "still running";
+            self.flash(match self.key_for(Act::Close) {
+                Some(key) => format!("{running} · {key} closes it"),
+                None => running.into(),
+            });
             return;
         }
         let req = Request::Restart {
@@ -1289,9 +1290,9 @@ impl Deck {
         }
         // A chord acts where the prefix would, and while scrolling: not where a dialog takes the keys. After
         // the prefix it is for the program, as the prefix twice is.
-        if let Some(command) = chord(&key) {
+        if let Some(act) = self.keys.chord(&key) {
             match self.mode {
-                Mode::Normal => return self.on_chord(command),
+                Mode::Normal => return self.on_chord(act),
                 Mode::Prefix => {
                     self.mode = Mode::Normal;
                     self.send_key(key);
@@ -1300,11 +1301,11 @@ impl Deck {
                 Mode::Scroll => {
                     // Back to the live screen first, as `Esc` does.
                     self.on_scroll_key(KeyCode::Esc.into());
-                    return self.on_chord(command);
+                    return self.on_chord(act);
                 }
                 Mode::Found { .. } | Mode::Copy { .. } => {
                     self.leave_marks();
-                    return self.on_chord(command);
+                    return self.on_chord(act);
                 }
                 _ => {}
             }
@@ -1471,7 +1472,7 @@ impl Deck {
             }
             Mode::Close { pane, seen } => {
                 // The chord again keeps asking: a key that is held down cannot be told from one pressed twice.
-                if !closes(&key) {
+                if !self.closes(&key) {
                     self.mode = Mode::Normal;
                     if seen && is_yes(&key) {
                         self.ask(Asked::Panes, Request::Close { pane });
@@ -1642,14 +1643,45 @@ impl Deck {
         }
     }
 
-    fn on_chord(&mut self, command: KeyCode) -> Action {
-        // One pane or all: from a pane zoomed out of the grid, `z` is for all of them again.
-        if command == KeyCode::Char('z') && self.zoom {
+    /// Whether `key` is the chord that closes a pane.
+    fn closes(&self, key: &KeyEvent) -> bool {
+        self.keys.chord(key) == Some(Act::Close)
+    }
+
+    /// What names the keys of `act`: its chord, else the prefix and its key. None when it has neither.
+    pub fn key_for(&self, act: Act) -> Option<String> {
+        let after_prefix = || Some(format!("{} {}", self.prefix.label(), self.keys.commands.label(act)?));
+        self.keys.chords.label(act).map(String::from).or_else(after_prefix)
+    }
+
+    /// A click on `+ New agent`, which does what its chord does.
+    pub fn click_new_agent(&mut self) {
+        // While something is on its way what is typed waits for it, and a click is not typed again.
+        if self.lost.is_some() || self.holds_input() {
+            return;
+        }
+        self.drop_copy();
+        self.unhighlight();
+        match self.mode {
+            // Back to the live screen first, as `Esc` does.
+            Mode::Scroll => {
+                self.on_scroll_key(KeyCode::Esc.into());
+            }
+            Mode::Found { .. } | Mode::Copy { .. } => self.leave_marks(),
+            Mode::Normal => {}
+            _ => return,
+        }
+        self.mode = Mode::NewKind;
+    }
+
+    fn on_chord(&mut self, act: Act) -> Action {
+        // One pane or all: from a pane zoomed out of the grid, this chord is for all of them again.
+        if act == Act::Grid && self.zoom {
             self.zoom = false;
             return Action::None;
         }
         // One chord is too easily pressed, or read from an `Esc` and the key after it, to end a program.
-        if command == KeyCode::Char('x')
+        if act == Act::Close
             && let Some(pane) = self.focused_pane().filter(|p| !p.exited)
         {
             self.mode = Mode::Close {
@@ -1658,7 +1690,7 @@ impl Deck {
             };
             return Action::None;
         }
-        self.on_command(KeyEvent::new(command, KeyModifiers::NONE))
+        self.run(act)
     }
 
     fn on_command(&mut self, key: KeyEvent) -> Action {
@@ -1667,59 +1699,63 @@ impl Deck {
             self.send_key(self.prefix.key());
             return Action::None;
         }
-        match key.code {
-            KeyCode::Char('n') | KeyCode::Char('c') => self.mode = Mode::NewKind,
-            KeyCode::Char(d @ '1'..='9') => self.focus_index(d as usize - '1' as usize),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Down | KeyCode::Char('l') | KeyCode::Char('j') => {
-                self.focus_next(1)
-            }
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Up | KeyCode::Char('h') | KeyCode::Char('k') => {
-                self.focus_next(-1)
-            }
-            KeyCode::Char('x') => self.close_focused(),
-            KeyCode::Char('r') => self.restart_focused(false),
-            KeyCode::Char('R') => self.restart_focused(true),
-            KeyCode::Char(',') => {
+        match self.keys.command(&key) {
+            Some(act) => self.run(act),
+            None => Action::None,
+        }
+    }
+
+    fn run(&mut self, act: Act) -> Action {
+        match act {
+            Act::New => self.mode = Mode::NewKind,
+            Act::Pane(place) => self.focus_index(usize::from(place) - 1),
+            Act::Next => self.focus_next(1),
+            Act::Previous => self.focus_next(-1),
+            Act::Close => self.close_focused(),
+            Act::Restart => self.restart_focused(false),
+            Act::Resume => self.restart_focused(true),
+            Act::Rename => {
                 if let Some(pane) = self.focused_pane() {
                     let (id, input) = (pane.id, pane.name.clone().unwrap_or_default());
                     self.renaming = Some(id);
                     self.mode = Mode::Rename { input };
                 }
             }
-            KeyCode::Char('$') => self.mode = Mode::Costs,
-            KeyCode::Char('w') => self.mode = Mode::SaveLayout { input: String::new() },
-            KeyCode::Char('!') => self.open_log(),
-            KeyCode::Char('i') => {
+            Act::Costs => self.mode = Mode::Costs,
+            Act::Save => self.mode = Mode::SaveLayout { input: String::new() },
+            Act::Log => self.open_log(),
+            Act::Inspect => {
                 if self.remote.panes.is_empty() {
                     self.flash("no pane to inspect");
                 } else {
                     self.mode = Mode::Inspect;
                 }
             }
-            KeyCode::Char(' ') | KeyCode::Char('a') => self.focus_waiting(),
-            KeyCode::Char('z') => {
+            Act::Waiting => self.focus_waiting(),
+            Act::Grid => {
                 self.grid = !self.grid;
                 self.zoom = false;
             }
-            KeyCode::Enter => {
+            Act::Zoom => {
                 if self.grid {
                     self.zoom = !self.zoom;
                 } else {
-                    self.flash("zoom works in grid (z)");
+                    let grid = self.keys.commands.label(Act::Grid);
+                    let how = grid.map_or(String::new(), |key| format!(" ({key})"));
+                    self.flash(format!("zoom works in grid{how}"));
                 }
             }
-            KeyCode::Char('s') => self.sidebar = !self.sidebar,
-            KeyCode::Char('[') | KeyCode::PageUp => {
+            Act::Sidebar => self.sidebar = !self.sidebar,
+            Act::Scroll => {
                 if !self.remote.panes.is_empty() {
                     self.mode = Mode::Scroll;
                 }
             }
-            KeyCode::Char('/') => self.open_search(),
-            KeyCode::Char('v') => self.open_copy(),
-            KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('K') => self.ask(Asked::Leftovers, Request::Leftovers),
-            _ if is_detach(&key) => return Action::Detach,
-            _ => {}
+            Act::Search => self.open_search(),
+            Act::Copy => self.open_copy(),
+            Act::Help => self.mode = Mode::Help,
+            Act::Leftovers => self.ask(Asked::Leftovers, Request::Leftovers),
+            Act::Detach => return Action::Detach,
         }
         Action::None
     }
@@ -4993,5 +5029,88 @@ mod tests {
             assert!(shown.contains(said), "{said}: {shown}");
         }
         assert!(!shown.contains("resume"), "a command has no session: {shown}");
+    }
+
+    /// A deck with the keys of the configuration file `text`.
+    fn configured(panes: &[PaneId], text: &str) -> Deck {
+        let mut d = deck_with(panes);
+        d.keys = crate::config::parse(text).unwrap().keys;
+        d
+    }
+
+    /// The keys that reach the program of the focused pane.
+    fn typed_to_the_pane(d: &mut Deck) -> usize {
+        let sent = d.take_outgoing();
+        sent.iter().filter(|msg| matches!(msg, ClientMsg::Key { .. })).count()
+    }
+
+    #[test]
+    fn a_chosen_key_acts_and_the_one_it_replaces_is_the_programs() {
+        let mut d = configured(
+            &[1, 2],
+            "[chords]\nnew = \"f2\"\ndetach = false\n[commands]\nnew = \"N\"\n",
+        );
+        d.take_outgoing();
+        assert_eq!(d.on_key(alt(KeyCode::Char('n'))), Action::None);
+        assert_eq!((d.mode.clone(), typed_to_the_pane(&mut d)), (Mode::Normal, 1));
+        assert_eq!(d.on_key(alt(KeyCode::Char('q'))), Action::None, "switched off");
+        assert_eq!(typed_to_the_pane(&mut d), 1);
+        d.on_key(KeyCode::F(2).into());
+        assert_eq!(d.mode, Mode::NewKind);
+        d.mode = Mode::Normal;
+        d.command(KeyCode::Char('n'));
+        assert_eq!(d.mode, Mode::Normal, "the old key after the prefix is gone too");
+        d.command(KeyCode::Char('N'));
+        assert_eq!(d.mode, Mode::NewKind);
+        d.mode = Mode::Normal;
+        assert_eq!(d.command(KeyCode::Char('q')), Action::Detach);
+    }
+
+    #[test]
+    fn the_footer_the_help_and_the_clicks_follow_the_keys() {
+        let mut d = configured(&[1], "[chords]\nnew = \"f2\"\ndetach = false\nhelp = \"ctrl+g\"\n");
+        let shown = d.draw(120, 40);
+        let footer = shown
+            .lines()
+            .rev()
+            .find(|line| line.contains("F2 new"))
+            .expect("the chords");
+        assert!(footer.contains("Ctrl+G help") && !footer.contains("quit"), "{footer}");
+        let at = |needle: &str| {
+            let bytes = footer.find(needle).unwrap();
+            // The backend's text starts each row with a quote.
+            u16::try_from(footer[..bytes].chars().count() - 1).unwrap()
+        };
+        let click = |d: &Deck, needle| crate::ui::footer_key(d, 120, at(needle));
+        assert_eq!(click(&d, "F2"), Some(KeyCode::F(2).into()));
+        assert_eq!(
+            click(&d, "Ctrl+G"),
+            Some(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL))
+        );
+        d.click_new_agent();
+        assert_eq!(d.mode, Mode::NewKind);
+        d.mode = Mode::Help;
+        let help = d.draw(120, 40);
+        assert!(help.contains("F2") && help.contains("Ctrl-B q"), "{help}");
+        assert!(!help.contains("Alt+Q"), "{help}");
+    }
+
+    #[test]
+    fn a_wrong_configuration_is_in_the_log_after_each_attach() {
+        let mut d = deck();
+        d.wrong_config = Some("/c/config.toml: line 2: no".into());
+        let attached = || DaemonMsg::Attached {
+            ui: UiState {
+                focus: None,
+                grid: false,
+                sidebar: true,
+            },
+            log: vec![],
+            process_data: true,
+            layouts_dir: None,
+        };
+        d.hears(attached());
+        assert_eq!(d.current_flash(), Some("configuration: /c/config.toml: line 2: no"));
+        assert_eq!(d.remote.log.len(), 1);
     }
 }

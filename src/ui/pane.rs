@@ -138,7 +138,7 @@ impl Title {
             title.right(NOTE, vec![Span::styled(up, Style::new().fg(t.accent))]);
             title.short_note = Some(Span::styled(format!("↑{offset}"), Style::new().fg(t.accent)));
         } else if info.exited && info.focused {
-            title.right(80, exit_keys(info.resumes_nothing()));
+            title.right(80, exit_keys(info));
         }
         if !place.beside_list && place.waiting > 0 && !place.tiled {
             title.right(85, vec![Span::styled(waits(place.waiting), theme::loud(t.warn))]);
@@ -249,17 +249,23 @@ fn folder(path: &str) -> String {
     }
 }
 
-/// The chords that deal with a program that has ended. A shell has nothing to resume.
-fn exit_keys(shell: bool) -> Vec<Span<'static>> {
-    let keys: &[(&str, &str)] = if shell {
-        &[("Alt+R", "restart"), ("Alt+W", "close")]
-    } else {
-        &[("Alt+R", "restart"), ("Alt+⇧R", "resume"), ("Alt+W", "close")]
+/// The chords that deal with a program that has ended. A shell or a command has no session to resume.
+fn exit_keys(info: &Info) -> Vec<Span<'static>> {
+    let [restart, resume, close] = &info.ends;
+    let resume = resume.as_ref().filter(|_| !info.resumes_nothing());
+    let keys = [
+        (restart.as_ref(), "restart"),
+        (resume, "resume"),
+        (close.as_ref(), "close"),
+    ];
+    let hint = |(key, what): (Option<&String>, &str)| {
+        Some(vec![
+            Span::raw(key?.clone()),
+            Span::styled(format!(" {what}"), theme::muted()),
+        ])
     };
-    let hint =
-        |(key, what): &(&'static str, &str)| vec![Span::raw(*key), Span::styled(format!(" {what}"), theme::muted())];
-    let hints = keys.iter().map(hint);
-    hints.collect::<Vec<_>>().join(&Span::raw("  "))
+    let hints: Vec<_> = keys.into_iter().filter_map(hint).collect();
+    hints.join(&Span::raw("  "))
 }
 
 /// Copies a screen into the buffer, cut to `area`. Returns the cursor cell, if visible.
@@ -467,6 +473,7 @@ mod tests {
             ctx_level: 0,
             busy: None,
             command: None,
+            ends: ["Alt+R", "Alt+⇧R", "Alt+W"].map(|key| Some(key.into())),
             reported: None,
             failed: false,
             finished: false,

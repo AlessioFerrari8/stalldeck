@@ -1395,6 +1395,65 @@ fn a_command_after_the_dashes_runs_in_a_pane_that_ls_tells_of() {
     });
 }
 
+/// Writes the configuration file of `scene`.
+#[cfg(unix)]
+fn configure(scene: &Scene, text: &str) {
+    let dir = scene.path("config").join("stalldeck");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+#[cfg(unix)]
+fn options_of(scene: &Scene) -> DaemonOpts {
+    scene.attach().until("what it was started with", |msg| match msg {
+        DaemonMsg::Options(options) => Some(options.clone()),
+        _ => None,
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_configuration_file_is_applied_and_a_flag_beats_it() {
+    let scene = Scene::new("d-config");
+    configure(&scene, "history = 700\n[chords]\nnew = \"alt+x\"\n");
+    let mut deck = scene.on_a_terminal(scene.deck(&["shell"]));
+    assert_eq!(options_of(&scene).history, 700, "the daemon has it from the file");
+    // The key of the file opens the dialog.
+    deck.types("\x1bx");
+    wait_for("the dialog", || deck.on_screen("c g x a o s r"));
+    deck.types("\x1b");
+    wait_for("the dialog to go", || !deck.on_screen("c g x a o s r"));
+    deck.types("\x1bq");
+    assert_eq!(deck.ends(), 0);
+
+    let said = scene.run(&["config"]);
+    assert_eq!(said.code, Some(0), "{said:?}");
+    for line in ["history = 700", "new = \"alt+x\"", "theme = \"ember\""] {
+        assert!(said.out.contains(line), "{line}: {}", said.out);
+    }
+    let said = scene.run(&["--history", "900", "config"]);
+    assert!(said.out.contains("history = 900"), "{}", said.out);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrong_configuration_file_says_its_line_and_the_deck_starts_with_the_defaults() {
+    let scene = Scene::new("d-config-wrong");
+    configure(&scene, "history = 700\nhistroy = 800\n");
+    let said = scene.run(&["config"]);
+    assert_eq!(said.code, Some(1), "{said:?}");
+    assert!(said.out.contains("config.toml: line 2: "), "{}", said.out);
+    assert!(said.out.contains("history = 5000"), "{}", said.out);
+
+    // Not `on_a_terminal`, which waits for the chords: the warning has their row for a while.
+    let mut deck = OnTerminal::start(scene.deck(&["shell"]));
+    wait_for("the warning before the screen", || deck.shows("config.toml: line 2"));
+    wait_for("the question about the keyboard", || deck.shows("\x1b[?u\x1b[c"));
+    deck.types("\x1b[?62c");
+    wait_for("the warning on the screen", || deck.on_screen("configuration: "));
+    assert_eq!(options_of(&scene).history, 5000);
+}
+
 #[cfg(unix)]
 #[test]
 fn autostart_forwards_the_start_up_flags() {

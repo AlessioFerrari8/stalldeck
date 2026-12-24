@@ -146,7 +146,24 @@ with `Ctrl+Shift+C`, paste with `Ctrl+Shift+V`, and change the text size with `C
 
 ## Configuration
 
-There is no configuration file. The flags you are most likely to want:
+Nothing has to be configured. What you want changed goes in `~/.config/stalldeck/config.toml`, every line of it
+optional:
+
+```toml
+theme = "nord"
+history = 20000
+
+[limits]
+warn_at = [70, 90]
+
+[chords]
+new = "alt+t"
+close = false          # switched off
+```
+
+`stalldeck config` says where the file is and writes out everything that applies, so its output is a file to start
+from. The [guide](docs/guide.md#configuration-file) has every setting. The flags you are most likely to want, which
+beat the file:
 
 | Flag | |
 |---|---|
@@ -172,6 +189,7 @@ There is no configuration file. The flags you are most likely to want:
 | `~/.claude`, or `$CLAUDE_CONFIG_DIR` | Claude Code sessions, and whether you have a status line |
 | `~/.codex`, or `$CODEX_HOME` | Codex sessions |
 | `~/.gemini` | Gemini CLI sessions, and whether you have a status line in agy |
+| `~/.config/stalldeck/config.toml` | your settings; never a file from a project's folder |
 
 | StallDeck writes | |
 |---|---|

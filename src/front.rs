@@ -11,7 +11,7 @@ use crate::runtime::{self, Place, StartLimits};
 use crate::ui;
 use crate::wake::Wake;
 use anyhow::{Context, Result, bail};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -217,8 +217,8 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
                 }
             } else if frames.new.is_some_and(|new| new.contains(at)) {
                 // A dialog keeps the keys, and without a daemon there is nothing to start one.
-                if matches!(deck.mode, Mode::Normal | Mode::Scroll | Mode::Found { .. }) && deck.lost.is_none() {
-                    return deck.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+                if matches!(deck.mode, Mode::Normal | Mode::Scroll | Mode::Found { .. }) {
+                    deck.click_new_agent();
                 }
             } else if frames.footer.contains(at) && ui::is_alert_count(deck, frames.footer.width, column) {
                 deck.open_log();
@@ -261,6 +261,7 @@ mod tests {
     use crate::proto::{ClientMsg, DaemonMsg, PaneMeta, WHEEL_MINOR, WireKind};
     use crate::pty::Kind;
     use chrono::Utc;
+    use crossterm::event::KeyModifiers;
 
     #[test]
     fn a_click_on_a_footer_hint_does_what_it_names() {

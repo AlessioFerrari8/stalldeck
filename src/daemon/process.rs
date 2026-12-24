@@ -18,6 +18,7 @@
 use super::log::{Event, Log};
 use super::report::Report;
 use super::{Config, Daemon, Deadlines};
+use crate::config;
 use crate::hub::{Hub, LogLevel};
 use crate::kept;
 use crate::layout;
@@ -198,6 +199,15 @@ fn config(flags: &Flags, place: &Place, no_log: Option<String>, reports: Sender<
     let mut hub = Hub::new(stats::start(stats_options(flags, &tap), wake.clone()), wake);
     hub.desktop = !flags.no_notify;
     hub.history = flags.history;
+    // The rest of the file is for the clients, which pass what it says of the daemon as flags. A wrong one is
+    // told of here too: a client that started the daemon may be gone before its error is read.
+    let loaded = config::load(&platform::process_env);
+    if let Some(shares) = loaded.config.warn_at {
+        hub.warn_limits_at(shares);
+    }
+    if let Some(why) = loaded.error {
+        hub.alert(None, LogLevel::Warn, "configuration".into(), why);
+    }
     hub.layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
     hub.state_dir = platform::state_dir(&platform::process_env);
     if let Some(dir) = &hub.state_dir {

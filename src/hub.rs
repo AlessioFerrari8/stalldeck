@@ -1343,6 +1343,11 @@ impl Hub {
         crate::limits::view(&readings, &present, now)
     }
 
+    /// Warns of a usage limit at these shares, the lowest first, and not at the usual ones.
+    pub fn warn_limits_at(&mut self, shares: Vec<u8>) {
+        self.warnings = Warnings::at(shares);
+    }
+
     /// Raises an alert for each usage limit that has come to 80 % or to 95 % (see [`Warnings`]), about the
     /// first pane of its agent. Times of day are told in `zone`.
     pub fn warn_limits(&mut self, now: DateTime<Utc>, zone: FixedOffset) {
@@ -1351,7 +1356,7 @@ impl Hub {
             let Some(pane) = self.panes.iter().find(of).map(|p| p.id) else {
                 continue;
             };
-            let level = if warning.level > 1 {
+            let level = if self.warnings.is_last(warning.level) {
                 LogLevel::Bad
             } else {
                 LogLevel::Warn

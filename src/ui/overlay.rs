@@ -6,6 +6,7 @@ use super::{Info, clip, theme};
 use crate::app::{self, Deck, Ending, Mode};
 use crate::command::{self, CommandLine};
 use crate::hub::LogLevel;
+use crate::keymap::Act;
 use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
 use crate::proto::{LayoutCommandView, Leftover, PaneId, WireLeftoverEnd};
@@ -837,42 +838,80 @@ fn activity_lines(s: &Session, col: usize, accent: Color) -> Vec<Line<'static>> 
 }
 
 /// A row of the help: the key, what it does, and whether it stays on a short screen.
-type HelpRow<'a> = (&'a str, &'a str, bool);
+type HelpRow = (String, &'static str, bool);
+
+/// The rows of the chords, each with the keys that do what it says now: a chord that is switched off gives way
+/// to the prefix and its key, and what has neither is left out.
+fn chord_rows(deck: &Deck) -> Vec<HelpRow> {
+    let keys = |acts: &[Act]| {
+        let each: Vec<String> = acts.iter().filter_map(|&act| deck.key_for(act)).collect();
+        (!each.is_empty()).then(|| each.join(" / "))
+    };
+    let places: Vec<String> = (1..=9).filter_map(|n| deck.key_for(Act::Pane(n))).collect();
+    let digits = places.len() == 9 && places.iter().zip(1..).all(|(key, n)| *key == format!("Alt+{n}"));
+    let places = match digits {
+        true => Some("Alt+1..9".to_string()),
+        false => (!places.is_empty()).then(|| places.join(" ")),
+    };
+    [
+        (keys(&[Act::New]), "new agent (c g x a o), shell (s), command (r)", true),
+        (keys(&[Act::Previous, Act::Next]), "previous / next pane", true),
+        (places, "go to that place of the list", true),
+        (keys(&[Act::Waiting]), "jump to whoever waits", true),
+        (
+            keys(&[Act::Restart, Act::Resume]),
+            "restart an exited pane / resume its session",
+            true,
+        ),
+        (keys(&[Act::Close]), "close the pane (y if it still runs)", true),
+        (
+            keys(&[Act::Grid, Act::Sidebar]),
+            "one pane or all / hide or show the list",
+            true,
+        ),
+        // Whoever reads this already knows the key.
+        (keys(&[Act::Help]), "this help", false),
+        (keys(&[Act::Detach]), "detach: every pane goes on running", true),
+    ]
+    .into_iter()
+    .filter_map(|(keys, what, keep)| Some((keys?, what, keep)))
+    .collect()
+}
+
+/// The rows of what is typed after the prefix.
+fn command_rows(deck: &Deck) -> Vec<HelpRow> {
+    let key = |act| deck.keys.commands.label(act).map(String::from);
+    let fixed = |text: &str| Some(text.to_string());
+    [
+        (key(Act::Zoom), "zoom the focused tile", true),
+        (key(Act::Rename), "rename the pane", true),
+        (key(Act::Scroll), "scroll the pane's history", true),
+        (key(Act::Search), "search it: n older, N newer", true),
+        (key(Act::Copy), "copy from it with the keys", true),
+        (fixed("↑↓ PgUp PgDn"), "then move through it", false),
+        (fixed("g G"), "top / bottom", false),
+        (fixed("Esc"), "back to the live screen", false),
+        (key(Act::Save), "save the layout (stalldeck -l NAME)", true),
+        (key(Act::Costs), "cost of every session so far", true),
+        (key(Act::Log), "alert log; Enter goes to the pane", true),
+        (key(Act::Inspect), "inspect the focused pane", true),
+        (key(Act::Leftovers), "end programs left running", true),
+        (
+            Some(deck.prefix.label()),
+            "then itself or a chord: the program gets it",
+            true,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(keys, what, keep)| Some((keys?, what, keep)))
+    .collect()
+}
 
 fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     let p = deck.prefix.label();
     // The chords come first, then what still needs the prefix. The scroll keys can go on a short screen, as
     // the footer shows them while scrolling. The help row can go too.
-    let sections: [&[HelpRow]; 2] = [
-        &[
-            ("Alt+N", "new agent (c g x a o), shell (s), command (r)", true),
-            ("Alt+↑ / Alt+↓", "previous / next pane", true),
-            ("Alt+1..9", "go to that place of the list", true),
-            ("Alt+J", "jump to whoever waits", true),
-            ("Alt+R / Alt+⇧R", "restart an exited pane / resume its session", true),
-            ("Alt+W", "close the pane (y if it still runs)", true),
-            ("Alt+Z / Alt+S", "one pane or all / hide or show the list", true),
-            // Whoever reads this already knows the key.
-            ("Alt+H", "this help", false),
-            ("Alt+Q", "detach: every pane goes on running", true),
-        ],
-        &[
-            ("⏎", "zoom the focused tile", true),
-            (",", "rename the pane", true),
-            ("[", "scroll the pane's history", true),
-            ("/", "search it: n older, N newer", true),
-            ("v", "copy from it with the keys", true),
-            ("↑↓ PgUp PgDn", "then move through it", false),
-            ("g G", "top / bottom", false),
-            ("Esc", "back to the live screen", false),
-            ("w", "save the layout (stalldeck -l NAME)", true),
-            ("$", "cost of every session so far", true),
-            ("!", "alert log; Enter goes to the pane", true),
-            ("i", "inspect the focused pane", true),
-            ("K", "end programs left running", true),
-            (&p, "then itself or a chord: the program gets it", true),
-        ],
-    ];
+    let sections = [chord_rows(deck), command_rows(deck)];
     // Every chip gets the width of the widest, so the descriptions form one column.
     let chip = sections
         .iter()
@@ -895,7 +934,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             lines.push(Line::raw(""));
         }
         lines.push(title);
-        for (k, what, keep) in rows {
+        for (k, what, keep) in &rows {
             if !keep {
                 optional.push(lines.len());
             }
@@ -955,6 +994,7 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
         lines.push(line);
     }
     let hint = |k: &str, what: &str| Line::from(vec![key(k), Span::styled(format!("   {what}"), theme::muted())]);
+    let chord = |act, what| deck.key_for(act).map(|k| hint(&k, what));
     lines.push(Line::raw(""));
     let last = match deck.last_panes() {
         0 => None,
@@ -965,11 +1005,9 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
         let resumed = Line::from(Span::styled("      sessions resumed", theme::faint()));
         lines.extend([hint("r", &what), resumed]);
     }
-    lines.extend([
-        hint("Alt+N", "start the first one"),
-        hint("Alt+H", "every key"),
-        Line::raw(""),
-    ]);
+    lines.extend(chord(Act::New, "start the first one"));
+    lines.extend(chord(Act::Help, "every key"));
+    lines.push(Line::raw(""));
     let width = 40.min(area.width);
     let place = super::tilde(&deck.launch_cwd, home.as_deref());
     let place = clip_start(&place, usize::from(width).saturating_sub(3));

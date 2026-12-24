@@ -453,6 +453,55 @@ Besides `--install` and `--uninstall` it takes `--socket`, `--home`, `--interval
 `--prefix`, `--theme` and `--osc52`. `stalldeck-app --snapshot deck.png --size 1280x800` writes a picture of the running deck and
 opens no window.
 
+## Configuration file
+
+`$XDG_CONFIG_HOME/stalldeck/config.toml`, else `~/.config/stalldeck/config.toml`. It is read from there and nowhere
+else: a file in a project's folder changes nothing. Every setting is optional.
+
+```toml
+theme = "ember"          # ember, mocha, nord, mono
+prefix = "ctrl-]"
+history = 5000           # lines of scrollback per pane, 100 to 100000 (daemon)
+osc52 = "off"            # off, ask, on: may a program set the clipboard
+
+[notifications]
+desktop = true           # (daemon)
+bell = true              # the terminal's bell
+
+[limits]
+warn_at = [80, 95]       # percentages of a usage limit, at most four, rising; [] for none (daemon)
+
+[chords]                 # act at once
+new = "alt+n"
+waiting = ["alt+j", "f2"]
+close = false            # no chord; the key after the prefix still closes
+
+[commands]               # typed after the prefix
+detach = ["q", "d"]
+```
+
+A flag or a variable beats the file. The settings marked "daemon" count when the daemon starts: after a change, end
+it with `stalldeck kill-server`. If something in the file is wrong, nothing of it applies, and StallDeck starts with
+the defaults and says which line is wrong: before the screen, in the alert log, and with `stalldeck config`.
+
+`stalldeck config` writes out everything that applies, with the flags you give it (`stalldeck --theme nord config`),
+as a file that says just that. It ends with status 1 if the file is wrong.
+
+### Changing keys
+
+The names are `new`, `next`, `previous`, `pane1` to `pane9`, `waiting`, `close`, `restart`, `resume`, `grid`,
+`zoom`, `sidebar`, `scroll`, `search`, `copy`, `rename`, `save`, `costs`, `log`, `inspect`, `leftovers`, `help` and
+`detach`, in both tables. A value is a key, a list of keys, or `false`; it replaces the usual keys of that name. A
+key you give to one name is taken from whatever had it by default; giving one key to two names is an error.
+
+A key is a character (`n`, `R`, `?`) or `up`, `down`, `left`, `right`, `enter`, `tab`, `backtab`, `space`, `pageup`,
+`pagedown`, `home`, `end`, `insert`, `delete`, `backspace`, `f1` to `f12`, with `alt+`, `ctrl+` and `shift+` before
+it (`alt+shift+r` is `alt+R`). A chord needs `alt` or `ctrl`, or is a function key: anything else is typed to the
+pane. The terminal, or the desktop, may keep some keys for itself.
+
+The footer and the help show the keys as you have them. The keys inside dialogs, scroll mode, search and copy mode
+are fixed.
+
 ## Flags
 
 | Flag | |
@@ -481,6 +530,7 @@ you that yours are ignored. A full history of 5000 lines at 200 columns takes ab
 |---|---|
 | `stalldeck attach` | attach to the running daemon, and never start one |
 | `stalldeck ls` | list the panes: number, kind, name, folder, state, pid, size, lines of history |
+| `stalldeck config` | say where the [configuration file](#configuration-file) is and what applies |
 | `stalldeck kill-server` | end the daemon and its panes; asks first if programs are running, unless you add `--yes` |
 
 ## Environment
@@ -506,6 +556,7 @@ that is active where you run `stalldeck` is active in the panes you open from th
 
 | What | Where |
 |---|---|
+| your settings, which StallDeck never writes | `config.toml` beside the `layouts` folder below |
 | layouts | `$XDG_CONFIG_HOME/stalldeck/layouts`, else `~/.config/stalldeck/layouts` |
 | `daemon.log`, `panes.json` | `$XDG_STATE_HOME/stalldeck`, else `~/.local/state/stalldeck` |
 | socket, lock files, limit figures of Claude and agy | `$XDG_RUNTIME_DIR/stalldeck`, else `/run/user/<uid>/stalldeck`, else `/tmp/stalldeck-<uid>` |
