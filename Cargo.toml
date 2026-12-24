@@ -1,7 +1,7 @@
 # The window is a crate of its own, so that the terminal program links nothing of it. A plain `cargo build` here
 # leaves it out: `-p stalldeck-app` or `--workspace` builds it.
 [workspace]
-members = ["gui"]
+members = ["gui", "crates/stalltop"]
 default-members = ["."]
 
 [package]
@@ -11,6 +11,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "Run several AI coding agents in one terminal, with live context, cost and status for each"
 license = "MIT"
+repository = "https://github.com/AlessioFerrari8/stalldeck"
 readme = "README.md"
 keywords = ["claude-code", "gemini-cli", "codex", "tui", "agents"]
 categories = ["command-line-utilities", "development-tools"]
@@ -36,7 +37,7 @@ nucleo-matcher = "0.3.1"
 # stalltop reads /proc and does not compile on Windows (spec §4.6.8). build.rs turns on
 # `cfg(stalltop)` only where it is built; without it the deck runs on `NullStats`.
 [target.'cfg(unix)'.dependencies]
-stalltop = { path = "../stalltop", optional = true }
+stalltop = { path = "crates/stalltop", optional = true }
 
 [features]
 default = ["stalltop"]
