@@ -3065,22 +3065,29 @@ fn what_a_closed_pane_left_running_wakes_nobody() {
     let daemon = daemon();
     daemon.polled();
     let mut client = TestClient::attach(&daemon);
-    // The loop is a job with a group of its own, so it does not end with the pane, and holds its pty open. It
-    // ends with the folder, or when nobody is left who reads what it prints.
+    // The loop is a job with a group of its own, so it does not end with the pane, whose terminal it has open.
+    // It ends with the folder, or after a minute.
     let there = dir.path().display();
-    let script = format!("set -m; (trap '' HUP; while [ -e '{there}' ] && echo out; do :; done) & sleep 30");
+    let prints = format!("i=0; while [ -d '{there}' ] && [ $i -lt 3000 ]; do echo out; sleep 0.02; i=$((i+1)); done");
+    let script = format!("set -m; (trap '' HUP; {prints}) & echo $! > '{there}/job'; sleep 30");
     let Some(pane) = client.run(&script) else { return };
     client.show(&[pane], SIZE);
     client.picture_until(pane, "its output", |p| p.has("out"));
-    let screen = daemon.with_hub(|hub, _| hub.pane(pane).expect("the pane").screen().clone());
+    let job = || {
+        std::fs::read_to_string(dir.path().join("job"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    wait_until("its pid", || job().is_some());
+    let emulator = daemon.with_hub(|hub, _| Arc::downgrade(&hub.pane(pane).expect("the pane").emu_for_test()));
     client.ask(Request::Close { pane }).unwrap();
     let endings = daemon.with_hub(|hub, _| hub.endings().clone());
     assert_eq!(endings.wait(SOON), 0, "the program of the pane is gone");
-    let turns = daemon.settled_turns(0);
-    let pushed = || screen.read(Emulator::pushed).expect("a screen that is not broken");
-    let before = pushed();
-    wait_until("it to print on", || pushed() > before + 100);
-    assert_eq!(served(&daemon, 0).turns(), turns);
+    wait_until("its screen to go", || emulator.upgrade().is_none());
+    daemon.settled_turns(0);
+    assert!(testing::is_there(job().unwrap()), "the job goes on");
 }
 
 #[test]

@@ -14,7 +14,7 @@ use stalldeck::proto::{
 };
 use stalldeck::runtime::{self, Connected, Place, StartLimits, autostart};
 use stalldeck::transport::Conn;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -798,6 +798,89 @@ fn closing_a_pane_ends_its_grandchildren() {
     wait_for("the daemon to reap its program", || {
         children(&daemon).is_none_or(|left| left.is_empty())
     });
+}
+
+/// How many threads of `daemon` are there for panes, and how often it has a terminal open. `None` where the
+/// system has no `/proc`.
+fn kept_for_panes(daemon: &Daemon) -> Option<(usize, usize)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let listed = |what: &str| {
+        let dir = std::fs::read_dir(format!("/proc/{}/{what}", daemon.pid())).ok()?;
+        Some(dir.map(|entry| entry.unwrap().path()))
+    };
+    // Either may be gone by the time it is looked at.
+    let of_a_pane = |task: &PathBuf| std::fs::read_to_string(task.join("comm")).is_ok_and(|n| n.starts_with("pane-"));
+    let terminal = |fd: &PathBuf| std::fs::read_link(fd).is_ok_and(|to| to.ends_with("ptmx"));
+    let (threads, files) = (listed("task")?.filter(of_a_pane), listed("fd")?.filter(terminal));
+    Some((threads.count(), files.count()))
+}
+
+/// What the pane that is left has: a thread each to read, to parse and to write, and the terminal once for
+/// itself, once to read and once to write.
+const FOR_ONE: (usize, usize) = (3, 3);
+
+/// What nobody reads fills a terminal, and the rest waits. A daemon goes on for weeks: nothing of it may stay
+/// there when the pane is closed, whoever ended first.
+#[test]
+fn a_closed_pane_whose_input_waits_leaves_nothing_in_the_daemon() {
+    let scene = Scene::new("d-unread");
+    let daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    client.open(&[]);
+    if kept_for_panes(&daemon).is_none() {
+        return;
+    }
+    let (dir, go) = (scene.path(""), scene.path("go"));
+    let ends = format!(
+        "i=0; while [ -d '{}' ] && ! [ -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+        dir.display(),
+        go.display()
+    );
+    let mut panes = Vec::new();
+    for then in ["exec sleep 300", "exec sleep 300", &ends] {
+        let pane = run(&mut client, &format!("stty raw -echo; echo ready; {then}")).unwrap();
+        client.show(pane.id);
+        client.picture_until(pane.id, "the start", |rows| rows[0] == "ready");
+        let text = "x".repeat(100_000);
+        client.send(&ClientMsg::Paste { pane: pane.id, text });
+        panes.push(pane.id);
+    }
+    // The last one ends by itself, with its input still waiting.
+    std::fs::write(go, "").unwrap();
+    while !client.panes.iter().any(|p| p.exited) {
+        client.recv().expect("the exit");
+    }
+    for pane in panes {
+        client.ask(Request::Close { pane }).unwrap();
+    }
+    wait_for("the threads and the terminals of the panes to go", || {
+        kept_for_panes(&daemon) == Some(FOR_ONE)
+    });
+}
+
+/// It holds the terminal of its pane open without a word.
+#[test]
+fn a_silent_job_that_outlives_its_pane_keeps_nothing_in_the_daemon() {
+    let scene = Scene::new("d-silent-job");
+    let daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    client.open(&[]);
+    if kept_for_panes(&daemon).is_none() {
+        return;
+    }
+    let file = scene.path("job");
+    // It has left the pane's session by the time it says who it is.
+    let job = format!("echo $$ > \"{}\"; exec sleep 300", file.display());
+    let line = format!("setsid sh -c '{job}' & exec sleep 300");
+    let pane = run(&mut client, &line).unwrap();
+    let job = Left::new(pid_in(&scene, "job"));
+    client.ask(Request::Close { pane: pane.id }).unwrap();
+    wait_for("the threads and the terminal of the pane to go", || {
+        kept_for_panes(&daemon) == Some(FOR_ONE)
+    });
+    assert!(runs(job.pid), "it is not the daemon's to end");
 }
 
 #[test]

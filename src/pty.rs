@@ -179,6 +179,16 @@ struct Sizing {
     pty: Mutex<(Box<dyn MasterPty + Send>, (u16, u16))>,
 }
 
+/// Closes the terminal of a pane that is gone, when it is dropped. The threads that read and write there have
+/// it open too, and would wait on it for as long as anything the program has started has the other end.
+struct Close(Arc<Sizing>);
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        platform::let_go_of_pty(&*lock(&self.0.pty).0);
+    }
+}
+
 /// A size a pane was asked to take and may not have yet. Asking takes no time; to carry it out takes
 /// the emulator, which the reader thread can hold for long while a program floods its screen. So it
 /// is a step of its own, for a thread that does not hold the lock the pane is behind.
@@ -362,7 +372,7 @@ impl Pane {
         // to read, which could be never: it must not be the UI thread that waits.
         // The queue is not bounded, since the person typing or pasting is its only source.
         // If the program dies while a write is waiting, Linux does not wake that write, so
-        // the thread stays parked (no lock, no CPU) until the deck exits.
+        // the thread stays parked (no lock, no CPU) until the pane is closed.
         std::thread::Builder::new()
             .name(format!("pane-{id}-input"))
             .spawn(move || {
@@ -538,10 +548,12 @@ impl Drop for Pane {
         if let Some(on_drop) = self.on_drop.take() {
             on_drop();
         }
-        // What the program leaves running can hold the pty open and print on. The reader thread goes on
-        // with it, and is not to wake anybody for each piece.
+        // What the program prints while it cleans up is still read, or it would wait for that. Nobody is to be
+        // woken for each piece.
         self.changes.over.store(true, Ordering::Release);
         lock(&self.changes.watchers).clear();
+        // What it leaves running can have the terminal open for days, and that ends with the pane.
+        self.program.hold(Box::new(Close(self.sizing.clone())));
         let how = match self.closing.take() {
             Some(held) => {
                 self.program.hold(held);
@@ -553,9 +565,10 @@ impl Drop for Pane {
     }
 }
 
-/// The reader thread: reads until the program's side of the pty closes, asks for the exit code, then marks
-/// the pane exited. A panic while reading or parsing ends only this pane, which then shows as exited
-/// like any other, instead of staying "running" with a screen that no longer changes.
+/// The reader thread: reads until the program's side of the pty closes, or the pane and its program are both
+/// gone, asks for the exit code, then marks the pane exited. A panic while reading or parsing ends only this
+/// pane, which then shows as exited like any other, instead of staying "running" with a screen that no longer
+/// changes.
 fn reader_thread(
     reader: Box<dyn Read + Send>,
     screen: &Screen,
@@ -564,7 +577,10 @@ fn reader_thread(
     exited: &AtomicBool,
     changes: &Changes,
 ) {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| read_output(reader, screen, input, changes)));
+    let is_over = || changes.over.load(Ordering::Acquire) && program.is_gone();
+    let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        read_output(reader, screen, input, changes, is_over)
+    }));
     // A program that ended inside a synchronized update leaves its last screen. After a panic
     // the emulator may be half-updated (its lock is poisoned then), so it is left alone.
     if read.is_ok() {
@@ -587,13 +603,19 @@ fn reader_thread(
 /// on a terminal that draws slowly.
 const CHUNKS_IN_FLIGHT: usize = 8;
 
-/// The reader loop, until the program's side of the pty closes. One thread only reads, since a
+/// The reader loop, until the program's side of the pty closes or `is_over`. One thread only reads, since a
 /// read may block for ever and not every system can wait on a pty with a timeout (a ConPTY pipe
 /// cannot be polled); this thread waits on what it sends, with the synchronized-update deadline
 /// as the timeout, then parses. It never writes to the pty: replies to the program's queries go
 /// through the writer's queue, because a write waits once the program stops reading, and the
 /// program's output must keep being drained.
-fn read_output(mut reader: Box<dyn Read + Send>, screen: &Screen, input: &Sender<Vec<u8>>, changes: &Changes) {
+fn read_output(
+    mut reader: Box<dyn Read + Send>,
+    screen: &Screen,
+    input: &Sender<Vec<u8>>,
+    changes: &Changes,
+    is_over: impl Fn() -> bool,
+) {
     let (chunks, output) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
     // The read thread ends at the end of the output, on a read error, or once this loop is
     // gone and a send fails. If it panics its sender drops, and the loop ends as at the end.
@@ -629,6 +651,9 @@ fn read_output(mut reader: Box<dyn Read + Send>, screen: &Screen, input: &Sender
             Some(d) => output.recv_timeout(d.saturating_duration_since(Instant::now())),
             None => output.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
+        if is_over() {
+            return;
+        }
         let replies = match next {
             Ok(chunk) => {
                 // Somebody else may want it, and would hardly get it while the program goes on.
@@ -736,7 +761,7 @@ mod tests {
         let (done, ended) = mpsc::channel();
         let s = screen.clone();
         std::thread::spawn(move || {
-            read_output(Box::new(reader), &s, &input, &Changes::new(1, Arc::default()));
+            read_output(Box::new(reader), &s, &input, &Changes::new(1, Arc::default()), || false);
             let _ = done.send(());
         });
         feed(&mut writer, &screen);
@@ -776,6 +801,27 @@ mod tests {
         let (screen, queued) = read_pipe(|w, _| w.write_all(b"bye").unwrap()).expect("the reader ended");
         assert_eq!(line(&screen, 0), "bye");
         assert!(queued.is_empty());
+    }
+
+    /// Though somebody prints on, who then waits for nobody.
+    #[test]
+    fn the_reader_stops_at_what_comes_when_it_is_over() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let screen = Screen::new(Emulator::new(5, 20, 10));
+        let over = Arc::new(AtomicBool::new(false));
+        let (s, is_over) = (screen.clone(), over.clone());
+        let ended = testing::in_thread(move || {
+            let (input, changes) = (mpsc::channel().0, Changes::new(1, Arc::default()));
+            read_output(Box::new(reader), &s, &input, &changes, || {
+                is_over.load(Ordering::Acquire)
+            });
+        });
+        writer.write_all(b"a").unwrap();
+        wait_until("the first output", || line(&screen, 0) == "a");
+        over.store(true, Ordering::Release);
+        writer.write_all(b"b").unwrap();
+        ended.recv_timeout(Duration::from_secs(5)).expect("the reader ended");
+        assert_eq!(line(&screen, 0), "a");
     }
 
     #[test]
@@ -947,8 +993,8 @@ mod tests {
     }
 
     #[test]
-    fn what_is_left_of_a_dropped_pane_wakes_nobody() {
-        // In a group of its own it is not ended with the pane, and it keeps the terminal open.
+    fn what_a_closed_pane_leaves_running_wakes_nobody_and_loses_the_terminal() {
+        // In a group of its own it is not ended with the pane, and it has the terminal open.
         let dir = TempDir::new("left-running");
         let (stop, pid_file) = (dir.path().join("stop"), dir.path().join("pid"));
         // A killed test's terminals hang nothing up in that group, and leave the folder: the loop ends by itself.
@@ -957,7 +1003,11 @@ mod tests {
             dir.path().display(),
             stop.display()
         );
-        let script = format!("set -m; {{ {prints}; }} & echo $! > '{}'; wait", pid_file.display());
+        // The pane's own program takes all the time it is given to end.
+        let script = format!(
+            "trap '' HUP; set -m; {{ {prints}; }} & echo $! > '{}'; wait",
+            pid_file.display()
+        );
         let Some((mut pane, wake)) = run(&script, None) else {
             return;
         };
@@ -988,10 +1038,15 @@ mod tests {
         }
         let _stop = Stop { file: stop, pid };
         let (screen, pushed) = (pane.screen().clone(), |screen: &Screen| screen.read(Emulator::pushed));
+        let (program, emulator) = (pane.program.clone(), Arc::downgrade(&pane.emu_for_test()));
+        pane.closing = Some(Box::new(()));
         drop(pane);
         let (woken, before) = (wake.count(), pushed(&screen));
         wait_until("more output", || pushed(&screen) > before);
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(!program.is_gone(), "what it prints while it ends is read");
+        drop(screen);
+        wait_until("the screen to go", || emulator.upgrade().is_none());
+        assert!(testing::is_there(pid), "not with the job, which goes on");
         // One may have been on its way.
         assert!(wake.count() <= woken + 1, "{} times", wake.count() - woken);
     }

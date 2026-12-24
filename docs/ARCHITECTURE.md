@@ -218,6 +218,12 @@ own, a `nohup`'d or `disown`ed one, a `setsid`, a server that went into the back
 whatever the shell passes on when it is hung up, and lives on otherwise, as when a terminal is
 closed. Nothing lists it, also when it was the daemon that died.
 
+**The terminal closes with the pane**, once its program has been reaped, whoever else has it open: what
+such a job prints after that fails. Until then the output is read, so a program that prints while it cleans
+up does not wait. A read and a write that wait on a PTY are not woken by its other end being closed here, so
+`platform::let_go_of_pty` wakes them; without it the pane's threads, its descriptors and its emulator would
+stay in the daemon as long as the job.
+
 ### A daemon that dies
 
 Its PTY masters close and the programs get `SIGHUP`. While it runs, the daemon keeps on disk
@@ -277,7 +283,7 @@ removed and cut to 256 characters.
 **Input.** The writer thread exists because a PTY holds only a few kilobytes of input: past
 that, `write(2)` waits until the program reads. A write on a thread that serves a client would
 stop that client, and a reply from the parser thread would stop the pane's output from being
-drained. A writer that waits on a program that died stays parked until the daemon exits; it
+drained. A writer that waits on a program that died stays parked until the pane is closed; it
 holds no lock and uses no CPU.
 
 **Resize.** A client's `View` can change a pane's size (see Several clients). The resize, of the

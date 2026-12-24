@@ -529,6 +529,46 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// Has whoever waits in a read or a write on `master` come back, once the pane of that terminal is gone: the
+/// system wakes neither as long as some program has the other end open, nor a write when the last one has
+/// ended. From here on what would wait is an error, on every handle of this end. It waits for nothing itself.
+/// Should the system not let it have the other end, they go on waiting as they did.
+pub fn let_go_of_pty(master: &dyn portable_pty::MasterPty) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (Some(fd), Some(name)) = (master.as_raw_fd(), master.tty_name()) else {
+        return;
+    };
+    // SAFETY: both calls take a descriptor, which `master` keeps open meanwhile, and numbers.
+    let set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags != -1 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1
+    };
+    if !set {
+        return;
+    }
+    let other_end = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // The daemon leads a session without a terminal, and is not to get this one for it.
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(name);
+    let Ok(mut other_end) = other_end else {
+        return;
+    };
+    let fd = other_end.as_raw_fd();
+    // SAFETY: the calls take a descriptor, which `other_end` keeps open meanwhile, and numbers.
+    unsafe {
+        // Throwing away what nobody has read is what wakes the write.
+        libc::tcflush(fd, libc::TCIFLUSH);
+        // After a Ctrl-S nothing gets through. It goes on only for who has stopped it, so that comes first.
+        libc::tcflow(fd, libc::TCOOFF);
+        libc::tcflow(fd, libc::TCOON);
+    }
+    // Something to read is what wakes the read.
+    let _ = other_end.write(&[0]);
+}
+
 /// Has a program that helps out behind the scenes open no window. Here none does.
 pub fn quiet(_command: &mut Command) {}
 
@@ -765,6 +805,49 @@ mod tests {
     use interprocess::local_socket::traits::{Listener as _, Stream as _};
     use std::io::{Read, Write};
     use std::time::Instant;
+
+    /// Also when its program, which has the other end open all the time, was stopped with a Ctrl-S.
+    #[test]
+    fn who_waits_on_a_pty_comes_back_when_it_is_let_go_of() {
+        use portable_pty::{PtySize, native_pty_system};
+        for stopped in [false, true] {
+            let pty = native_pty_system().openpty(PtySize::default()).unwrap();
+            let name = pty.master.tty_name().unwrap();
+            let options = std::fs::OpenOptions::new().read(true).write(true).open(name);
+            let other_end = options.unwrap();
+            // SAFETY: a zeroed `termios` is a valid one, and the calls write only into it.
+            unsafe {
+                let mut raw: libc::termios = std::mem::zeroed();
+                libc::tcgetattr(other_end.as_raw_fd(), &mut raw);
+                libc::cfmakeraw(&mut raw);
+                raw.c_iflag |= libc::IXON;
+                assert_eq!(libc::tcsetattr(other_end.as_raw_fd(), libc::TCSANOW, &raw), 0);
+            }
+            let (mut reader, mut writer) = (
+                pty.master.try_clone_reader().unwrap(),
+                pty.master.take_writer().unwrap(),
+            );
+            if stopped {
+                writer.write_all(b"\x13").unwrap();
+            }
+            let read = in_thread(move || while matches!(reader.read(&mut [0; 64]), Ok(1..)) {});
+            let written = in_thread(move || {
+                let failed = writer.write_all(&[b'x'; 1 << 20]).unwrap_err().kind();
+                drop(writer);
+                failed
+            });
+            let moment = Duration::from_millis(100);
+            assert!(read.recv_timeout(moment).is_err() && written.recv_timeout(moment).is_err());
+            let_go_of_pty(&*pty.master);
+            let soon = Duration::from_secs(10);
+            assert_eq!(read.recv_timeout(soon), Ok(()), "stopped: {stopped}");
+            assert_eq!(
+                written.recv_timeout(soon),
+                Ok(io::ErrorKind::WouldBlock),
+                "stopped: {stopped}"
+            );
+        }
+    }
 
     #[test]
     fn create_private_file_is_0600() {

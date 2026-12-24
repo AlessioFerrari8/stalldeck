@@ -121,7 +121,9 @@ nothing lists them.** What is ended is the pane's program and its process group.
 bash 5.2 in a shell pane, both for `Ctrl-] x` and for `kill-server`: a plain `sleep &` ended,
 one started with `nohup` or followed by `disown` went on. A closed tmux 3.5a pane left the
 same two. One started with `setsid` also outlived `kill-server`, and a `nohup`'d one a
-`kill -9` of the daemon.
+`kill -9` of the daemon. The terminal closes with the pane: what such a job prints after that fails,
+as in any closed terminal, and a program that does not expect it may end; start it with `nohup` or
+send its output to a file.
 
 Logging out has not been tried. A system set to end your processes at logout ends the daemon
 with them.
