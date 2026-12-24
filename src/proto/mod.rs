@@ -30,7 +30,8 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    Depth, HandshakeAnswer, Hello, PROTO_MAJOR, PROTO_MINOR, TermCaps, WHEEL_MINOR, check_hello, decode_hello_prefix,
+    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, PROTO_MAJOR, PROTO_MINOR, TermCaps, WHEEL_MINOR, check_hello,
+    decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -241,6 +242,15 @@ pub enum DaemonMsg {
 /// The variant of [`DaemonMsg::Frame`] in a body.
 const FRAME: u32 = 1;
 
+/// The variant of [`DaemonMsg::Limits`] in a body.
+const LIMITS: u32 = 7;
+
+/// Whether a body which does not decode was the limits: a later daemon can name an agent or a window that
+/// is not known here, and no figure is better than no deck.
+pub fn is_limits(body: &[u8]) -> bool {
+    decode(body).is_ok_and(|variant: u32| variant == LIMITS)
+}
+
 /// The pane that a body which does not decode was a picture of, or `None` when it was another message.
 /// A picture can be asked for again ([`ClientMsg::Resync`]), while nothing makes up for the others.
 pub fn frame_pane(body: &[u8]) -> Option<PaneId> {
@@ -418,6 +428,21 @@ pub struct LimitsView {
     pub agents: Vec<AgentLimitsView>,
 }
 
+impl LimitsView {
+    /// The view for a client of protocol 2.`minor`, without what was added since: one variant that it
+    /// cannot read would end its connection.
+    pub fn for_minor(&self, minor: u16) -> LimitsView {
+        let known = self.agents.iter().filter(|a| a.agent.since() <= minor);
+        let agents = known.map(|a| AgentLimitsView {
+            agent: a.agent,
+            windows: a.windows.iter().filter(|(w, _)| w.since() <= minor).copied().collect(),
+        });
+        LimitsView {
+            agents: agents.collect(),
+        }
+    }
+}
+
 /// One agent's row of the dock. A window with no figure is not listed, so one that an agent
 /// adds later is a new [`WireWindow`] and not a new message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -499,6 +524,18 @@ pub enum WireAgent {
     Claude,
     Codex,
     Gemini,
+    Agy,
+    Opencode,
+}
+
+impl WireAgent {
+    /// The minor that added it.
+    fn since(self) -> u16 {
+        match self {
+            WireAgent::Claude | WireAgent::Codex | WireAgent::Gemini => 0,
+            WireAgent::Agy | WireAgent::Opencode => LIMITS_MINOR,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +560,17 @@ pub enum WireWindow {
     FiveHour,
     Weekly,
     Quota,
+    Daily,
+}
+
+impl WireWindow {
+    /// The minor that added it.
+    fn since(self) -> u16 {
+        match self {
+            WireWindow::FiveHour | WireWindow::Weekly | WireWindow::Quota => 0,
+            WireWindow::Daily => LIMITS_MINOR,
+        }
+    }
 }
 
 /// Where a figure came from.
@@ -671,6 +719,105 @@ pub(crate) mod tests {
                 },
             ],
         }
+    }
+
+    /// The limits as protocol 2.1 has them, for what a client of that version makes of a newer daemon's
+    /// message. Frozen: these are not to follow the types above.
+    pub mod of_2_1 {
+        use super::super::ShownView;
+        use serde::Deserialize;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+        pub enum Agent {
+            Claude,
+            Codex,
+            Gemini,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+        pub enum Window {
+            FiveHour,
+            Weekly,
+            Quota,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct AgentLimits {
+            pub agent: Agent,
+            pub windows: Vec<(Window, ShownView)>,
+        }
+
+        /// The body of a `DaemonMsg::Limits`: the variant's number, then the view.
+        #[derive(Debug, Deserialize)]
+        pub struct Limits {
+            pub variant: u32,
+            pub agents: Vec<AgentLimits>,
+        }
+    }
+
+    /// Every agent with every window.
+    fn all_limits() -> LimitsView {
+        let shown = ShownView {
+            used_pct: 12.0,
+            resets_at: None,
+            source: WireSource::Screen,
+            observed_at: at(1),
+        };
+        let windows = [
+            WireWindow::FiveHour,
+            WireWindow::Daily,
+            WireWindow::Weekly,
+            WireWindow::Quota,
+        ];
+        let agents = [
+            WireAgent::Claude,
+            WireAgent::Agy,
+            WireAgent::Codex,
+            WireAgent::Gemini,
+            WireAgent::Opencode,
+        ];
+        LimitsView {
+            agents: agents
+                .into_iter()
+                .map(|agent| AgentLimitsView {
+                    agent,
+                    windows: windows.map(|window| (window, shown)).to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_client_of_2_1_is_sent_only_what_it_can_read() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &DaemonMsg::Limits(all_limits().for_minor(1))).unwrap();
+        let body = read_frame(&wire[..], FRAME_MAX).unwrap();
+        let read: of_2_1::Limits = decode(&body).unwrap();
+        assert_eq!(read.variant, 7);
+        let agents: Vec<_> = read.agents.iter().map(|a| a.agent).collect();
+        use of_2_1::{Agent, Window};
+        assert_eq!(agents, [Agent::Claude, Agent::Codex, Agent::Gemini]);
+        for agent in &read.agents {
+            let windows: Vec<_> = agent.windows.iter().map(|(w, _)| *w).collect();
+            assert_eq!(windows, [Window::FiveHour, Window::Weekly, Window::Quota]);
+        }
+        // Whoever knows them gets them all, a newer one too.
+        assert_eq!(all_limits().for_minor(LIMITS_MINOR), all_limits());
+        assert_eq!(all_limits().for_minor(LIMITS_MINOR + 1), all_limits());
+    }
+
+    #[test]
+    fn limits_that_cannot_be_read_are_known_for_what_they_are() {
+        for msg in daemon_messages() {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &msg).unwrap();
+            let body = read_frame(&wire[..], FRAME_MAX).unwrap();
+            assert_eq!(is_limits(&body), matches!(msg, DaemonMsg::Limits(_)), "{msg:?}");
+        }
+        // An agent of a later version: the message does not decode, and still says what it is.
+        assert!(decode::<DaemonMsg>(&[7, 1, 99, 0]).is_err());
+        assert!(is_limits(&[7, 1, 99, 0]));
+        assert!(!is_limits(&[]));
     }
 
     fn view() -> UiState {

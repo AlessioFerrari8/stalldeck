@@ -24,9 +24,9 @@ use crate::kept::{COMMAND_MAX, Kept, Known};
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
-use crate::limits::{LimitsView, Reading, Window, banner};
+use crate::limits::{LimitAgent, LimitsView, Reading, Window, banner};
 use crate::model::project_name;
-use crate::model::{self as fmt, Agent, PaneState, Session};
+use crate::model::{self as fmt, PaneState, Session};
 use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_placeholder_id, is_session_id};
 use crate::screen::Screen;
@@ -303,7 +303,7 @@ impl Launch {
 /// The screen of an agent's pane that is due to be read for limit messages (spec §6.5.7).
 pub struct Scan {
     pane: u64,
-    agent: Agent,
+    agent: LimitAgent,
     /// The pane's revision, from before the screen is read.
     rev: u64,
     screen: Screen,
@@ -312,7 +312,7 @@ pub struct Scan {
 /// What a [`Scan`] found, for [`Hub::end_scans`].
 pub struct Scanned {
     pane: u64,
-    agent: Agent,
+    agent: LimitAgent,
     rev: u64,
     readings: Vec<Reading>,
 }
@@ -391,7 +391,7 @@ pub struct Hub {
     scans: HashMap<u64, (u64, Instant)>,
     /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
     /// the reset passes, at most `SEEN_CAP`: a message still on screen read again later.
-    seen: HashMap<u64, Vec<(Agent, Window, DateTime<Utc>)>>,
+    seen: HashMap<u64, Vec<(LimitAgent, Window, DateTime<Utc>)>>,
     /// The panes whose ring was an alert less than `RING_EVERY` ago, and when.
     rung: HashMap<u64, Instant>,
     /// How many times a pane's text was scanned.
@@ -1008,7 +1008,7 @@ impl Hub {
         self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let scan = |pane: &Pane| {
-            let agent = pane.kind.agent().filter(|_| !pane.exited())?;
+            let agent = LimitAgent::of(pane.kind).filter(|_| !pane.exited())?;
             let rev = pane.rev();
             let waits = |&(last, at): &(u64, Instant)| last == rev || now.saturating_duration_since(at) < SCAN_EVERY;
             if self.scans.get(&pane.id).is_some_and(waits) {
@@ -1066,7 +1066,7 @@ impl Hub {
     /// changed too soon after its last scan, or was busy when its turn came. `now` means at once, and
     /// `None` not before some screen changes.
     pub fn scan_due(&self, now: Instant) -> Option<Instant> {
-        let scanned = |p: &&Pane| p.kind.agent().is_some() && !p.exited();
+        let scanned = |p: &&Pane| LimitAgent::of(p.kind).is_some() && !p.exited();
         let due = |p: &Pane| match self.scans.get(&p.id) {
             Some(&(rev, _)) if rev == p.rev() => None,
             Some(&(_, at)) => Some(at + SCAN_EVERY),
@@ -1103,9 +1103,9 @@ impl Hub {
     }
 
     /// The dock's figures at `now`: the last poll's readings merged with the screen's, for each
-    /// agent kind that has a pane open, in the order Claude, Codex, Gemini.
+    /// agent kind that has a pane open, in the order of [`LimitAgent`].
     pub fn limits_view(&self, now: DateTime<Utc>) -> LimitsView {
-        let mut present: Vec<Agent> = self.panes.iter().filter_map(|p| p.kind.agent()).collect();
+        let mut present: Vec<LimitAgent> = self.panes.iter().filter_map(|p| LimitAgent::of(p.kind)).collect();
         present.sort();
         present.dedup();
         let polled = self.update.as_ref().map_or(&[][..], |u| u.limits.as_slice());
@@ -1261,7 +1261,7 @@ pub fn existing_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// the same words now give the same clock time one or more days later. A false hit is worse
 /// than a missed one, so a reset whole days after one this pane already gave, for the same agent
 /// and window (within the 2 minutes messages are rounded to), is that old message.
-fn stale_repeat(seen: &[(Agent, Window, DateTime<Utc>)], reading: &Reading, reset: DateTime<Utc>) -> bool {
+fn stale_repeat(seen: &[(LimitAgent, Window, DateTime<Utc>)], reading: &Reading, reset: DateTime<Utc>) -> bool {
     let slack = chrono::TimeDelta::minutes(2);
     seen.iter()
         .filter(|&&(agent, window, _)| agent == reading.agent && window == reading.window)
@@ -2986,7 +2986,7 @@ mod tests {
     const GEMINI_HIT: &str = "printf 'Usage limit reached for all Pro models.\\nAccess resets at 3:42 PM PST.\\n'";
 
     fn reading(
-        agent: Agent,
+        agent: LimitAgent,
         window: Window,
         pct: f64,
         resets: DateTime<Utc>,
@@ -3048,7 +3048,13 @@ mod tests {
         assert!(h.take_events().contains(&HubEvent::Bell));
         h.hear_rings(Instant::now());
         assert_eq!(h.log.len(), 1, "once");
-        assert!(h.limits_view(Utc::now()).agents.is_empty(), "no row in the dock");
+        let dock = h.limits_view(Utc::now()).agents;
+        assert_eq!(dock.len(), 1, "a row in the dock");
+        assert_eq!(
+            (dock[0].agent, dock[0].quota),
+            (LimitAgent::Agy, None),
+            "with nothing known"
+        );
         stop(&mut h);
     }
 
@@ -3256,7 +3262,7 @@ mod tests {
         let r = h.screen[0];
         assert_eq!(
             (r.agent, r.window, r.source),
-            (Agent::Gemini, Window::Quota, Source::Screen)
+            (LimitAgent::Gemini, Window::Quota, Source::Screen)
         );
         assert_eq!(r.used_pct, 100.0);
         assert_eq!(r.resets_at, Some(at("2026-12-10T14:42:00Z")));
@@ -3296,7 +3302,7 @@ mod tests {
             let seen = now + chrono::TimeDelta::minutes(n);
             let resets = now + chrono::TimeDelta::hours(1 + n);
             h.keep_screen(reading(
-                Agent::Gemini,
+                LimitAgent::Gemini,
                 Window::Quota,
                 100.0,
                 resets,
@@ -3305,7 +3311,7 @@ mod tests {
             ));
         }
         let codex = reading(
-            Agent::Codex,
+            LimitAgent::Codex,
             Window::Quota,
             100.0,
             now + chrono::TimeDelta::hours(2),
@@ -3313,7 +3319,7 @@ mod tests {
             now,
         );
         h.keep_screen(codex);
-        let gemini: Vec<&Reading> = h.screen.iter().filter(|r| r.agent == Agent::Gemini).collect();
+        let gemini: Vec<&Reading> = h.screen.iter().filter(|r| r.agent == LimitAgent::Gemini).collect();
         assert_eq!(gemini.len(), 8);
         assert!(
             gemini
@@ -3329,7 +3335,7 @@ mod tests {
         let mut h = hub();
         let now = at("2026-12-10T10:00:00Z");
         let gone = reading(
-            Agent::Gemini,
+            LimitAgent::Gemini,
             Window::Quota,
             100.0,
             now,
@@ -3337,7 +3343,7 @@ mod tests {
             now - chrono::TimeDelta::hours(1),
         );
         let live = reading(
-            Agent::Codex,
+            LimitAgent::Codex,
             Window::Quota,
             100.0,
             now + chrono::TimeDelta::minutes(1),
@@ -3363,7 +3369,7 @@ mod tests {
         let five = now + chrono::TimeDelta::hours(1);
         let mut update = empty_update(vec![]);
         update.limits = vec![reading(
-            Agent::Claude,
+            LimitAgent::Claude,
             Window::FiveHour,
             95.0,
             five,
@@ -3372,7 +3378,7 @@ mod tests {
         )];
         h.absorb(update);
         h.keep_screen(reading(
-            Agent::Claude,
+            LimitAgent::Claude,
             Window::FiveHour,
             100.0,
             five,
@@ -3380,12 +3386,19 @@ mod tests {
             now,
         ));
         let quota = now + chrono::TimeDelta::hours(2);
-        h.keep_screen(reading(Agent::Gemini, Window::Quota, 100.0, quota, Source::Screen, now));
+        h.keep_screen(reading(
+            LimitAgent::Gemini,
+            Window::Quota,
+            100.0,
+            quota,
+            Source::Screen,
+            now,
+        ));
         let view = h.limits_view(now);
-        let agents: Vec<Agent> = view.agents.iter().map(|a| a.agent).collect();
+        let agents: Vec<LimitAgent> = view.agents.iter().map(|a| a.agent).collect();
         assert_eq!(
             agents,
-            [Agent::Claude, Agent::Gemini],
+            [LimitAgent::Claude, LimitAgent::Gemini],
             "the kinds open, in the dock's order"
         );
         let claude = view.agents[0].five_hour.expect("the tap's figure");

@@ -2,7 +2,7 @@
 
 use super::client::Client;
 use crate::hub::{Hub, HubEvent, View};
-use crate::proto::{DaemonMsg, DaemonOpts, LogEntryView, PaneId, PaneMeta, StatsView, UiState};
+use crate::proto::{DaemonMsg, DaemonOpts, LIMITS_MINOR, LogEntryView, PaneId, PaneMeta, StatsView, UiState};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -33,6 +33,8 @@ pub struct Audience {
 
 struct Member {
     client: Arc<Client>,
+    /// The minor of the protocol it speaks: what was added after that one is not sent to it.
+    minor: u16,
     /// What it last reported of its own.
     ui: Option<UiState>,
 }
@@ -61,7 +63,7 @@ impl Audience {
     }
 
     /// Takes `client` in, with its first messages already queued.
-    pub fn join(&mut self, hub: &mut Hub, client: &Arc<Client>, opts: &DaemonOpts) {
+    pub fn join(&mut self, hub: &mut Hub, client: &Arc<Client>, minor: u16, opts: &DaemonOpts) {
         // What a thread that panicked had left to tell is in the log by now, and no news to this one.
         self.tell(hub);
         self.count_history(hub);
@@ -74,10 +76,11 @@ impl Audience {
         let first = [Arc::new(DaemonMsg::Options(opts.clone())), Arc::new(attached)];
         let states = [Some(&self.panes), self.stats.as_ref(), Some(&self.limits)];
         for msg in first.into_iter().chain(states.into_iter().flatten().cloned()) {
-            client.send(msg);
+            client.send(fitted(&msg, minor));
         }
         self.members.push(Member {
             client: client.clone(),
+            minor,
             ui: None,
         });
         self.attached.insert(client.id);
@@ -173,7 +176,7 @@ impl Audience {
 
     /// Queues `msg` for every client. One that is gone, or too slow, is not a member any more.
     pub fn send(&mut self, msg: &Arc<DaemonMsg>) {
-        self.members.retain(|m| m.client.send(msg.clone()));
+        self.members.retain(|m| m.client.send(fitted(msg, m.minor)));
     }
 
     /// Has the sender of `client` look at its panes.
@@ -232,6 +235,14 @@ impl Audience {
                 ui.focus = there.or(now.last()).map(|p| p.id);
             }
         }
+    }
+}
+
+/// `msg` as a client of protocol 2.`minor` can read it.
+fn fitted(msg: &Arc<DaemonMsg>, minor: u16) -> Arc<DaemonMsg> {
+    match &**msg {
+        DaemonMsg::Limits(view) if minor < LIMITS_MINOR => Arc::new(DaemonMsg::Limits(view.for_minor(minor))),
+        _ => msg.clone(),
     }
 }
 

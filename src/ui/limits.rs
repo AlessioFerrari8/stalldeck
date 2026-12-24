@@ -3,8 +3,7 @@
 
 use super::spans_width;
 use super::theme::{Theme, fill_in};
-use crate::limits::{AgentLimits, LimitsView, Shown, age_label, reset_label};
-use crate::model::Agent;
+use crate::limits::{AgentLimits, LimitAgent, LimitsView, Shown, age_label, reset_label};
 use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -158,11 +157,13 @@ impl Ctx<'_> {
 }
 
 /// An agent's name where there is one line for all.
-fn short_name(agent: Agent) -> &'static str {
+fn short_name(agent: LimitAgent) -> &'static str {
     match agent {
-        Agent::Claude => "cl",
-        Agent::Codex => "cx",
-        Agent::Gemini => "ge",
+        LimitAgent::Claude => "cl",
+        LimitAgent::Codex => "cx",
+        LimitAgent::Gemini => "ge",
+        LimitAgent::Agy => "ag",
+        LimitAgent::Opencode => "oc",
     }
 }
 
@@ -172,13 +173,13 @@ fn most_used(a: &AgentLimits) -> Option<(&'static str, Shown)> {
     if let Some(quota) = a.quota {
         return Some(("", quota));
     }
-    let five_hour = a.five_hour.map(|s| ("5h", s));
-    let weekly = a.weekly.map(|s| ("wk", s));
-    match (five_hour, weekly) {
-        (Some(h), Some(w)) if w.1.used_pct > h.1.used_pct => Some(w),
-        (Some(h), _) => Some(h),
-        (None, w) => w,
-    }
+    let windows = [("5h", a.five_hour), ("wk", a.weekly), ("day", a.daily)];
+    let known = windows
+        .into_iter()
+        .rev()
+        .filter_map(|(label, shown)| Some((label, shown?)));
+    // `max_by` keeps the last of equals, and the first is wanted.
+    known.max_by(|a, b| a.1.used_pct.total_cmp(&b.1.used_pct))
 }
 
 #[cfg(test)]
@@ -210,12 +211,13 @@ mod tests {
         })
     }
 
-    fn agent(agent: Agent, five_hour: Option<Shown>, weekly: Option<Shown>, quota: Option<Shown>) -> AgentLimits {
+    fn agent(agent: LimitAgent, five_hour: Option<Shown>, weekly: Option<Shown>, quota: Option<Shown>) -> AgentLimits {
         AgentLimits {
             agent,
             five_hour,
             weekly,
             quota,
+            daily: None,
         }
     }
 
@@ -223,7 +225,12 @@ mod tests {
     const TOMORROW: TimeDelta = TimeDelta::hours(24);
 
     fn claude(five_hour: f32, weekly: f32) -> AgentLimits {
-        agent(Agent::Claude, shown(five_hour, SOON), shown(weekly, TOMORROW), None)
+        agent(
+            LimitAgent::Claude,
+            shown(five_hour, SOON),
+            shown(weekly, TOMORROW),
+            None,
+        )
     }
 
     fn lines(agents: Vec<AgentLimits>, rows: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -241,9 +248,9 @@ mod tests {
     #[test]
     fn nothing_is_said_when_nothing_is_known() {
         assert!(texts(vec![], 9, 29).is_empty());
-        let unknown = agent(Agent::Claude, None, None, None);
+        let unknown = agent(LimitAgent::Claude, None, None, None);
         assert!(texts(vec![unknown], 9, 29).is_empty());
-        let codex = agent(Agent::Codex, shown(12.0, SOON), None, None);
+        let codex = agent(LimitAgent::Codex, shown(12.0, SOON), None, None);
         assert_eq!(texts(vec![unknown, codex], 9, 29), ["codex  5h 12% · resets 1h40m"]);
         assert!(texts(vec![codex], 0, 29).is_empty(), "no room");
     }
@@ -285,8 +292,8 @@ mod tests {
         let three = || {
             vec![
                 claude(62.0, 41.0),
-                agent(Agent::Codex, shown(12.0, SOON), shown(3.0, TOMORROW), None),
-                agent(Agent::Gemini, None, None, shown(100.0, SOON)),
+                agent(LimitAgent::Codex, shown(12.0, SOON), shown(3.0, TOMORROW), None),
+                agent(LimitAgent::Gemini, None, None, shown(100.0, SOON)),
             ]
         };
         assert_eq!(texts(three(), 3, 29)[2], "gemini  at its limit · 1h40m");
@@ -306,7 +313,7 @@ mod tests {
             hit.quota = quota;
             for width in 0..40 {
                 for rows in 1..3 {
-                    let agents = vec![hit, agent(Agent::Gemini, None, None, shown(100.0, SOON))];
+                    let agents = vec![hit, agent(LimitAgent::Gemini, None, None, shown(100.0, SOON))];
                     let lines = lines(agents, rows, width, &mono());
                     assert!(lines.iter().all(|l| l.width() <= width), "{width}: {lines:?}");
                 }

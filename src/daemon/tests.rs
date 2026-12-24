@@ -3973,3 +3973,48 @@ fn shutdown_during_a_flood_ends_every_thread() {
         "nothing follows it: {last:?}"
     );
 }
+
+/// The agents of the next limits message on `conn` that has `done` of them, as a client of protocol 2.1
+/// reads it.
+fn limits_of_2_1(conn: &Conn, done: usize) -> Vec<crate::proto::tests::of_2_1::Agent> {
+    loop {
+        let body = next_frame(conn).expect("the daemon goes on");
+        if !crate::proto::is_limits(&body) {
+            continue;
+        }
+        let read: crate::proto::tests::of_2_1::Limits = decode(&body).expect("limits that 2.1 can read");
+        if read.agents.len() == done {
+            return read.agents.iter().map(|a| a.agent).collect();
+        }
+    }
+}
+
+#[test]
+fn a_client_of_2_1_and_one_of_today_are_each_sent_what_they_read() {
+    use crate::proto::WireAgent;
+    use crate::proto::tests::of_2_1::Agent;
+    let daemon = start(quiet(), SOON, |_| {});
+    let older = connect(&daemon);
+    write_frame(&older, &hello(PROTO_MAJOR, 1)).unwrap();
+    let answer: HandshakeAnswer = decode(&next_frame(&older).unwrap()).unwrap();
+    assert!(matches!(answer, HandshakeAnswer::Welcome { .. }), "{answer:?}");
+    let mut client = TestClient::attach(&daemon);
+    let Some((_, args)) = testing::script("sleep 30", None) else {
+        return;
+    };
+    for kind in [WireKind::Claude, WireKind::Agy, WireKind::Opencode] {
+        client.request(new_pane(kind, args.clone()));
+    }
+    let agents = client.recv_until("three agents", |msg| match msg {
+        DaemonMsg::Limits(view) if view.agents.len() == 3 => Some(view.agents),
+        _ => None,
+    });
+    let agents: Vec<_> = agents.iter().map(|a| a.agent).collect();
+    assert_eq!(agents, [WireAgent::Claude, WireAgent::Agy, WireAgent::Opencode]);
+    assert_eq!(limits_of_2_1(&older, 1), [Agent::Claude]);
+    // And what one of 2.1 gets on attaching to these panes.
+    let late = connect(&daemon);
+    write_frame(&late, &hello(PROTO_MAJOR, 1)).unwrap();
+    next_frame(&late).unwrap();
+    assert_eq!(limits_of_2_1(&late, 1), [Agent::Claude]);
+}

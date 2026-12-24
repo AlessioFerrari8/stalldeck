@@ -1,6 +1,7 @@
 //! What one figure is and which one wins (spec §6.5.4). Pure: the clock is passed in.
 
 use crate::model::Agent;
+use crate::pty::Kind;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use std::cmp::Reverse;
 
@@ -11,12 +12,59 @@ const SAME_WINDOW: TimeDelta = TimeDelta::minutes(2);
 /// A figure older than this is marked stale.
 const STALE_AFTER: TimeDelta = TimeDelta::minutes(5);
 
-/// The limit a figure is about. `Quota` is Gemini's, which names no window.
+/// Whose limits a figure is about, in the order they are listed. Not [`Agent`], which is one whose
+/// sessions are read: a limit can be known of an agent of which nothing else is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LimitAgent {
+    Claude,
+    Codex,
+    Gemini,
+    Agy,
+    Opencode,
+}
+
+impl LimitAgent {
+    /// The agent a pane of `kind` runs; None for a shell, which has no limits.
+    pub fn of(kind: Kind) -> Option<LimitAgent> {
+        match kind {
+            Kind::Claude => Some(LimitAgent::Claude),
+            Kind::Codex => Some(LimitAgent::Codex),
+            Kind::Gemini => Some(LimitAgent::Gemini),
+            Kind::Agy => Some(LimitAgent::Agy),
+            Kind::Opencode => Some(LimitAgent::Opencode),
+            Kind::Shell => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LimitAgent::Claude => Kind::Claude.label(),
+            LimitAgent::Codex => Kind::Codex.label(),
+            LimitAgent::Gemini => Kind::Gemini.label(),
+            LimitAgent::Agy => Kind::Agy.label(),
+            LimitAgent::Opencode => Kind::Opencode.label(),
+        }
+    }
+}
+
+impl From<Agent> for LimitAgent {
+    fn from(agent: Agent) -> LimitAgent {
+        match agent {
+            Agent::Claude => LimitAgent::Claude,
+            Agent::Codex => LimitAgent::Codex,
+            Agent::Gemini => LimitAgent::Gemini,
+        }
+    }
+}
+
+/// The limit a figure is about. `Quota` is a limit that was hit and whose window the message does not
+/// name; `Daily` is the one Gemini's footer counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Window {
     FiveHour,
     Weekly,
     Quota,
+    Daily,
 }
 
 impl Window {
@@ -25,6 +73,7 @@ impl Window {
         match self {
             Window::FiveHour => TimeDelta::hours(5) + TimeDelta::minutes(10),
             Window::Weekly | Window::Quota => TimeDelta::days(7) + TimeDelta::hours(1),
+            Window::Daily => TimeDelta::days(1) + TimeDelta::hours(1),
         }
     }
 }
@@ -45,7 +94,7 @@ pub enum Source {
 /// One figure from one source.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
-    pub agent: Agent,
+    pub agent: LimitAgent,
     pub window: Window,
     pub used_pct: f32,
     pub resets_at: Option<DateTime<Utc>>,
@@ -57,7 +106,7 @@ pub struct Reading {
 impl Reading {
     /// `used_pct` is clamped to 0–100; None when it is not a finite number.
     pub fn new(
-        agent: Agent,
+        agent: LimitAgent,
         window: Window,
         used_pct: f64,
         resets_at: Option<DateTime<Utc>>,
@@ -133,7 +182,7 @@ fn pick<'a>(readings: &[&'a Reading]) -> Option<&'a Reading> {
 /// The figure that wins for `agent` and `window`, whatever order the readings are in.
 /// A screen reading never wins on its own: it is used when no reported one survives, or to
 /// raise the use of the chosen one when both are about the same window.
-pub fn merge(readings: &[Reading], agent: Agent, window: Window, now: DateTime<Utc>) -> Option<Shown> {
+pub fn merge(readings: &[Reading], agent: LimitAgent, window: Window, now: DateTime<Utc>) -> Option<Shown> {
     let (screen, reported): (Vec<&Reading>, Vec<&Reading>) = readings
         .iter()
         .filter(|r| r.agent == agent && r.window == window && r.survives(now))
@@ -155,10 +204,11 @@ pub fn merge(readings: &[Reading], agent: Agent, window: Window, now: DateTime<U
 /// What the list says of one agent's limits. A window with no surviving reading is None.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgentLimits {
-    pub agent: Agent,
+    pub agent: LimitAgent,
     pub five_hour: Option<Shown>,
     pub weekly: Option<Shown>,
     pub quota: Option<Shown>,
+    pub daily: Option<Shown>,
 }
 
 /// What is drawn of the limits.
@@ -168,7 +218,7 @@ pub struct LimitsView {
 }
 
 /// The merged figures of the `present` agents, in the order given.
-pub fn view(readings: &[Reading], present: &[Agent], now: DateTime<Utc>) -> LimitsView {
+pub fn view(readings: &[Reading], present: &[LimitAgent], now: DateTime<Utc>) -> LimitsView {
     let agents = present
         .iter()
         .map(|&agent| {
@@ -178,6 +228,7 @@ pub fn view(readings: &[Reading], present: &[Agent], now: DateTime<Utc>) -> Limi
                 five_hour: of(Window::FiveHour),
                 weekly: of(Window::Weekly),
                 quota: of(Window::Quota),
+                daily: of(Window::Daily),
             }
         })
         .collect();
@@ -227,11 +278,19 @@ mod tests {
     /// A Claude 5-hour reading, its reset `resets_in` from now, observed `ago`.
     fn reading(source: Source, used: f64, resets_in: Option<TimeDelta>, ago: TimeDelta) -> Reading {
         let resets_at = resets_in.map(|d| now() + d);
-        Reading::new(Agent::Claude, Window::FiveHour, used, resets_at, source, now() - ago).unwrap()
+        Reading::new(
+            LimitAgent::Claude,
+            Window::FiveHour,
+            used,
+            resets_at,
+            source,
+            now() - ago,
+        )
+        .unwrap()
     }
 
     fn five_hour(readings: &[Reading]) -> Option<Shown> {
-        merge(readings, Agent::Claude, Window::FiveHour, now())
+        merge(readings, LimitAgent::Claude, Window::FiveHour, now())
     }
 
     #[test]
@@ -353,14 +412,14 @@ mod tests {
     fn implausible_reset_is_dropped() {
         let at = |window, resets_in| {
             let r = Reading::new(
-                Agent::Claude,
+                LimitAgent::Claude,
                 window,
                 50.0,
                 Some(now() + resets_in),
                 Source::StatusLine,
                 now(),
             );
-            merge(&[r.unwrap()], Agent::Claude, window, now())
+            merge(&[r.unwrap()], LimitAgent::Claude, window, now())
         };
         assert_eq!(at(Window::FiveHour, mins(5 * 60 + 11)), None);
         assert!(at(Window::FiveHour, mins(5 * 60 + 9)).is_some());
@@ -408,12 +467,19 @@ mod tests {
     #[test]
     fn merge_takes_only_its_agent_and_window() {
         let claude = reading(Source::StatusLine, 40.0, Some(mins(60)), mins(1));
-        assert_eq!(merge(&[claude], Agent::Codex, Window::FiveHour, now()), None);
-        assert_eq!(merge(&[claude], Agent::Claude, Window::Weekly, now()), None);
+        assert_eq!(merge(&[claude], LimitAgent::Codex, Window::FiveHour, now()), None);
+        assert_eq!(merge(&[claude], LimitAgent::Claude, Window::Weekly, now()), None);
     }
 
     fn made(used: f64) -> Option<Reading> {
-        Reading::new(Agent::Claude, Window::FiveHour, used, None, Source::StatusLine, now())
+        Reading::new(
+            LimitAgent::Claude,
+            Window::FiveHour,
+            used,
+            None,
+            Source::StatusLine,
+            now(),
+        )
     }
 
     #[test]
@@ -434,13 +500,13 @@ mod tests {
         let of =
             |agent, window| Reading::new(agent, window, 20.0, Some(now() + mins(60)), Source::Rollout, now()).unwrap();
         let readings = [
-            of(Agent::Claude, Window::FiveHour),
-            of(Agent::Codex, Window::Weekly),
-            of(Agent::Gemini, Window::Quota),
+            of(LimitAgent::Claude, Window::FiveHour),
+            of(LimitAgent::Codex, Window::Weekly),
+            of(LimitAgent::Gemini, Window::Quota),
         ];
-        let got = view(&readings, &[Agent::Gemini, Agent::Claude], now());
-        let agents: Vec<Agent> = got.agents.iter().map(|a| a.agent).collect();
-        assert_eq!(agents, [Agent::Gemini, Agent::Claude]);
+        let got = view(&readings, &[LimitAgent::Gemini, LimitAgent::Claude], now());
+        let agents: Vec<LimitAgent> = got.agents.iter().map(|a| a.agent).collect();
+        assert_eq!(agents, [LimitAgent::Gemini, LimitAgent::Claude]);
         let (gemini, claude) = (&got.agents[0], &got.agents[1]);
         assert!(gemini.quota.is_some() && gemini.five_hour.is_none() && gemini.weekly.is_none());
         assert!(claude.five_hour.is_some() && claude.weekly.is_none() && claude.quota.is_none());

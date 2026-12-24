@@ -644,7 +644,7 @@ mod tests {
         let stats = start_with(Box::new(NullStats), opts, Arc::default());
         let update = stats.rx.recv_timeout(Duration::from_secs(10)).expect("a first update");
         assert_eq!(update.limits.len(), 1, "{:?}", update.limits);
-        assert_eq!(update.limits[0].agent, model::Agent::Claude);
+        assert_eq!(update.limits[0].agent, crate::limits::LimitAgent::Claude);
         assert_eq!(update.limits[0].window, Window::FiveHour);
         assert_eq!(update.limits[0].used_pct, 62.0);
     }

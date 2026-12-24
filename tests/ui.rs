@@ -13,7 +13,7 @@ use stalldeck::app::{Deck, Mode, Prefix};
 use stalldeck::client::{Link, Opened};
 use stalldeck::daemon::{Config, Daemon, Deadlines};
 use stalldeck::hub::{Hub, LogLevel};
-use stalldeck::limits::{Reading, Source, Window};
+use stalldeck::limits::{LimitAgent, Reading, Source, Window};
 use stalldeck::model::{Agent, Session, Snapshot, Status, TokenUsage};
 use stalldeck::platform;
 use stalldeck::proto::DaemonOpts;
@@ -1041,7 +1041,14 @@ fn mins(m: i64) -> TimeDelta {
 
 /// A reading of `agent` for `window`, `used` %, resetting `resets_in` after `dock_now()`,
 /// observed `ago` before it.
-fn reading(agent: Agent, window: Window, used: f64, resets_in: TimeDelta, source: Source, ago: TimeDelta) -> Reading {
+fn reading(
+    agent: LimitAgent,
+    window: Window,
+    used: f64,
+    resets_in: TimeDelta,
+    source: Source,
+    ago: TimeDelta,
+) -> Reading {
     let now = dock_now();
     Reading::new(agent, window, used, Some(now + resets_in), source, now - ago).expect("a finite figure")
 }
@@ -1053,24 +1060,38 @@ fn example_readings() -> Vec<Reading> {
     let sun = TimeDelta::days(5) + TimeDelta::hours(9);
     vec![
         reading(
-            Agent::Claude,
+            LimitAgent::Claude,
             Window::FiveHour,
             62.0,
             mins(100),
             Source::StatusLine,
             mins(1),
         ),
-        reading(Agent::Claude, Window::Weekly, 41.0, wed, Source::StatusLine, mins(1)),
         reading(
-            Agent::Codex,
+            LimitAgent::Claude,
+            Window::Weekly,
+            41.0,
+            wed,
+            Source::StatusLine,
+            mins(1),
+        ),
+        reading(
+            LimitAgent::Codex,
             Window::FiveHour,
             12.0,
             mins(185),
             Source::Rollout,
             mins(1),
         ),
-        reading(Agent::Codex, Window::Weekly, 3.0, sun, Source::Rollout, mins(1)),
-        reading(Agent::Gemini, Window::Quota, 100.0, mins(127), Source::Screen, mins(0)),
+        reading(LimitAgent::Codex, Window::Weekly, 3.0, sun, Source::Rollout, mins(1)),
+        reading(
+            LimitAgent::Gemini,
+            Window::Quota,
+            100.0,
+            mins(127),
+            Source::Screen,
+            mins(0),
+        ),
     ]
 }
 
@@ -1078,7 +1099,7 @@ fn example_readings() -> Vec<Reading> {
 /// clock, so for these tests the figures are worked out here as it does it.
 fn deck_with_limits(kinds: &[Kind], limits: Vec<Reading>) -> Attached {
     let mut d = labelled_deck(kinds);
-    let mut present: Vec<Agent> = kinds.iter().filter_map(|k| k.agent()).collect();
+    let mut present: Vec<LimitAgent> = kinds.iter().filter_map(|&k| LimitAgent::of(k)).collect();
     present.sort();
     d.remote.limits = stalldeck::limits::view(&limits, &present, dock_now() - mins(40));
     d
@@ -1140,7 +1161,7 @@ fn the_limits_shrink_and_go_before_an_entry_does() {
 
 #[test]
 fn without_a_figure_nothing_is_said_of_the_limits() {
-    let expired = |window| reading(Agent::Claude, window, 62.0, mins(-1), Source::StatusLine, mins(10));
+    let expired = |window| reading(LimitAgent::Claude, window, 62.0, mins(-1), Source::StatusLine, mins(10));
     for readings in [vec![], vec![expired(Window::FiveHour), expired(Window::Weekly)]] {
         let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini], readings);
         let rows = list_rows(&mut d, 120, 30);
@@ -1154,7 +1175,14 @@ fn the_limits_are_those_that_the_daemons_poll_found() {
     let mut d = labelled_deck(&[Kind::Claude]);
     let now = Utc::now();
     let resets = Some(now + mins(100));
-    let used = Reading::new(Agent::Claude, Window::FiveHour, 62.0, resets, Source::StatusLine, now);
+    let used = Reading::new(
+        LimitAgent::Claude,
+        Window::FiveHour,
+        62.0,
+        resets,
+        Source::StatusLine,
+        now,
+    );
     d.hub.with(|h| {
         let update = h.update.as_mut().expect("the first poll");
         update.limits = used.into_iter().collect();

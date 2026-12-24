@@ -78,12 +78,13 @@ fn from_session(s: &Session, now: DateTime<Utc>) -> Option<Reading> {
     let agent = [Agent::Claude, Agent::Codex, Agent::Gemini]
         .into_iter()
         .find(|a| a.label() == label)?;
-    Reading::new(agent, window, 100.0, *reset_at, Source::Session, now)
+    Reading::new(agent.into(), window, 100.0, *reset_at, Source::Session, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::LimitAgent;
     use crate::limits::tap::{parse_payload, write_state};
     use crate::platform::testing::TempDir;
     use chrono::TimeDelta;
@@ -115,14 +116,14 @@ mod tests {
             Session::new(Agent::Claude, "f", Path::new("/w"), now, Status::Idle),
         ];
         let got = empty(&dir).read(&sessions, now);
-        let mut seen: Vec<(Agent, Window)> = got.iter().map(|r| (r.agent, r.window)).collect();
+        let mut seen: Vec<(LimitAgent, Window)> = got.iter().map(|r| (r.agent, r.window)).collect();
         seen.sort_by_key(|&(a, w)| (a, w as u8));
         assert_eq!(
             seen,
             [
-                (Agent::Claude, Window::FiveHour),
-                (Agent::Claude, Window::FiveHour),
-                (Agent::Codex, Window::Weekly)
+                (LimitAgent::Claude, Window::FiveHour),
+                (LimitAgent::Claude, Window::FiveHour),
+                (LimitAgent::Codex, Window::Weekly)
             ]
         );
         for r in &got {
@@ -153,7 +154,10 @@ mod tests {
         let got = c.read(&[], now);
         assert_eq!(got.len(), 2, "{got:?}");
         let five_hour = got.iter().find(|r| r.window == Window::FiveHour).unwrap();
-        assert_eq!((five_hour.agent, five_hour.source), (Agent::Claude, Source::StatusLine));
+        assert_eq!(
+            (five_hour.agent, five_hour.source),
+            (LimitAgent::Claude, Source::StatusLine)
+        );
         assert_eq!(five_hour.used_pct, 23.5);
         assert!(got.iter().any(|r| r.window == Window::Weekly && r.used_pct == 41.0));
         // Without a limits directory there is no tap to read.
@@ -180,7 +184,7 @@ mod tests {
         let got = c.read(&[limited(Agent::Claude, "a", "weekly", None)], now);
         let codex: Vec<_> = got.iter().filter(|r| r.source == Source::Rollout).collect();
         assert_eq!(codex.len(), 1, "{got:?}");
-        assert_eq!((codex[0].agent, codex[0].window), (Agent::Codex, Window::FiveHour));
+        assert_eq!((codex[0].agent, codex[0].window), (LimitAgent::Codex, Window::FiveHour));
         assert_eq!(codex[0].used_pct, 12.0);
         assert!(
             got.iter().any(|r| r.source == Source::Session),

@@ -2,8 +2,8 @@
 //! private state files that carry the rate limits from there to the deck. Only the session id
 //! and the two windows are kept; nothing of the payload's paths or model leaves this module.
 
+use super::LimitAgent;
 use super::snapshot::{Reading, Source, Window};
-use crate::model::Agent;
 use crate::platform;
 use crate::runtime::ensure_dir;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -331,7 +331,7 @@ fn readings(state: &State, observed_at: DateTime<Utc>) -> impl Iterator<Item = R
         .filter_map(move |(window, win)| {
             let win = win?;
             Reading::new(
-                Agent::Claude,
+                LimitAgent::Claude,
                 window,
                 f64::from(win.used_pct),
                 DateTime::from_timestamp(win.resets_at, 0),
@@ -577,7 +577,7 @@ mod tests {
         let got = TapReader::new(dir.path()).read(now());
         assert_eq!(got.len(), 2);
         let five = got.iter().find(|r| r.window == Window::FiveHour).unwrap();
-        assert_eq!((five.agent, five.source), (Agent::Claude, Source::StatusLine));
+        assert_eq!((five.agent, five.source), (LimitAgent::Claude, Source::StatusLine));
         assert_eq!(five.used_pct, 23.5);
         assert_eq!(five.resets_at, Some(Utc.timestamp_opt(1_738_425_600, 0).unwrap()));
         assert_eq!(five.observed_at, now());

@@ -14,8 +14,8 @@ use super::{End, Incoming};
 use crate::hub::plain;
 use crate::platform::{self, SocketId};
 use crate::proto::{
-    ClientMsg, DaemonMsg, FRAME_MAX, FrameError, HandshakeAnswer, Hello, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR,
-    TermCaps, decode, encoded_len, frame_pane, read_frame, write_frame,
+    ClientMsg, DaemonMsg, FRAME_MAX, FrameError, HandshakeAnswer, Hello, LimitsView, PRE_WELCOME_MAX, PROTO_MAJOR,
+    PROTO_MINOR, TermCaps, decode, encoded_len, frame_pane, is_limits, read_frame, write_frame,
 };
 use crate::runtime::looked_in;
 use crate::transport::Conn;
@@ -238,6 +238,8 @@ fn next(conn: &Conn) -> Incoming {
         Ok(msg) => Incoming::Msg(msg),
         Err(e) => match frame_pane(&body) {
             Some(pane) => Incoming::BrokenFrame(pane),
+            // The old figures may no longer hold, so there are none until some can be read.
+            None if is_limits(&body) => Incoming::Msg(DaemonMsg::Limits(LimitsView { agents: Vec::new() })),
             None => Incoming::End(end_of(&e)),
         },
     }

@@ -799,7 +799,7 @@ fn clicked(chip: &str, column: usize) -> KeyEvent {
 mod tests {
     use super::*;
     use crate::client::Incoming;
-    use crate::limits::{AgentLimits, Shown, Source};
+    use crate::limits::{AgentLimits, LimitAgent, Shown, Source};
     use crate::model::Agent;
     use crate::proto::{DaemonMsg, PaneMeta, WireKind};
 
@@ -911,10 +911,11 @@ mod tests {
             observed_at: Utc::now(),
         };
         let claude = AgentLimits {
-            agent: Agent::Claude,
+            agent: LimitAgent::Claude,
             five_hour: Some(five_hour),
             weekly: None,
             quota: None,
+            daily: None,
         };
         for height in [24, 30] {
             let shown = |n| {

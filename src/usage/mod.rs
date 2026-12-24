@@ -348,7 +348,7 @@ pub fn fraction(used: f64, threshold: Option<f64>) -> Option<f64> {
 
 /// What the window named by `hit` had used at the moment of the limit message: dollars and tokens
 /// of the priced and unpriced records alike, in a [`UsageTotals`]. `None` for a window that has
-/// no such estimate (`Quota`). Nothing is stored; the caller offers this as a threshold.
+/// no such estimate (`Quota`, `Daily`). Nothing is stored; the caller offers this as a threshold.
 pub fn calibration(hit: &LimitHit, records: &[UsageRecord]) -> Option<UsageTotals> {
     match hit.window {
         Window::FiveHour => block_5h(records, hit.at, Some(hit)).map(|estimate| estimate.totals),
@@ -360,7 +360,7 @@ pub fn calibration(hit: &LimitHit, records: &[UsageRecord]) -> Option<UsageTotal
                 .unwrap_or((hit.at - WEEK, hit.at + TimeDelta::nanoseconds(1)));
             Some(totals_in(records.iter(), start, end, hit.at))
         }
-        Window::Quota => None,
+        Window::Quota | Window::Daily => None,
     }
 }
 

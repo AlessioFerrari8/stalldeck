@@ -8,4 +8,6 @@ pub mod launch;
 pub mod snapshot;
 pub mod tap;
 
-pub use snapshot::{AgentLimits, LimitsView, Reading, Shown, Source, Window, age_label, merge, reset_label, view};
+pub use snapshot::{
+    AgentLimits, LimitAgent, LimitsView, Reading, Shown, Source, Window, age_label, merge, reset_label, view,
+};

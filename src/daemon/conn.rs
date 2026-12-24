@@ -138,7 +138,7 @@ impl Shared {
         decode::<Hello>(&hello).map_err(|_| Why::BadMessage)?;
 
         // Before `Welcome` goes out: a daemon that is ending welcomes nobody.
-        if !self.attach(client) {
+        if !self.attach(client, theirs.1) {
             let _ = write_frame(&client.conn, &HandshakeAnswer::Leaving);
             return Ok(());
         }
@@ -173,11 +173,11 @@ impl Shared {
 
     /// Takes `client` into the audience, in one step with the picture of the Hub it starts from: a
     /// change is either in its first messages or comes after them. Returns whether it was taken.
-    fn attach(&self, client: &Arc<Client>) -> bool {
+    fn attach(&self, client: &Arc<Client>, minor: u16) -> bool {
         self.with_hub(|hub, audience| {
             let taken = !self.is_ending();
             if taken {
-                audience.join(hub, client, &self.opts);
+                audience.join(hub, client, minor, &self.opts);
             }
             taken
         })

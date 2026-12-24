@@ -12,8 +12,8 @@ use super::{
 };
 use crate::hub::{LedgerEntry, LogEntry, LogLevel, View};
 use crate::kept::LeftoverEnd;
-use crate::limits::{self, AgentLimits, Shown, Source, Window};
-use crate::model::{Agent, Event, EventKind, PaneState, Session, Status, TokenUsage};
+use crate::limits::{self, AgentLimits, LimitAgent, Shown, Source, Window};
+use crate::model::{Event, EventKind, PaneState, Session, Status, TokenUsage};
 use crate::pty::Kind;
 use chrono::{Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -42,10 +42,10 @@ macro_rules! same_cases {
 }
 
 same_cases!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
-same_cases!(WireAgent, Agent, [Claude, Codex, Gemini]);
+same_cases!(WireAgent, LimitAgent, [Claude, Codex, Gemini, Agy, Opencode]);
 same_cases!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
 same_cases!(WireLevel, LogLevel, [Info, Warn, Bad]);
-same_cases!(WireWindow, Window, [FiveHour, Weekly, Quota]);
+same_cases!(WireWindow, Window, [FiveHour, Weekly, Quota, Daily]);
 same_cases!(WireSource, Source, [StatusLine, Rollout, Session, Screen]);
 same_cases!(WireKeyKind, KeyEventKind, [Press, Repeat, Release]);
 same_cases!(WireLeftoverEnd, LeftoverEnd, [Ended, Gone, Recycled, Refused]);
@@ -307,6 +307,7 @@ impl From<&AgentLimits> for AgentLimitsView {
             (Window::FiveHour, a.five_hour),
             (Window::Weekly, a.weekly),
             (Window::Quota, a.quota),
+            (Window::Daily, a.daily),
         ];
         AgentLimitsView {
             agent: a.agent.into(),
@@ -325,12 +326,14 @@ impl From<AgentLimitsView> for AgentLimits {
             five_hour: None,
             weekly: None,
             quota: None,
+            daily: None,
         };
         for (window, shown) in a.windows {
             let place = match window {
                 WireWindow::FiveHour => &mut limits.five_hour,
                 WireWindow::Weekly => &mut limits.weekly,
                 WireWindow::Quota => &mut limits.quota,
+                WireWindow::Daily => &mut limits.daily,
             };
             *place = Some(shown.into());
         }
@@ -532,16 +535,18 @@ mod tests {
         limits::LimitsView {
             agents: vec![
                 AgentLimits {
-                    agent: Agent::Claude,
+                    agent: LimitAgent::Claude,
                     five_hour: Some(shown(62.5, Some(at(11)), Source::StatusLine, at(12))),
                     weekly: Some(shown(31.0, None, Source::Session, at(13))),
                     quota: None,
+                    daily: None,
                 },
                 AgentLimits {
-                    agent: Agent::Gemini,
+                    agent: LimitAgent::Gemini,
                     five_hour: None,
                     weekly: None,
                     quota: Some(shown(100.0, Some(at(14)), Source::Screen, at(15))),
+                    daily: None,
                 },
             ],
         }
@@ -616,10 +621,10 @@ mod tests {
             };
         }
         check!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
-        check!(WireAgent, Agent, [Claude, Codex, Gemini]);
+        check!(WireAgent, LimitAgent, [Claude, Codex, Gemini, Agy, Opencode]);
         check!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
         check!(WireLevel, LogLevel, [Info, Warn, Bad]);
-        check!(WireWindow, Window, [FiveHour, Weekly, Quota]);
+        check!(WireWindow, Window, [FiveHour, Weekly, Quota, Daily]);
         check!(WireSource, Source, [StatusLine, Rollout, Session, Screen]);
         check!(WireKeyKind, KeyEventKind, [Press, Repeat, Release]);
     }

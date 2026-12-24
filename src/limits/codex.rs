@@ -2,8 +2,8 @@
 //! reports a Codex limit only at 100 %, so the percentages are read here, with stalltop's
 //! public pieces (`Roots`, `local_day`, `day_dir`, `JsonlTail`) and nothing of stalltop changed.
 
+use super::LimitAgent;
 use super::snapshot::{Reading, Source, Window};
-use crate::model::Agent;
 use crate::platform;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -81,7 +81,7 @@ impl CodexReader {
             for fig in &tracked.last {
                 let at = fig.at.unwrap_or_else(|| DateTime::<Utc>::from(mtime));
                 out.extend(Reading::new(
-                    Agent::Codex,
+                    LimitAgent::Codex,
                     fig.window,
                     fig.used_pct,
                     fig.resets_at,
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!((week.used_pct, week.resets_at), (61.0, Some(at(1_790_900_000))));
         assert!(
             got.iter()
-                .all(|r| r.source == Source::Rollout && r.agent == Agent::Codex)
+                .all(|r| r.source == Source::Rollout && r.agent == LimitAgent::Codex)
         );
     }
 

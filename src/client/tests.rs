@@ -1311,3 +1311,34 @@ fn a_client_that_detaches_leaves_the_panes() {
     let gone: PathBuf = daemon.at.path().into();
     assert!(!gone.exists());
 }
+
+#[test]
+fn limits_of_a_newer_daemon_that_cannot_be_read_show_nothing_and_the_link_goes_on() {
+    let daemon = scripted(|conn| {
+        welcome(&conn);
+        write_frame(&conn, &DaemonMsg::Limits(crate::proto::tests::limits())).unwrap();
+        // One agent, the hundredth, which this version does not know.
+        send_raw(&conn, &[7, 1, 99, 0]);
+        write_frame(&conn, &DaemonMsg::Bell).unwrap();
+        hang_up(&conn);
+    });
+    let mut link = attach(daemon.path());
+    let mut remote = Remote::new();
+    let mut read = Vec::new();
+    loop {
+        let incoming = link.recv(SOON).expect("something comes");
+        assert!(!matches!(incoming, Incoming::End(_)), "{incoming:?}");
+        let effect = remote.take(incoming);
+        read.push(remote.limits.agents.len());
+        if effect == Some(Effect::Bell) {
+            break;
+        }
+    }
+    assert_eq!(
+        read,
+        [2, 0, 0],
+        "figures that cannot be read leave none, not the old ones"
+    );
+    drop(link);
+    daemon.ends();
+}

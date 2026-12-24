@@ -241,6 +241,7 @@ impl Remote {
             five_hour: holds(a.five_hour),
             weekly: holds(a.weekly),
             quota: holds(a.quota),
+            daily: holds(a.daily),
         };
         LimitsView {
             agents: self.limits.agents.iter().map(agent).collect(),
