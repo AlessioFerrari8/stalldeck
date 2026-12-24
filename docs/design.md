@@ -217,9 +217,10 @@ truecolor, and for the daemon to set a pane's `COLORTERM` from the depth the cli
 A program in a pane can ask to set the clipboard; `cat` of a hostile file is enough to send
 that request. Forwarding it to the outer terminal therefore follows four rules:
 - off by default; `--osc52 off|ask|on` on the client (there is no configuration file yet, so no
-  `[clipboard] osc52`). In `ask` the footer shows `pane N wants to set the clipboard (n bytes)` and
-  one key (`Alt+Y`) accepts that request; anything else drops it. The key counts only once the question has been
-  drawn;
+  `[clipboard] osc52`). In `ask` the footer shows `pane N wants to set the clipboard (n bytes)`, the key, and the
+  start of the text, cleaned. One key (`Alt+Y`) accepts that request; anything else drops it. The key counts only
+  once the question has been drawn, and a later request is refused while one waits, so that none takes its place
+  as the key goes down;
 - the daemon sends the decoded text in a `Clipboard { pane, text }` message (§4.4) and the client
   encodes it again, so a pane's raw bytes never reach the outer terminal;
 - at most 64 KiB of decoded text and one request per second per pane; more is dropped and

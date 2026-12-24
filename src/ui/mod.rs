@@ -655,6 +655,9 @@ fn hint_spans(h: &[&Hint]) -> Vec<Span<'static>> {
 /// The column where the text of the footer starts.
 const INDENT: usize = 1;
 
+/// How many characters of what a program wants on the clipboard the question shows.
+const PREVIEW: usize = 40;
+
 fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
     let t = theme::t();
     let width = usize::from(area.width).saturating_sub(INDENT);
@@ -670,6 +673,11 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         spans.push(Span::styled(question, theme::loud(t.warn)));
         spans.push(Span::raw(" ".repeat(APART)));
         spans.extend(hint_spans(&[&COPY]));
+        // After the key, which a narrow terminal then still has.
+        if let Some((_, text)) = deck.copy_question() {
+            let text = crate::reported::shown(text, PREVIEW);
+            spans.push(Span::styled(format!("“{text}”"), theme::muted()));
+        }
     } else if let Some((text, chip)) = alert_bar(deck, area.width.into()) {
         spans = vec![Span::styled(text, theme::loud(t.warn))];
         if chip.is_some() {
@@ -727,7 +735,8 @@ const COPY: Hint = ("Alt+Y", "copy", 9);
 
 /// The question about the clipboard, as it stands before its hint.
 fn copy_question(deck: &Deck) -> Option<String> {
-    let (number, bytes) = deck.copy_question()?;
+    let (number, text) = deck.copy_question()?;
+    let bytes = text.len();
     let bytes_word = if bytes == 1 { "byte" } else { "bytes" };
     Some(format!(
         "pane {number} wants to set the clipboard ({bytes} {bytes_word})"
