@@ -260,7 +260,9 @@ goes when somebody looks or the agent works or asks again. The daemon keeps it, 
 
 All of it comes from untrusted output, which `cat` of a file is: every sequence is at most 4096 bytes, texts are
 cut and stripped of controls and of characters that turn text around, alerts are limited per pane (3 at once, then
-one in 10 s, for questions and for notifications each), and nothing but the answer to the query is written back.
+one in 10 s, for questions and for notifications each), and nothing but the answer to the query is written back. A
+question that the limit held back is raised when it allows one again, if the pane still asks it: who has left by then
+has no other way to learn of it.
 
 ## 4. Daemon and client
 

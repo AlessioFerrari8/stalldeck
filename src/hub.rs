@@ -1036,6 +1036,7 @@ impl Hub {
                 dropped.push((pane.id, who(i, pane), n));
             }
             if news.is_empty() {
+                alerts.extend(owed_alert(&mut self.watches, i, pane, now));
                 continue;
             }
             let watch = self.watches.entry(pane.id).or_default();
@@ -1069,6 +1070,8 @@ impl Hub {
                 };
                 alerts.push((pane.id, LogLevel::Info, title, body));
             }
+            // After what is new: a later question, or an answer, takes the place of one that is owed.
+            alerts.extend(owed_alert(&mut self.watches, i, pane, now));
         }
         for (pane, level, title, body) in alerts {
             self.announce(pane, level, title, body);
@@ -1142,6 +1145,12 @@ impl Hub {
     pub fn quiet_due(&self, now: Instant) -> Option<Instant> {
         let judged = self.panes.iter().filter(|p| p.kind.working_while_printing());
         judged.filter_map(Pane::busy_until).filter(|&until| until > now).min()
+    }
+
+    /// When the next question that met an empty budget can be raised: a program that waits prints nothing more.
+    pub fn question_due(&self) -> Option<Instant> {
+        let running = self.panes.iter().filter(|p| !p.exited());
+        running.filter_map(|p| self.watches.get(&p.id)?.question_due()).min()
     }
 
     /// The first step of reading the limit messages on the agents' screens (spec §6.5.7): the ones to
@@ -1534,6 +1543,18 @@ fn quoted(text: &str) -> String {
 fn who(i: usize, pane: &Pane) -> String {
     let name = pane.name.clone().unwrap_or_else(|| project_name(&pane.cwd));
     format!("{} {name}", i + 1)
+}
+
+/// The alert for the question of `pane`, number `i`, that could not be raised as it was asked. None of a
+/// program that is gone: nobody can answer it.
+fn owed_alert(
+    watches: &mut HashMap<u64, Watch>,
+    i: usize,
+    pane: &Pane,
+    now: Instant,
+) -> Option<(u64, LogLevel, String, String)> {
+    let watch = watches.get_mut(&pane.id).filter(|_| !pane.exited())?;
+    Some(alert_of(pane.id, &who(i, pane), watch.owed_question(now)?))
 }
 
 /// The alert for what was heard of `pane`, which is called `who`: its pane, level, title and text.
@@ -3329,6 +3350,27 @@ mod tests {
 
     fn entry_title(h: &Hub) -> String {
         h.log.back().unwrap().title.clone()
+    }
+
+    #[test]
+    fn a_question_that_could_not_be_told_is_told_when_it_is_due() {
+        let mut h = hub();
+        let ask = "\\033]7501;state=blocked\\007\\033]7501;state=working\\007";
+        let script = format!("printf '{ask}{ask}{ask}\\033]7501;state=blocked\\007'; echo over; sleep 30");
+        let Some(i) = scripted(&mut h, Kind::Shell, &script) else {
+            return;
+        };
+        shows(&h, i, "over");
+        let t0 = Instant::now();
+        h.hear_programs(t0, Utc::now());
+        assert_eq!(h.log.len(), 3, "as many as there are at once");
+        let due = h.question_due().expect("somebody is to look again");
+        assert_eq!(due, t0 + Duration::from_secs(10));
+        h.hear_programs(due, Utc::now());
+        assert_eq!(h.log.len(), 4, "{:?}", h.log);
+        assert!(h.log.back().unwrap().title.ends_with(" needs you"));
+        assert_eq!(h.question_due(), None);
+        stop(&mut h);
     }
 
     #[test]

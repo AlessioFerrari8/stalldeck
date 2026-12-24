@@ -49,6 +49,11 @@ impl Budget {
         self.left -= 1;
         true
     }
+
+    /// When the next one comes back, while one is missing.
+    fn due(&self) -> Option<Instant> {
+        self.since.map(|since| since + REFILL)
+    }
 }
 
 /// What a change that was heard calls for.
@@ -97,6 +102,8 @@ pub struct Watch {
     /// Set while it has finished and nobody has looked: whether it failed.
     unseen: Option<bool>,
     asks: Budget,
+    /// Set while the question it asks now has not been raised: the budget had none left.
+    owed: bool,
     notes: Budget,
     finishes: Budget,
     /// When a request for the clipboard last went through.
@@ -126,17 +133,32 @@ impl Watch {
             }
         };
         let Some(asked) = asked else {
-            self.since = None;
+            (self.since, self.owed) = (None, false);
             return finished;
         };
         self.since.get_or_insert(utc);
         let new = before.is_none_or(|before| (before.need, &before.msg) != (asked.need, &asked.msg));
-        (new && self.asks.take(now)).then(|| {
-            Heard::Asks(match asked.msg.is_empty() {
-                true => wants(&asked).into(),
-                false => asked.msg,
-            })
-        })
+        if !new {
+            return None;
+        }
+        self.owed = !self.asks.take(now);
+        (!self.owed).then(|| question(asked))
+    }
+
+    /// The question it asks now, when that could not be raised as it came and can be at `now`: whoever has
+    /// left by then has no other way to learn that the agent waits.
+    pub fn owed_question(&mut self, now: Instant) -> Option<Heard> {
+        let asked = self.told.as_ref().filter(|_| self.owed)?;
+        if !self.asks.take(now) {
+            return None;
+        }
+        self.owed = false;
+        Some(question(asked.clone()))
+    }
+
+    /// When [`Watch::owed_question`] has something to give, for who does not look all the time.
+    pub fn question_due(&self) -> Option<Instant> {
+        self.asks.due().filter(|_| self.owed)
     }
 
     /// Takes what the files of the session `key` say, for a pane whose program says nothing.
@@ -260,6 +282,14 @@ impl Watch {
     }
 }
 
+/// The alert for what a blocked program asks.
+fn question(asked: Told) -> Heard {
+    Heard::Asks(match asked.msg.is_empty() {
+        true => wants(&asked).into(),
+        false => asked.msg,
+    })
+}
+
 /// What a program that asks wants, in a few words.
 fn wants(told: &Told) -> &'static str {
     match told.need {
@@ -380,6 +410,37 @@ mod tests {
         }
         assert_eq!(alerts, [0, 1, 2, 10, 20, 30]);
         assert!(watch.status().is_some(), "the pane still says that it asks");
+    }
+
+    #[test]
+    fn a_question_that_met_an_empty_budget_is_raised_once_there_is_one_again() {
+        let mut watch = Watch::default();
+        for secs in 0..3 {
+            let asked = told(State::Blocked, None, "Again?");
+            assert!(hear(&mut watch, asked, secs).is_some());
+            hear(&mut watch, told(State::Working, None, ""), secs);
+        }
+        assert_eq!(watch.question_due(), None, "nothing is owed");
+        assert_eq!(hear(&mut watch, told(State::Blocked, None, "Last one?"), 6), None);
+        assert_eq!(watch.question_due(), Some(at(10).0));
+        assert_eq!(watch.owed_question(at(9).0), None);
+        assert_eq!(watch.owed_question(at(10).0), Some(Heard::Asks("Last one?".into())));
+        assert_eq!((watch.owed_question(at(600).0), watch.question_due()), (None, None));
+    }
+
+    #[test]
+    fn a_question_that_is_answered_before_the_budget_is_back_is_not_raised_after() {
+        let mut watch = Watch::default();
+        for secs in 0..4 {
+            hear(
+                &mut watch,
+                told(State::Blocked, None, &format!("question {secs}")),
+                secs,
+            );
+        }
+        assert!(watch.question_due().is_some());
+        hear(&mut watch, told(State::Working, None, ""), 5);
+        assert_eq!((watch.question_due(), watch.owed_question(at(60).0)), (None, None));
     }
 
     #[test]

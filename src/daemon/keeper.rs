@@ -57,7 +57,8 @@ impl Shared {
             hub.end_scans(scanned, now, utc);
             hub.warn_limits(utc, local);
             audience.refresh(hub);
-            hub.scan_due(now).into_iter().chain(hub.quiet_due(now)).min()
+            let due = hub.scan_due(now).into_iter().chain(hub.quiet_due(now));
+            due.chain(hub.question_due()).min()
         })
     }
 }
