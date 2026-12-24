@@ -26,6 +26,8 @@ pub enum Effect {
     Alert(LogEntry),
     /// The terminal's bell is due.
     Bell,
+    /// The program of `pane` asked to have `text` put on the clipboard.
+    Clipboard { pane: PaneId, text: String },
     /// The answer to a request made with [`Remote::request`], which comes once. The error is for the
     /// user to read.
     Reply { id: u32, result: Result<ReplyBody, String> },
@@ -161,8 +163,7 @@ impl Remote {
             DaemonMsg::Reports(all) => {
                 self.reports = all.into_iter().map(|view| (view.pane, view.into())).collect();
             }
-            // No daemon sends one: a program's wish to set the clipboard ends at its emulator.
-            DaemonMsg::Clipboard { .. } => {}
+            DaemonMsg::Clipboard { pane, text } => return Some(Effect::Clipboard { pane, text }),
             DaemonMsg::Reply { id, result } => {
                 // The error is read on a terminal, as the reasons of a refusal and a goodbye are.
                 let result = result.map_err(|e| plain(&e, PRE_WELCOME_MAX));

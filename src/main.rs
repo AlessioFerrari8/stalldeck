@@ -9,7 +9,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use ratatui::layout::Rect;
-use stalldeck::app::{Action, Deck, Prefix};
+use stalldeck::app::{Action, Deck, Osc52, Prefix};
 use stalldeck::client::Link;
 use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
@@ -61,6 +61,9 @@ struct Args {
     /// Do not ring the terminal bell on alerts.
     #[arg(long)]
     no_bell: bool,
+    /// Let a program in a pane set the clipboard (`OSC 52`): never, when you say so for each request, or always.
+    #[arg(long, value_enum, default_value_t)]
+    osc52: Osc52,
     /// Print what each session cost on leaving the deck.
     #[arg(long)]
     summary: bool,
@@ -387,6 +390,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     // All that can go wrong with the daemon does so before the screen changes, and is a plain error.
     let mut deck = Deck::new(prefix, cwd.clone());
     deck.bell = !args.no_bell;
+    deck.osc52 = args.osc52;
     let (env, left_out) = platform::client_env();
     deck.env = env;
     // Panes start at the size the first frame gives them.
@@ -492,6 +496,14 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     result.map(|()| ExitCode::SUCCESS)
 }
 
+/// Has the terminal the deck runs in put `text` on the clipboard. It is encoded here again: nothing of what a
+/// program in a pane wrote reaches that terminal as it was (spec §3.3).
+fn copy_to_terminal(text: &str) {
+    let mut out = std::io::stdout();
+    let coded = stalldeck::reported::to_base64(text.as_bytes());
+    let _ = write!(out, "\x1b]52;c;{coded}\x07").and_then(|()| out.flush());
+}
+
 /// Switches off what the deck asked of the terminal beyond raw mode and its own screen.
 fn restore_modes() {
     let _ = execute!(
@@ -545,6 +557,9 @@ fn run(
             if std::mem::take(&mut deck.pending_bell) {
                 let mut out = std::io::stdout();
                 let _ = out.write_all(b"\x07").and_then(|()| out.flush());
+            }
+            if let Some(text) = deck.pending_copy.take() {
+                copy_to_terminal(&text);
             }
         }
         // For a moment after a key its echo is what is waited for, and not the next key: the echo comes
@@ -804,10 +819,17 @@ mod tests {
         }
         // They can be typed after it as well.
         let words = |line: &'static str| line.split(' ').collect::<Vec<_>>();
-        let line = "attach --no-bell --summary --prefix ctrl-b --theme mono --color 16 --history 900 --no-notify";
+        let line = "attach --no-bell --osc52 ask --summary --prefix ctrl-b --theme mono --color 16 --history 900 \
+                    --no-notify";
         let after = parse(&words(line)).unwrap();
         assert_eq!(after.command, Some(Command::Attach));
         assert!(after.no_bell && after.summary && after.start.no_notify);
+        assert_eq!(after.osc52, Osc52::Ask);
+        assert_eq!(
+            parse(&words("attach")).unwrap().osc52,
+            Osc52::Off,
+            "off unless asked for"
+        );
         assert_eq!((after.prefix.as_str(), after.start.history), ("ctrl-b", 900));
         assert!(matches!(
             (after.theme, after.color),

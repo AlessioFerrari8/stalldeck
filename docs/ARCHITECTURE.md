@@ -189,7 +189,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Panes`, `Stats`, `Limits`, `Bell` | whole state: a newer one replaces an unsent one |
 | `Frame` | the rows of a pane that changed, its cursor, size, history, this client's offset, and whether another client set its size |
 | `Alert`, `Reply` | queued in order; a client with more than 1,000 messages or 8 MiB waiting is disconnected |
-| `Clipboard` | a program's request to set the clipboard; nothing sends it yet |
+| `Clipboard` | a program's request to set the clipboard, at most 64 KiB and one a second per pane; a client acts on it under `--osc52` |
 | `Bye { reason }` | the daemon is going away |
 | `Reports` | since 2.3: what the panes' programs say of themselves and which have finished unseen, the whole list |
 

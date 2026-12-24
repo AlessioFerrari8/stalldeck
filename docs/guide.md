@@ -106,6 +106,21 @@ and `Esc` returns to the live screen. So does typing in the pane.
 Clicks and drags are not passed to programs. In a terminal, hold `Shift` while you drag to select text the way your
 terminal does.
 
+## Copying from a program
+
+Some programs copy for you, with the sequence `OSC 52`: an agent's "copy" command, or an editor over `ssh`. It is off
+by default, as anything that is printed can carry it, a file you `cat` too. `--osc52` says what happens:
+
+- `off` (default): nothing is copied.
+- `ask`: the footer shows `pane N wants to set the clipboard (n bytes)`. `Alt+Y`, or a click on it, copies that one.
+  Anything else drops it, and still does what it does.
+- `on`: every request is copied.
+
+`stalldeck` sends the text to the terminal it runs in, which has to allow `OSC 52` itself (some ask, some have it
+off, and `tmux` wants `set-clipboard on`). `stalldeck-app` puts it on the Wayland clipboard. A request is at most
+64 KiB and each pane gets one a second; what is more is dropped and counted in the alert log. A program can never
+read the clipboard this way.
+
 ## The list
 
 ```
@@ -346,7 +361,7 @@ login shell for its `PATH`, so agents that only your `.bashrc` or `.zshrc` knows
 application menu. It does not ring the bell.
 
 Besides `--install` and `--uninstall` it takes `--socket`, `--home`, `--interval`, `--history`, `--no-notify`,
-`--prefix` and `--theme`. `stalldeck-app --snapshot deck.png --size 1280x800` writes a picture of the running deck and
+`--prefix`, `--theme` and `--osc52`. `stalldeck-app --snapshot deck.png --size 1280x800` writes a picture of the running deck and
 opens no window.
 
 ## Flags
@@ -360,6 +375,7 @@ opens no window.
 | `--theme <name>` | `ember` (default), `mocha`, `nord` or `mono` |
 | `--color <depth>` | `truecolor`, `256` or `16`; detected if left out |
 | `--no-bell` | no terminal bell |
+| `--osc52 <mode>` | `off` (default), `ask` or `on`: may a program set the [clipboard](#copying-from-a-program) |
 | `--summary` | print what each session cost when you leave |
 | `--socket <path>` | the socket of the daemon to use |
 | `--interval <ms>` | how often the figures are read; default 1000, at least 200 (daemon) |

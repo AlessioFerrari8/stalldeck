@@ -25,6 +25,7 @@ All notable changes to this project are written down here. The format follows
 - A program's notifications (`OSC 9`, `OSC 777`, `OSC 99`) are alerts of its pane.
 - An agent that finishes in a pane you are not looking at is marked in the list until you look, and you are
   notified.
+- A program can set the clipboard (`OSC 52`), if you allow it with `--osc52 ask` or `--osc52 on`.
 - The limits panel reads more agents: agy's 5-hour and weekly quota (through a status line named for
   the session, `STALLDECK_AGY_TAP`), the daily percentage in Gemini CLI's footer, and opencode's free
   limit with the time it ends. It names every agent that has a pane, with `no data` where there is no

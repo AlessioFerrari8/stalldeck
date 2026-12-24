@@ -151,6 +151,7 @@ There is no configuration file. The flags you are most likely to want:
 | `--prefix <key>` | another prefix, such as `ctrl-b` |
 | `--theme <name>` | `ember`, `mocha`, `nord` or `mono` |
 | `--no-notify`, `--no-bell` | no desktop notifications, no terminal bell |
+| `--osc52 off\|ask\|on` | may a program in a pane set the clipboard; default `off` |
 | `--summary` | print what each session cost when you leave |
 
 | Variable | |
@@ -208,7 +209,9 @@ one could read another pane or type into it. tmux has the same model.
   are gone. The same goes for a reboot.
 - **`Shift+Enter` arrives as `Enter`.** The kitty keyboard protocol is not supported yet. In Claude Code, type `\`
   and then `Enter` for a new line.
-- **No images and no OSC 52 clipboard.** Programs in a pane get the mouse wheel, but no clicks.
+- **No images.** Programs in a pane get the mouse wheel, but no clicks.
+- **Programs cannot set your clipboard** unless you let them: `--osc52 ask` asks for each request and `--osc52 on`
+  takes them all (`OSC 52`).
 - **In a terminal, hold `Shift` to select text.** The deck uses the mouse itself.
 - **Agents change their file formats.** The tests use stand-in agents, so a new release of an agent can break its
   figures before a test notices. Compare the limits with `/usage` or `/status` before you rely on them.

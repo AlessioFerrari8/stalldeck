@@ -154,6 +154,8 @@ impl Audience {
                 HubEvent::Alert(entry) => self.send(&Arc::new(DaemonMsg::Alert((&entry).into()))),
                 HubEvent::Bell => self.send(&Arc::new(DaemonMsg::Bell)),
                 HubEvent::PanesChanged => self.refresh(hub),
+                // Each client decides for itself whether it does that (spec §3.3).
+                HubEvent::Clipboard { pane, text } => self.send(&Arc::new(DaemonMsg::Clipboard { pane, text })),
                 HubEvent::Notify { title, body } => {
                     if hub.desktop {
                         crate::stats::notify_desktop(&title, &body);

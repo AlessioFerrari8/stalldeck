@@ -18,7 +18,7 @@ mod window;
 use anyhow::{Context, Result, bail};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
-use stalldeck::app::{Deck, Prefix};
+use stalldeck::app::{Deck, Osc52, Prefix};
 use stalldeck::ctl;
 use stalldeck::daemon::process::Flags;
 use stalldeck::front::{Typed, Way};
@@ -39,6 +39,9 @@ struct Args {
     /// Key that starts a deck command (Ctrl-] by default), like `ctrl-b`.
     #[arg(long, default_value = "ctrl-]")]
     prefix: String,
+    /// Let a program in a pane set the clipboard (`OSC 52`): never, when you say so for each request, or always.
+    #[arg(long, value_enum, default_value_t)]
+    osc52: Osc52,
     /// Colour theme.
     #[arg(long, value_enum, env = "STALLDECK_THEME", default_value = "ember")]
     theme: Palette,
@@ -97,6 +100,7 @@ fn setup(args: &Args, typed: Typed) -> Result<(Way, Deck)> {
     let way = way(args, typed)?;
     let mut deck = Deck::new(prefix(&args.prefix)?, way.cwd.clone());
     (deck.env, _) = platform::client_env();
+    deck.osc52 = args.osc52;
     Ok((way, deck))
 }
 

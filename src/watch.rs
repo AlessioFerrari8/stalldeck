@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// How many alerts a program can cause at once, and how long one of them takes to be allowed again.
 const BURST: u8 = 3;
 const REFILL: Duration = Duration::from_secs(10);
+/// How often a program can set the clipboard.
+const COPY_EVERY: Duration = Duration::from_secs(1);
 
 /// The rate at which what a program prints may become alerts.
 #[derive(Debug)]
@@ -97,6 +99,11 @@ pub struct Watch {
     asks: Budget,
     notes: Budget,
     finishes: Budget,
+    /// When a request for the clipboard last went through.
+    copied: Option<Instant>,
+    /// Requests that did not, since that was last told, and when it was.
+    dropped: u32,
+    told_dropped: Option<Instant>,
 }
 
 impl Watch {
@@ -186,6 +193,37 @@ impl Watch {
     /// Of a pane that has finished unseen, whether it failed.
     pub fn finished(&self) -> Option<bool> {
         self.unseen
+    }
+
+    /// Whether a request of the program to set the clipboard goes through at `now`: one a second (spec §3.3).
+    /// One that does not is counted.
+    pub fn copy(&mut self, now: Instant) -> bool {
+        let soon = self
+            .copied
+            .is_some_and(|at| now.saturating_duration_since(at) < COPY_EVERY);
+        if soon {
+            self.dropped(1);
+        } else {
+            self.copied = Some(now);
+        }
+        !soon
+    }
+
+    /// Counts `n` requests for the clipboard that were not passed on.
+    pub fn dropped(&mut self, n: u32) {
+        self.dropped = self.dropped.saturating_add(n);
+    }
+
+    /// How many have been dropped since this was last told, when it is time to tell again.
+    pub fn tell_dropped(&mut self, now: Instant) -> Option<u32> {
+        let soon = self
+            .told_dropped
+            .is_some_and(|at| now.saturating_duration_since(at) < REFILL);
+        if self.dropped == 0 || soon {
+            return None;
+        }
+        self.told_dropped = Some(now);
+        Some(std::mem::take(&mut self.dropped))
     }
 
     /// Whether a notification of the program may be an alert, which it then is taken as.
@@ -449,5 +487,22 @@ mod tests {
             .count();
         assert_eq!(finishes, 5);
         assert_eq!(watch.finished(), Some(false), "marked all the same");
+    }
+
+    #[test]
+    fn the_clipboard_is_set_once_a_second_and_the_rest_is_counted() {
+        let mut watch = Watch::default();
+        let start = at(0).0;
+        let after = |ms| start + Duration::from_millis(ms);
+        assert!(watch.copy(after(0)));
+        assert!(!watch.copy(after(10)) && !watch.copy(after(999)));
+        assert!(watch.copy(after(1000)));
+        // Told at once, and then what has gathered every ten seconds.
+        assert_eq!(watch.tell_dropped(after(1000)), Some(2));
+        assert_eq!(watch.tell_dropped(after(1001)), None, "nothing new");
+        watch.dropped(3);
+        assert_eq!(watch.tell_dropped(after(5000)), None, "too soon");
+        watch.dropped(1);
+        assert_eq!(watch.tell_dropped(after(11_000)), Some(4));
     }
 }

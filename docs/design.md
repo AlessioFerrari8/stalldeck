@@ -216,9 +216,10 @@ truecolor, and for the daemon to set a pane's `COLORTERM` from the depth the cli
 
 A program in a pane can ask to set the clipboard; `cat` of a hostile file is enough to send
 that request. Forwarding it to the outer terminal therefore follows four rules:
-- off by default; `--osc52 off|ask|on` on the client and `[clipboard] osc52` in the
-  config. In `ask` the footer shows `pane N wants to set the clipboard (n bytes)` and
-  one key accepts that request; anything else drops it;
+- off by default; `--osc52 off|ask|on` on the client (there is no configuration file yet, so no
+  `[clipboard] osc52`). In `ask` the footer shows `pane N wants to set the clipboard (n bytes)` and
+  one key (`Alt+Y`) accepts that request; anything else drops it. The key counts only once the question has been
+  drawn;
 - the daemon sends the decoded text in a `Clipboard { pane, text }` message (§4.4) and the client
   encodes it again, so a pane's raw bytes never reach the outer terminal;
 - at most 64 KiB of decoded text and one request per second per pane; more is dropped and
@@ -574,7 +575,7 @@ Daemon → client:
 | `Stats(StatsView)` | the stalltop poll, as stalldeck's own DTOs (below), with the ledger and how loud each session's context warning is |
 | `Alert(LogEntryView)`, `Bell` | as v2's alert log and bell |
 | `Limits(LimitsView)` | the merged limit readings of §6.5, latest-wins like `Stats`; in the first message set, so the dock needs no protocol bump |
-| `Clipboard { pane, text }` | a pane's OSC 52 store, decoded, capped and rate-limited (§3.3); in the first message set, not sent yet |
+| `Clipboard { pane, text }` | a pane's OSC 52 store, decoded, capped and rate-limited (§3.3); in the first message set, so every client can read it |
 | `Usage(UsageView)`, `Git(Vec<(PaneId, GitView)>)` | §6 and §7; not built |
 | `Reply { id, result: Result<ReplyBody, String> }` | answer to a `Req` |
 | `Bye { reason }` | daemon going away |
@@ -1868,7 +1869,8 @@ checks what.
 | Window client | §10.4 | built, for Wayland |
 | Usage, estimates, budgets | §6.1 to §6.4 | the reader and the arithmetic exist (`src/usage/`); nothing calls them |
 | Command palette | §9.2 | the ranking exists (`src/palette.rs`); nothing calls it |
-| Kitty keyboard, OSC 52, pane colours by depth | §3.2, §3.3 | not built; of the mouse, the wheel is forwarded |
+| OSC 52 clipboard | §3.3 | built |
+| Kitty keyboard, pane colours by depth | §3.2 | not built; of the mouse, the wheel is forwarded |
 | Configuration file, workspaces | §9.1 | not built; layouts are |
 | Git per pane, worktrees | §7 | not built |
 | Broadcast and search | §8 | not built |

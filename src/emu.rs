@@ -12,7 +12,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT as COLOUR_COUNT, Colors};
-use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
@@ -329,6 +329,8 @@ pub struct Modes {
 /// How much of what a program has said waits to be taken: changes of state, then notifications.
 const TOLD_MAX: usize = 16;
 const NOTES_MAX: usize = 8;
+/// The most text a program can ask to have put on the clipboard at once, in bytes (spec §3.3).
+pub const COPY_MAX: usize = 64 * 1024;
 
 /// What a program has said through its output since it was last taken, beside what it draws (spec §3.4).
 #[derive(Debug, Default, PartialEq)]
@@ -337,11 +339,15 @@ pub struct News {
     pub told: VecDeque<Option<Told>>,
     /// The notifications it asked for.
     pub notes: VecDeque<Note>,
+    /// What it asked to have put on the clipboard: the first of the requests that have not been taken.
+    pub copy: Option<String>,
+    /// How many requests for the clipboard were too large or one too many.
+    pub copies_dropped: u32,
 }
 
 impl News {
     pub fn is_empty(&self) -> bool {
-        self.told.is_empty() && self.notes.is_empty()
+        self.told.is_empty() && self.notes.is_empty() && self.copy.is_none() && self.copies_dropped == 0
     }
 
     /// Adds what came after. Of too many changes of state the oldest go, of too many notifications the newest.
@@ -352,6 +358,21 @@ impl News {
         }
         self.notes.extend(later.notes);
         self.notes.truncate(NOTES_MAX);
+        self.copies_dropped = self.copies_dropped.saturating_add(later.copies_dropped);
+        if let Some(text) = later.copy {
+            self.copy_of(text);
+        }
+    }
+}
+
+impl News {
+    /// Takes a request to set the clipboard to `text`. The first one is kept until it is taken.
+    fn copy_of(&mut self, text: String) {
+        if text.len() > COPY_MAX || self.copy.is_some() {
+            self.copies_dropped = self.copies_dropped.saturating_add(1);
+        } else if !text.is_empty() {
+            self.copy = Some(text);
+        }
     }
 }
 
@@ -541,9 +562,10 @@ impl Emulator {
                     };
                     self.replies.push(reply(size).into_bytes());
                 }
-                // Not acted on yet: the clipboard (phase 3), and what only matters to a
-                // windowed terminal or to alacritty's own event loop, which stalldeck does not
-                // use.
+                // Only the clipboard, not the selection that some terminals have besides (spec §3.3).
+                Event::ClipboardStore(ClipboardType::Clipboard, text) => self.news.copy_of(text),
+                // Never answered, and what only matters to a windowed terminal or to alacritty's own event
+                // loop, which stalldeck does not use.
                 Event::ClipboardStore(..)
                 | Event::ClipboardLoad(..)
                 | Event::CursorBlinkingChange
@@ -1214,5 +1236,33 @@ mod tests {
         let news = emu.take_news();
         assert_eq!(news.told.len(), TOLD_MAX);
         assert_eq!(state(&news).last(), Some(&Some(crate::reported::State::Done)));
+    }
+
+    #[test]
+    fn a_request_to_set_the_clipboard_is_taken_and_no_other() {
+        let mut emu = Emulator::new(2, 10, 0);
+        // "hi": of the clipboard, and of the selection that only some terminals have.
+        assert_eq!(
+            replies(&mut emu, b"\x1b]52;c;aGk=\x07\x1b]52;p;eW8=\x07\x1b]52;c;?\x07").len(),
+            0
+        );
+        let news = emu.take_news();
+        assert_eq!((news.copy.as_deref(), news.copies_dropped), (Some("hi"), 0));
+        emu.feed(b"\x1b]52;c;!!!\x07\x1b]52;c;\x07");
+        assert!(emu.take_news().is_empty(), "nothing to copy");
+    }
+
+    #[test]
+    fn too_much_for_the_clipboard_is_dropped_and_counted() {
+        let request = |len: usize| format!("\x1b]52;c;{}\x07", crate::reported::to_base64(&vec![b'x'; len]));
+        let mut emu = Emulator::new(2, 10, 0);
+        emu.feed(request(COPY_MAX + 1).as_bytes());
+        let news = emu.take_news();
+        assert_eq!((news.copy, news.copies_dropped), (None, 1));
+        for _ in 0..3 {
+            emu.feed(request(COPY_MAX).as_bytes());
+        }
+        let news = emu.take_news();
+        assert_eq!((news.copy.map(|c| c.len()), news.copies_dropped), (Some(COPY_MAX), 2));
     }
 }

@@ -266,6 +266,12 @@ pub struct Deck {
     pub bell: bool,
     /// A bell is due: the main loop rings it after the next frame and clears this.
     pub pending_bell: bool,
+    /// What a program's wish to set the clipboard gets (`--osc52`).
+    pub osc52: Osc52,
+    /// Text that is to go to the clipboard: the main loop sees to it and takes it.
+    pub pending_copy: Option<String>,
+    /// The request the user is asked about, under `--osc52 ask`.
+    wish: Option<Wish>,
     /// Leaving was found in what had been held, once it was let go: the main loop leaves.
     pub pending_detach: bool,
     /// Whether this client is before its user, as far as its window can tell.
@@ -292,7 +298,77 @@ pub struct Deck {
     renaming: Option<PaneId>,
 }
 
+/// A program's request to set the clipboard that waits for the user's word.
+struct Wish {
+    pane: PaneId,
+    text: String,
+    /// The question has been on the screen: only then can a key answer it.
+    seen: bool,
+}
+
+/// What `--osc52` says of the programs' clipboard (spec §3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Osc52 {
+    /// Nothing is copied.
+    #[default]
+    Off,
+    /// Each request is asked about in the footer.
+    Ask,
+    /// Every request is copied.
+    On,
+}
+
 impl Deck {
+    /// The pane that asks to set the clipboard, by its number, and how many bytes it wants there, while that is a
+    /// question to the user.
+    pub fn copy_question(&self) -> Option<(usize, usize)> {
+        let wish = self.wish.as_ref()?;
+        let at = self.remote.panes.iter().position(|p| p.state.id == wish.pane)?;
+        Some((at + 1, wish.text.len()))
+    }
+
+    /// The question is on the screen from now on.
+    pub fn copy_question_shown(&mut self) {
+        if let Some(wish) = &mut self.wish {
+            wish.seen = true;
+        }
+    }
+
+    /// Something else than an answer was done: a question that was seen goes, and nothing is copied.
+    pub fn drop_copy(&mut self) {
+        self.wish.take_if(|wish| wish.seen);
+    }
+
+    /// Whether `key` answered the question, with `Alt+Y`. Any other takes it away and is not used up.
+    fn answer_copy(&mut self, key: &KeyEvent) -> bool {
+        let Some(wish) = self.wish.take_if(|wish| wish.seen) else {
+            return false;
+        };
+        let modifiers = key.modifiers & (KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let accepted = matches!(key.code, KeyCode::Char('y' | 'Y')) && modifiers == KeyModifiers::ALT;
+        if accepted {
+            self.pending_copy = Some(wish.text);
+        }
+        accepted
+    }
+
+    fn copy_wanted(&mut self, pane: PaneId, text: String) {
+        if !self.remote.panes.iter().any(|p| p.state.id == pane) {
+            return;
+        }
+        match self.osc52 {
+            Osc52::Off => {}
+            Osc52::On => self.pending_copy = Some(text),
+            Osc52::Ask => {
+                self.wish = Some(Wish {
+                    pane,
+                    text,
+                    seen: false,
+                });
+            }
+        }
+    }
+
     pub fn new(prefix: Prefix, launch_cwd: PathBuf) -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let available = Kind::ALL.map(|k| k == Kind::Shell || platform::on_path(&k.program(), &path));
@@ -314,6 +390,9 @@ impl Deck {
             unread: 0,
             bell: false,
             pending_bell: false,
+            osc52: Osc52::Off,
+            pending_copy: None,
+            wish: None,
             pending_detach: false,
             looking: true,
             lost: None,
@@ -339,6 +418,7 @@ impl Deck {
         (self.mode, self.unread) = (Mode::Normal, 0);
         (self.lost, self.flash, self.refusal) = (None, None, None);
         (self.awaited, self.renaming) = (None, None);
+        (self.wish, self.pending_copy) = (None, None);
         (self.listed, self.reported) = (false, None);
         self.shown.clear();
         self.outgoing.clear();
@@ -556,6 +636,7 @@ impl Deck {
             Some(Effect::Attached(view)) => self.start_from(view),
             Some(Effect::Alert(entry)) => self.alerted(&entry),
             Some(Effect::Bell) => self.pending_bell |= self.bell,
+            Some(Effect::Clipboard { pane, text }) => self.copy_wanted(pane, text),
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
                     self.answered(asked, result);
@@ -625,6 +706,7 @@ impl Deck {
         self.asked.clear();
         self.held.clear();
         self.outgoing.clear();
+        (self.wish, self.pending_copy) = (None, None);
     }
 
     /// Takes on a view that was saved, as soon as its pane is in the list.
@@ -726,6 +808,8 @@ impl Deck {
         {
             self.mode = Mode::Normal;
         }
+        let panes = &self.remote.panes;
+        self.wish.take_if(|wish| !panes.iter().any(|p| p.state.id == wish.pane));
     }
 
     /// Queues a request, whose answer is dealt with as `asked` says.
@@ -947,6 +1031,9 @@ impl Deck {
         }
         if self.lost.is_some() {
             return Self::on_key_when_lost(key);
+        }
+        if self.answer_copy(&key) {
+            return Action::None;
         }
         if self.holds_input() {
             return self.hold(Typed::Key(key));
@@ -1349,6 +1436,7 @@ impl Deck {
 
     /// A click on a pane or on its entry in the list. Without a daemon there is no picture of another one to show.
     pub fn click(&mut self, index: usize) {
+        self.drop_copy();
         if self.lost.is_none() {
             self.point_at(index);
         }
@@ -1378,6 +1466,7 @@ impl Deck {
         if self.lost.is_some() {
             return;
         }
+        self.drop_copy();
         self.point_at(index);
         let Some(pane) = self.remote.panes.get(index) else {
             return;
@@ -1425,6 +1514,7 @@ impl Deck {
         if self.lost.is_some() {
             return;
         }
+        self.drop_copy();
         if self.holds_input() {
             self.hold(Typed::Paste(text.into()));
             return;
@@ -3270,6 +3360,86 @@ mod tests {
         d.looking(false);
         d.looking(true);
         assert_eq!(d.take_outgoing(), [ClientMsg::Looking(false), ClientMsg::Looking(true)]);
+    }
+
+    /// A program in pane `pane` asks to have `text` copied.
+    fn copy_of(pane: PaneId, text: &str) -> DaemonMsg {
+        DaemonMsg::Clipboard {
+            pane,
+            text: text.into(),
+        }
+    }
+
+    fn accept() -> KeyEvent {
+        alt_key('y')
+    }
+
+    #[test]
+    fn a_programs_clipboard_is_left_alone_unless_it_is_asked_for() {
+        let mut d = deck_with(&[1, 2]);
+        d.hears(copy_of(2, "hi"));
+        assert_eq!((d.pending_copy.take(), d.copy_question()), (None, None));
+        d.osc52 = Osc52::On;
+        d.hears(copy_of(2, "hi"));
+        assert_eq!(d.pending_copy.take().as_deref(), Some("hi"));
+        assert_eq!(d.copy_question(), None);
+        d.hears(copy_of(7, "from no pane of this deck"));
+        assert_eq!(d.pending_copy, None);
+    }
+
+    #[test]
+    fn a_question_to_copy_is_answered_by_one_key_once_it_is_on_the_screen() {
+        let mut d = deck_with(&[1, 2]);
+        d.osc52 = Osc52::Ask;
+        d.hears(copy_of(2, "hello"));
+        assert_eq!(d.pending_copy, None, "not before the user says so");
+        // Before it was seen no key is an answer to it, nor takes it away.
+        d.on_key(accept());
+        d.on_key(key('a'));
+        assert_eq!((d.pending_copy.as_deref(), d.copy_question().is_some()), (None, true));
+        d.take_outgoing();
+        let shown = d.draw(100, 20);
+        assert!(shown.contains("pane 2 wants to set the clipboard (5 bytes)"), "{shown}");
+        // A click on the hint in the footer is the key.
+        let footer = shown.lines().find(|line| line.contains("Alt+Y")).unwrap();
+        let column = footer.chars().position(|c| c == 'A').unwrap() - 1;
+        assert_eq!(crate::ui::footer_key(&d, 100, column as u16), Some(accept()));
+        assert_eq!(crate::ui::footer_key(&d, 100, 3), None, "beside it is no key");
+        d.on_key(accept());
+        assert_eq!(d.pending_copy.take().as_deref(), Some("hello"));
+        assert_eq!(d.copy_question(), None);
+        assert_eq!(d.take_outgoing(), [], "the key was for the question");
+    }
+
+    #[test]
+    fn anything_else_takes_the_question_away_and_goes_where_it_was_going() {
+        let asked = |d: &mut Deck| {
+            d.hears(copy_of(1, "x"));
+            d.draw(100, 20);
+            d.take_outgoing();
+        };
+        let mut d = deck_with(&[1]);
+        d.osc52 = Osc52::Ask;
+        asked(&mut d);
+        d.on_key(key('y'));
+        let typed = d.take_outgoing();
+        assert!(matches!(typed[..], [ClientMsg::Key { pane: 1, .. }]), "{typed:?}");
+        assert_eq!((d.pending_copy.as_deref(), d.copy_question()), (None, None));
+        asked(&mut d);
+        d.on_paste("p");
+        assert_eq!(d.copy_question(), None);
+        asked(&mut d);
+        d.click(0);
+        assert_eq!(d.copy_question(), None);
+        d.on_key(accept());
+        assert_eq!(d.pending_copy, None, "too late");
+        // A newer request is not accepted before it has been seen, and one of a pane that is closed is gone.
+        asked(&mut d);
+        d.hears(copy_of(1, "y"));
+        d.on_key(accept());
+        assert_eq!(d.pending_copy, None);
+        d.list(&[2]);
+        assert_eq!(d.copy_question(), None);
     }
 
     #[test]

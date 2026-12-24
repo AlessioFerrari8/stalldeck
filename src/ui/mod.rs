@@ -451,6 +451,10 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     {
         *listed = overlay::leftovers_listed(f.area(), left.len());
     }
+    // The footer of this frame asks about the clipboard: the next key can answer.
+    if deck.lost.is_none() {
+        deck.copy_question_shown();
+    }
     // The question to close a pane is drawn by this frame: a `y` from now on answers it.
     if let Mode::Close { seen, .. } = &mut deck.mode {
         *seen = true;
@@ -661,6 +665,10 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         spans.extend([Span::styled(gone, theme::loud(t.bad)), Span::raw(" ".repeat(APART))]);
         spans.extend(keys);
         spans.push(Span::styled(why, theme::muted()));
+    } else if let Some(question) = copy_question(deck) {
+        spans.push(Span::styled(question, theme::loud(t.warn)));
+        spans.push(Span::raw(" ".repeat(APART)));
+        spans.extend(hint_spans(&[&COPY]));
     } else if let Some((text, chip)) = alert_bar(deck, area.width.into()) {
         spans = vec![Span::styled(text, theme::loud(t.warn))];
         if chip.is_some() {
@@ -691,7 +699,8 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
 /// How many alerts nobody has looked at, at the right end of a footer of `width` cells, and the column where that
 /// starts. Only beside the chords: a click on it opens the log.
 fn alert_count(deck: &Deck, width: usize) -> Option<(usize, String)> {
-    let free = deck.lost.is_none() && deck.mode == Mode::Normal && deck.current_flash().is_none();
+    let asked = deck.copy_question().is_some();
+    let free = !asked && deck.lost.is_none() && deck.mode == Mode::Normal && deck.current_flash().is_none();
     if !free || deck.unread == 0 {
         return None;
     }
@@ -711,6 +720,18 @@ pub fn is_alert_count(deck: &Deck, width: u16, x: u16) -> bool {
 
 /// What the alert bar offers.
 const JUMP: Hint = ("Alt+J", "jump", 9);
+
+/// What answers a program's wish to set the clipboard.
+const COPY: Hint = ("Alt+Y", "copy", 9);
+
+/// The question about the clipboard, as it stands before its hint.
+fn copy_question(deck: &Deck) -> Option<String> {
+    let (number, bytes) = deck.copy_question()?;
+    let bytes_word = if bytes == 1 { "byte" } else { "bytes" };
+    Some(format!(
+        "pane {number} wants to set the clipboard ({bytes} {bytes_word})"
+    ))
+}
 
 /// The alert that has the footer of `width` cells, as it is written there, and the column where the hint to
 /// jump starts: there is one while some pane waits and the chord is taken, which a dialog does not do. None
@@ -769,6 +790,13 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static H
 /// takes away the dialog asking for a kind.
 pub fn footer_key(deck: &Deck, width: u16, x: u16) -> Option<KeyEvent> {
     let x = usize::from(x);
+    if deck.lost.is_none()
+        && let Some(question) = copy_question(deck)
+    {
+        let at = INDENT + cells(&question) + APART;
+        let on_chip = (at..at + hint_width(&COPY) - APART).contains(&x);
+        return on_chip.then(|| KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+    }
     if let Some((_, chip)) = alert_bar(deck, width.into()) {
         let on_chip = chip.is_some_and(|at| (at..at + hint_width(&JUMP) - APART).contains(&x));
         return on_chip.then(|| clicked(JUMP.0, 0));

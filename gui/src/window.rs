@@ -291,6 +291,12 @@ impl App {
             return;
         }
         let more = self.deck.exchange(link);
+        // What a program copies, where `--osc52` lets it (spec §3.3).
+        if let Some(text) = self.deck.pending_copy.take()
+            && let Some(clipboard) = &self.clipboard
+        {
+            clipboard.store(text, false);
+        }
         let Some(way) = &self.way else { return };
         if more {
             // There may be more, after what else is waiting.

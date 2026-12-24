@@ -222,6 +222,22 @@ pub fn shown(text: &str, max: usize) -> String {
     crate::model::clip(&spaced, max)
 }
 
+/// Standard base64 with its padding.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut all = [0; 3];
+        all[..chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes([0, all[0], all[1], all[2]]);
+        for i in 0..4 {
+            let digit = DIGITS[(n >> (18 - 6 * i)) as usize & 63];
+            out.push(if i <= chunk.len() { char::from(digit) } else { '=' });
+        }
+    }
+    out
+}
+
 /// Standard base64, the padding optional; `None` for what is not that.
 pub fn base64(text: &[u8]) -> Option<Vec<u8>> {
     let bare = match text {
@@ -256,19 +272,23 @@ pub(crate) mod tests {
     use super::*;
 
     /// As a program encodes a text.
-    pub fn encode(bytes: &[u8]) -> String {
-        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let mut all = [0u8; 3];
-            all[..chunk.len()].copy_from_slice(chunk);
-            let n = u32::from_be_bytes([0, all[0], all[1], all[2]]);
-            for i in 0..4 {
-                let digit = DIGITS[(n >> (18 - 6 * i)) as usize & 63];
-                out.push(if i <= chunk.len() { digit as char } else { '=' });
-            }
+    pub use super::to_base64 as encode;
+
+    #[test]
+    fn base64_is_written_as_everybody_writes_it() {
+        // The vectors of RFC 4648.
+        for (text, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(to_base64(text.as_bytes()), want, "{text}");
         }
-        out
+        assert_eq!(to_base64(&[0xfb, 0xff, 0xbf]), "+/+/");
     }
 
     fn told(state: State, need: Option<Need>, msg: &str) -> Option<Told> {

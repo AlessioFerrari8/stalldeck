@@ -174,6 +174,8 @@ pub enum HubEvent {
     PanesChanged,
     /// The desktop is to be told this, where notifications are on. What the stats thread alerts it tells itself.
     Notify { title: String, body: String },
+    /// The program of `pane` asked to have `text` put on the clipboard.
+    Clipboard { pane: u64, text: String },
 }
 
 /// The part of a client's view that a layout keeps.
@@ -1026,8 +1028,13 @@ impl Hub {
         self.watches.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let (mut changed, mut reporting_changed) = (false, false);
         let mut alerts = Vec::new();
+        let mut dropped = Vec::new();
         for (i, pane) in self.panes.iter().enumerate() {
             let news = pane.take_news();
+            // What was dropped a while ago can be due to be told, with nothing new from the pane.
+            if let Some(n) = self.watches.get_mut(&pane.id).and_then(|w| w.tell_dropped(now)) {
+                dropped.push((pane.id, who(i, pane), n));
+            }
             if news.is_empty() {
                 continue;
             }
@@ -1042,6 +1049,15 @@ impl Hub {
                 }
             }
             reporting_changed |= reported != watch.reports();
+            watch.dropped(news.copies_dropped);
+            if let Some(text) = news.copy
+                && watch.copy(now)
+            {
+                self.events.push(HubEvent::Clipboard { pane: pane.id, text });
+            }
+            if let Some(n) = watch.tell_dropped(now) {
+                dropped.push((pane.id, who.clone(), n));
+            }
             for note in news.notes {
                 if !watch.notify(now) {
                     continue;
@@ -1056,6 +1072,12 @@ impl Hub {
         }
         for (pane, level, title, body) in alerts {
             self.announce(pane, level, title, body);
+        }
+        for (pane, who, n) in dropped {
+            let requests = if n == 1 { "request" } else { "requests" };
+            let body = format!("{n} {requests} to set the clipboard dropped: too large or too many");
+            // Said in the log, with no bell: nothing waits for it.
+            self.alert(Some(pane), LogLevel::Warn, format!("{who} clipboard"), body);
         }
         if reporting_changed {
             self.publish_panes();
@@ -3450,6 +3472,41 @@ mod tests {
         h.screen = vec![reading(LimitAgent::Claude, window, 100.0, resets, Source::Screen, now)];
         h.warn_limits(now, rome());
         assert_eq!(h.log.back().unwrap().body, "weekly limit reached · resets Sat 09:00");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_program_sets_the_clipboard_once_a_second_and_the_log_counts_the_rest() {
+        let mut h = hub();
+        let script = "printf '\\033]52;c;aGk=\\007'; echo one; read x; \
+                      printf '\\033]52;c;eW8=\\007\\033]52;c;eW8=\\007'; echo two; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        let t0 = Instant::now();
+        shows(&h, i, "one");
+        h.hear_programs(t0, Utc::now());
+        let text = "hi".into();
+        assert_eq!(h.take_events(), [HubEvent::Clipboard { pane: id, text }]);
+        h.panes[i].write(b"\r");
+        shows(&h, i, "two");
+        h.hear_programs(t0 + Duration::from_millis(500), Utc::now());
+        let events = h.take_events();
+        assert!(
+            events.iter().all(|e| matches!(e, HubEvent::Alert(_))),
+            "no bell and nothing for the clipboard: {events:?}"
+        );
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.level, entry.body.as_str()),
+            (
+                Some(id),
+                LogLevel::Warn,
+                "2 requests to set the clipboard dropped: too large or too many"
+            )
+        );
+        assert!(entry.title.ends_with(" clipboard"), "{}", entry.title);
         stop(&mut h);
     }
 

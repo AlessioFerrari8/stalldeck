@@ -178,6 +178,17 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
     let pane = frames.panes.iter().find(|(_, r)| r.contains(at));
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            // A click on the hint that accepts a program's clipboard is its key; any other takes the question away.
+            if deck.copy_question().is_some() {
+                let key = frames
+                    .footer
+                    .contains(at)
+                    .then(|| ui::footer_key(deck, frames.footer.width, at.x - frames.footer.x));
+                if let Some(Some(key)) = key {
+                    return deck.on_key(key);
+                }
+                deck.drop_copy();
+            }
             if deck.mode == Mode::NewKind {
                 // The dialog asks which one: a click in it answers, and one beside it takes it away.
                 let (dialog, kinds) = ui::overlay::new_agent_places(area, deck);

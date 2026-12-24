@@ -526,6 +526,66 @@ fn a_bell_rings_unless_it_is_not_to() {
 }
 
 #[test]
+fn a_programs_clipboard_reaches_the_terminal_only_when_told_to() {
+    // "hi", encoded anew.
+    const SET: &str = "\x1b]52;c;aGk=\x07";
+    for flags in [&[][..], &["--osc52", "on"], &["--osc52", "ask"]] {
+        let scene = Scene::new("sig-clipboard");
+        let copy = DaemonMsg::Clipboard {
+            pane: 1,
+            text: "hi".into(),
+        };
+        let listener = Listener::bind(scene.socket()).unwrap();
+        std::thread::spawn(move || {
+            let pane = PaneMeta {
+                id: 1,
+                kind: WireKind::Shell,
+                cwd: "/tmp".into(),
+                name: None,
+                title: String::new(),
+                pid: None,
+                exited: false,
+                exit_code: None,
+                rows: 24,
+                cols: 80,
+                history: 0,
+                last_session: None,
+                spawned_at: DateTime::UNIX_EPOCH,
+                workspace: None,
+                busy: None,
+            };
+            let conn = welcomed(&listener, vec![pane]);
+            write_frame(&conn, &copy).unwrap();
+            // A flash after it says that it has been taken.
+            let alert = LogEntryView {
+                at: DateTime::UNIX_EPOCH,
+                pane: None,
+                level: WireLevel::Info,
+                title: "after".into(),
+                body: "it".into(),
+            };
+            write_frame(&conn, &DaemonMsg::Alert(alert)).unwrap();
+            while read_frame(&conn, FRAME_MAX).is_ok() {}
+        });
+        let mut deck = OnTerminal::start(scene.deck(flags));
+        match flags.last() {
+            Some(&"ask") => {
+                wait_for("the question", || deck.shows("wants to set the clipboard"));
+                assert!(!deck.shows(SET), "not before the answer");
+                // Alt+Y.
+                deck.types("\x1by");
+                wait_for("the text", || deck.shows(SET));
+            }
+            Some(_) => wait_for("the text", || deck.shows(SET)),
+            None => wait_for("the alert", || deck.shows("after")),
+        }
+        deck.types(&format!("{PREFIX}q"));
+        assert_eq!(deck.ends(), 0);
+        assert_eq!(deck.shows(SET), !flags.is_empty(), "{flags:?}");
+    }
+}
+
+#[test]
 fn leaving_with_summary_says_what_each_session_cost() {
     let scene = Scene::new("sig-summary");
     let at = DateTime::UNIX_EPOCH;

@@ -4145,3 +4145,18 @@ fn a_finish_is_marked_until_a_client_has_the_pane_before_its_user() {
     client.send(&ClientMsg::Paste { pane, text: " ".into() });
     finished(&mut client, pane, false);
 }
+
+#[test]
+fn what_a_program_copies_is_sent_to_the_clients() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    let Some((_, args)) = testing::script("printf '\\033]52;c;aGk=\\007'; sleep 30", None) else {
+        return;
+    };
+    client.request(new_pane(WireKind::Shell, args));
+    let text = client.recv_until("the text", |msg| match msg {
+        DaemonMsg::Clipboard { text, .. } => Some(text),
+        _ => None,
+    });
+    assert_eq!(text, "hi");
+}
