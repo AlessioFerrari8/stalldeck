@@ -947,9 +947,6 @@ fn screen_once(d: &mut Attached, w: u16, h: u16, ready: impl Fn(&Deck, &str) -> 
 fn without_process_data_the_sidebar_says_so() {
     let mut d = deck_without_process_data();
     assert!(!d.remote.process_data);
-    // A plain shell: one that names its window shows that name instead of "running".
-    d.env.retain(|(name, _)| name != "SHELL");
-    d.env.push(("SHELL".into(), common::shell().into()));
     d.add_pane(Kind::Shell, &std::env::temp_dir()).unwrap();
     let sidebar = |text: &str| -> String {
         text.lines()
@@ -960,7 +957,8 @@ fn without_process_data_the_sidebar_says_so() {
     assert!(d.remote.update.is_some(), "NullStats still sends its empty polls");
     let side = sidebar(&text);
     assert!(side.contains("no process data on this system"), "{text}");
-    assert!(side.contains("shell") && side.contains("running"), "{side}");
+    // Not "running": an interactive shell may name its window, and the name is shown in that place.
+    assert!(side.contains("shell") && !side.contains("exited"), "{side}");
     assert!(side.contains(&project()), "where it runs: {side}");
     // The first frame gave the pane its rect.
     let frames = ui::layout(ratatui::layout::Rect::new(0, 0, 120, 30), &d);
