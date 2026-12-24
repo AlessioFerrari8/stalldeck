@@ -301,6 +301,7 @@ impl Shared {
     }
 
     fn save_layout(&self, client: &Client, name: &str) -> Result<ReplyBody> {
+        ensure!(!layout::is_last(name), layout::LAST_IS_KEPT);
         let dir = self.layouts_dir(name)?;
         let layout = self.with_hub(|hub, audience| hub.snapshot(audience.view_of(client.id).into()));
         let file = layout::save(&dir, name, &layout)?;

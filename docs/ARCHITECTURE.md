@@ -298,7 +298,7 @@ characters; without one the project is shown.
 
 A `Layout` is `{ version: 1, panes: [{ kind, cwd, name, session }], focus, grid, sidebar }`, in
 `$XDG_CONFIG_HOME/stalldeck/layouts`, else `~/.config/stalldeck/layouts`. A name is 1 to 64 of
-`A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so it cannot leave the folder. A
+`A-Z a-z 0-9 . _ -`, not starting with a dot and without `..`, so it cannot leave the folder; `last`, in any case of the letters, can be loaded but not saved by a client. A
 save writes a temporary file and renames it, so a crash leaves the old file or the new one.
 
 The daemon saves and loads them. Focus, grid and sidebar are a client's, so each client reports

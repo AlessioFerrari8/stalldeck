@@ -2007,6 +2007,19 @@ fn a_layout_is_saved_with_the_view_of_the_client_that_asks() {
     assert_eq!(saved(&mut silent, "c"), (2, false, false), "the last one reported");
 }
 
+/// A client of another version may ask for it. What the daemon keeps there is to stay the last deck.
+#[test]
+fn no_client_saves_a_layout_as_last() {
+    let dir = TempDir::new("save-last");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut client = TestClient::attach(&daemon);
+    client.shell();
+    for name in ["last", "Last"] {
+        let refused = client.ask(Request::SaveLayout { name: name.into() }).unwrap_err();
+        assert!(refused.contains("another name"), "{refused}");
+    }
+}
+
 #[test]
 fn a_restart_keeps_the_remembered_focus() {
     let daemon = daemon();

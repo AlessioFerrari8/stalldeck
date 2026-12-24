@@ -870,6 +870,10 @@ impl Deck {
                             self.flash("use letters, digits, . _ -");
                             return Action::None;
                         }
+                        if layout::is_last(name) {
+                            self.flash(layout::LAST_IS_KEPT);
+                            return Action::None;
+                        }
                         self.mode = Mode::Normal;
                         self.save_layout(name);
                     }
@@ -1088,11 +1092,7 @@ impl Deck {
                 }
             }
             KeyCode::Char('$') => self.mode = Mode::Costs,
-            KeyCode::Char('w') => {
-                self.mode = Mode::SaveLayout {
-                    input: layout::LAST.into(),
-                }
-            }
+            KeyCode::Char('w') => self.mode = Mode::SaveLayout { input: String::new() },
             KeyCode::Char('!') => {
                 self.unread = 0;
                 self.mode = Mode::Log { sel: 0 };
@@ -2491,8 +2491,7 @@ mod tests {
         d.focus_index(1);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         d.command(KeyCode::Char('w'));
-        assert_eq!(d.mode, Mode::SaveLayout { input: "last".into() });
-        d.on_key(ctrl('u'));
+        assert_eq!(d.mode, Mode::SaveLayout { input: String::new() });
         for c in "demo".chars() {
             d.on_key(key(c));
         }
@@ -2509,7 +2508,6 @@ mod tests {
         assert_eq!(d.current_flash(), Some("layout saved as demo"));
 
         d.command(KeyCode::Char('w'));
-        d.on_key(ctrl('u'));
         for c in "../x".chars() {
             d.on_key(key(c));
         }
@@ -2520,6 +2518,34 @@ mod tests {
         assert!(d.take_outgoing().is_empty());
         d.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(d.mode, Mode::Normal);
+    }
+
+    /// The daemon writes that file at the next change of the panes, over whatever was saved there.
+    #[test]
+    fn a_layout_cannot_be_saved_as_last() {
+        let mut d = deck_with(&[1]);
+        d.remote.layouts_dir = Some("/c/layouts".into());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        d.command(KeyCode::Char('w'));
+        d.on_key(enter);
+        assert_eq!(d.mode, Mode::SaveLayout { input: String::new() }, "nor under no name");
+        for name in ["last", "LAST", " last "] {
+            d.on_key(ctrl('u'));
+            for c in name.chars() {
+                d.on_key(key(c));
+            }
+            d.on_key(enter);
+            assert!(
+                d.current_flash().is_some_and(|f| f.contains("another name")),
+                "{name:?}"
+            );
+            assert_eq!(
+                d.mode,
+                Mode::SaveLayout { input: name.into() },
+                "the name can be changed"
+            );
+        }
+        assert!(d.take_outgoing().is_empty());
     }
 
     #[test]

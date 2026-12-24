@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 /// The format written today. A file with another version is refused, not guessed at.
 pub const VERSION: u32 = 1;
-/// The layout written every time the deck ends normally.
+/// The layout the daemon keeps up to date by itself, at every change of the panes.
 pub const LAST: &str = "last";
+/// Why no layout is saved under that name.
+pub const LAST_IS_KEPT: &str = "the daemon writes `last` itself: use another name";
 /// The longest layout name.
 pub const NAME_MAX: usize = 64;
 /// The largest layout file read. One of a hundred panes is some 20 KB.
@@ -57,6 +59,11 @@ pub fn valid_name(s: &str) -> bool {
         && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether `name` is the file of [`LAST`], also where a file system does not tell `Last` from it.
+pub fn is_last(name: &str) -> bool {
+    name.eq_ignore_ascii_case(LAST)
 }
 
 /// That `name` can be one, or an error that says what a name is.

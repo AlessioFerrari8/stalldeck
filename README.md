@@ -144,8 +144,8 @@ all. stalldeck does not protect one pane, or itself, from your own programs.
 ## Layouts
 
 A layout is the deck's panes (kind, directory, name, the id of the agent's last session), the
-focused one and the view. `Ctrl-]` `w` saves one. `last` is kept up to date on its own, and
-closing every pane leaves it as it was with the last one.
+focused one and the view. `Ctrl-]` `w` saves one. `last` is kept up to date on its own, so it
+cannot be chosen as a name, and closing every pane leaves it as it was with the last one.
 
 ```sh
 stalldeck --last                    # what was open last, every agent starting afresh
