@@ -145,7 +145,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             let w = 60.min(area.width.saturating_sub(8)).max(26);
             let mut lines = vec![input_line("start in  ", input, w)];
             let home = platform::home_dir(&platform::process_env);
-            // What Tab or ↑↓ offered; before either, the recent directories ↑ would give.
+            // What Tab or ↑↓ offered; before either, the recent directories ↑↓ would give.
             let (heading, shown, sel) = if cands.is_empty() {
                 let recent: Vec<String> = deck
                     .recent_dirs()

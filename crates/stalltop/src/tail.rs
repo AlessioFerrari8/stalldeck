@@ -5,6 +5,24 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Opens `path` if it is a regular file, through a link too. A FIFO would hold the reader until
+/// someone wrote to it and a device may never end, and whoever can write beside the transcripts,
+/// an agent too, can put one there.
+fn open_regular(path: &Path) -> io::Result<File> {
+    // Asked before opening, which on a FIFO would already wait.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    File::open(path)
+}
+
+/// The text of the regular file at `path`.
+pub fn read_regular(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_regular(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 pub struct TailRead {
     /// Complete new lines (without the trailing newline).
     pub lines: Vec<String>,
@@ -35,7 +53,7 @@ impl JsonlTail {
     }
 
     pub fn read_new(&mut self) -> io::Result<TailRead> {
-        let mut file = File::open(&self.path)?;
+        let mut file = open_regular(&self.path)?;
         let meta = file.metadata()?;
         let mut reset = false;
         if meta.len() < self.offset || self.inode.is_some_and(|i| i != meta.ino()) {
@@ -115,6 +133,25 @@ mod tests {
         let r = t.read_new().unwrap();
         assert!(r.reset);
         assert_eq!(r.lines, ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn what_is_no_regular_file_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("t.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tail = JsonlTail::new(&fifo).read_new().is_err();
+            done.send((tail, read_regular(&fifo).is_err()))
+        });
+        assert_eq!(told.recv_timeout(std::time::Duration::from_secs(5)), Ok((true, true)));
     }
 
     #[test]

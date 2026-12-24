@@ -3,7 +3,7 @@
 
 use crate::client::{Effect, End, Incoming, Link, Opened, Remote, no_answer};
 use crate::hub::plain;
-use crate::model::{project_name, table};
+use crate::model::{Status, pane_status, project_name, table};
 use crate::platform::{self, SocketId};
 use crate::proto::{DaemonMsg, Depth, PaneMeta, Request, TermCaps};
 use crate::pty::Kind;
@@ -73,33 +73,39 @@ pub fn ls(place: &Place, out: &mut dyn Write) -> Result<()> {
         bail!(no_daemon(place.socket()));
     };
     let until = Instant::now() + ANSWER;
-    let panes = loop {
+    let (mut remote, mut panes) = (Remote::new(), Vec::new());
+    loop {
         match next(&mut link, place, until)? {
-            Incoming::Msg(DaemonMsg::Panes(panes)) => break panes,
+            // The first messages end with the limits, after what each agent is doing.
+            Incoming::Msg(DaemonMsg::Limits(_)) => break,
+            Incoming::Msg(DaemonMsg::Panes(listed)) => panes = listed,
             Incoming::End(end) => return Err(ended(place, &end)),
-            _ => {}
+            incoming => {
+                remote.take(incoming);
+            }
         }
-    };
+    }
     link.detach(ANSWER);
     // Whoever reads the list may have had enough of it (`stalldeck ls | head -1`).
-    let _ = out.write_all(list(&panes).as_bytes());
+    let _ = out.write_all(list(&panes, &remote).as_bytes());
     Ok(())
 }
 
-/// One aligned line per pane: its number, kind, name or project, folder, whether it runs, process, size
-/// in columns and rows, and rows of history.
-fn list(panes: &[PaneMeta]) -> String {
+/// One aligned line per pane: its number, kind, name or project, folder, what it is doing, process,
+/// size in columns and rows, and rows of history.
+fn list(panes: &[PaneMeta], remote: &Remote) -> String {
     if panes.is_empty() {
         return "no panes are open\n".into();
     }
     let row = |(i, pane): (usize, &PaneMeta)| {
         let project = || project_name(Path::new(&pane.cwd));
         let state = match (pane.exited, pane.exit_code) {
-            (false, _) => match pane.busy {
-                Some(true) => "working".into(),
-                Some(false) => "idle".into(),
-                None => "running".into(),
-            },
+            (false, _) => {
+                let known = remote.session(pane.id).map(|session| &session.status);
+                pane_status(known, pane.busy, false)
+                    .map_or("running", Status::label)
+                    .into()
+            }
             (true, Some(code)) => format!("exited ({code})"),
             (true, None) => "exited".into(),
         };
@@ -258,10 +264,11 @@ pub fn write_summary(out: &mut dyn Write, summary: &[String]) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Agent, Session};
     use crate::platform::testing::{Endpoint, endpoint, in_thread, mode_of, set_mode};
     use crate::proto::{
-        ClientMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId, StatsView,
-        WireKind, decode, read_frame, write_frame,
+        ClientMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId, SessionView,
+        StatsView, WireKind, decode, read_frame, write_frame,
     };
     use crate::transport::{Conn, Listener};
     use chrono::{TimeZone, Utc};
@@ -661,14 +668,55 @@ mod tests {
             let late = door.next();
             write_frame(&late, &HandshakeAnswer::Leaving).unwrap();
             let next = door.replaced();
-            // `ls` leaves once it has the panes: whatever came after them could find nobody there.
-            tell(&next.welcome(2), &[DaemonMsg::Panes(vec![pane(1)])]);
+            // `ls` leaves once it has the limits: whatever came after them could find nobody there.
+            tell(&next.welcome(2), &first(1.0));
         });
         let from = Instant::now();
         let mut out = Vec::new();
         ls(&daemon.place, &mut out).unwrap();
         assert!(from.elapsed() < END / 2, "{:?}", from.elapsed());
         assert!(out.starts_with(b"1  shell  site  /work/site"), "{out:?}");
+        daemon.done.recv_timeout(SOON).unwrap();
+    }
+
+    #[test]
+    fn ls_says_what_each_agent_is_doing() {
+        let daemon = scripted(|conn| {
+            read_frame(&conn, FRAME_MAX).unwrap();
+            write_frame(&conn, &welcome(1)).unwrap();
+            let claude = |id, busy| PaneMeta {
+                kind: WireKind::Claude,
+                busy,
+                ..pane(id)
+            };
+            let at = Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap();
+            let session = |id: &str, status| {
+                let session = Session::new(Agent::Claude, id, Path::new("/work/site"), at, status);
+                SessionView::from(&session)
+            };
+            let needs_you = Status::NeedsYou {
+                what: "Bash: ls".into(),
+                since: at,
+            };
+            let panes = DaemonMsg::Panes(vec![claude(1, None), claude(2, Some(true)), claude(3, None)]);
+            let stats = DaemonMsg::Stats(StatsView {
+                at,
+                sessions: vec![session("a", needs_you), session("b", Status::Idle)],
+                links: vec![(1, 0), (2, 1)],
+                ledger: vec![],
+                levels: vec![],
+            });
+            let limits = DaemonMsg::Limits(LimitsView { agents: vec![] });
+            tell(&conn, &[panes, stats, limits]);
+        });
+        let mut out = Vec::new();
+        ls(&daemon.place, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let states: Vec<_> = out.lines().collect();
+        assert!(states[0].contains("  needs you  "), "{out}");
+        // Its files say idle, and it prints.
+        assert!(states[1].contains("  working  "), "{out}");
+        assert!(states[2].contains("  running  "), "nothing is known of it: {out}");
         daemon.done.recv_timeout(SOON).unwrap();
     }
 
@@ -767,7 +815,7 @@ mod tests {
 
     #[test]
     fn the_list_has_a_line_for_each_pane() {
-        assert_eq!(list(&[]), "no panes are open\n");
+        assert_eq!(list(&[], &Remote::new()), "no panes are open\n");
         let named = PaneMeta {
             kind: WireKind::Claude,
             name: Some("api\u{1b}[2J\nx".into()),
@@ -783,7 +831,7 @@ mod tests {
             cols: 100,
             ..pane(9)
         };
-        let out = list(&[pane(4), named, gone]);
+        let out = list(&[pane(4), named, gone], &Remote::new());
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
         assert_eq!(

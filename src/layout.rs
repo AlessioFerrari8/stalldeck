@@ -82,6 +82,11 @@ fn path(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{name}.json")))
 }
 
+/// Whether there is a layout of this name in `dir`.
+pub fn exists(dir: &Path, name: &str) -> bool {
+    path(dir, name).is_ok_and(|file| file.exists())
+}
+
 /// Writes `l` as `<dir>/<name>.json`, creating `dir` if needed. Both are for this user only: the names of
 /// the folders and the ids of the sessions say what somebody works on. The file is written beside its place
 /// and then renamed over it, so a crash never leaves half a layout. Of several processes that write it at the

@@ -1,8 +1,7 @@
 //! Gemini CLI: liveness from running processes, activity from the chat files in
 //! `tmp/<project id>/chats/`. Two chat formats exist: append-only `session-*.jsonl`
-//! (Gemini CLI 0.60+) and whole-file `session-*.json` (older versions). See
-//! docs/DATA-SOURCES.md. Gemini CLI does not expose a permission state, so sessions
-//! are only working / idle / ended.
+//! (Gemini CLI 0.60+) and whole-file `session-*.json` (older versions). Gemini CLI does
+//! not expose a permission state, so sessions are only working / idle / ended.
 
 use super::pair::{Log as SessionLog, SLACK, Writer, pair};
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
@@ -10,7 +9,7 @@ use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, 
 use crate::pricing::cost_usd_at;
 use crate::procfs::{ProcInfo, ProcessTable};
 use crate::status::{gemini_status, keep_dead};
-use crate::tail::JsonlTail;
+use crate::tail::{JsonlTail, read_regular};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -420,7 +419,7 @@ impl GeminiProvider {
         if self.chats.get(path).is_some_and(|c| c.modified == modified) {
             return;
         }
-        if let Some(chat) = std::fs::read_to_string(path).ok().and_then(|s| parse_chat(&s)) {
+        if let Some(chat) = read_regular(path).ok().and_then(|s| parse_chat(&s)) {
             let source = Source::Whole;
             self.chats.insert(path.to_path_buf(), Cached { modified, source, chat });
         }
@@ -448,7 +447,7 @@ impl GeminiProvider {
     }
 
     fn read_projects(&self) -> HashMap<PathBuf, String> {
-        std::fs::read_to_string(self.root.join("projects.json"))
+        read_regular(&self.root.join("projects.json"))
             .map(|s| parse_projects(&s))
             .unwrap_or_default()
     }

@@ -1,6 +1,6 @@
 //! Codex CLI: liveness from running processes, activity from the rollout files in
-//! `sessions/YYYY/MM/DD/rollout-*.jsonl`. See docs/DATA-SOURCES.md. Codex does not
-//! persist approval prompts, so sessions are working / idle / limited / ended.
+//! `sessions/YYYY/MM/DD/rollout-*.jsonl`. Codex does not persist approval prompts, so
+//! sessions are working / idle / limited / ended.
 
 use super::pair::{Log, SLACK, Writer, pair};
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};

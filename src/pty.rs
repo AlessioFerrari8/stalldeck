@@ -33,6 +33,29 @@ const CODE_WITHIN: Duration = Duration::from_secs(1);
 /// answer that comes in pieces.
 pub const BUSY_FOR: Duration = Duration::from_secs(2);
 
+/// What describes the terminal or multiplexer the daemon was started in. A pane is neither, and a
+/// program that believes it is would act on that one: `tmux` typed in a pane would drive the
+/// session outside, or fail once it is gone.
+const TERMINAL_VARS: [&str; 17] = [
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "WINDOW",
+    "ZELLIJ",
+    "ZELLIJ_PANE_ID",
+    "ZELLIJ_SESSION_NAME",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "VTE_VERSION",
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "WEZTERM_PANE",
+    "WT_SESSION",
+    "WINDOWID",
+    "LINES",
+    "COLUMNS",
+];
+
 /// The longest session id that is taken for one. Those of the agents are UUIDs, of 36 characters.
 const SESSION_MAX: usize = 128;
 
@@ -434,6 +457,9 @@ impl Pane {
         cmd.args(args);
         cmd.cwd(cwd);
         env.apply(&mut cmd, std::env::vars_os().map(|(name, _)| name));
+        TERMINAL_VARS.iter().for_each(|name| {
+            cmd.env_remove(name);
+        });
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if let Some(socket) = socket {

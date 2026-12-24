@@ -1,5 +1,5 @@
 //! Claude Code: live state from `sessions/<pid>.json`, activity from
-//! `projects/<encoded-cwd>/<sessionId>.jsonl`. See docs/DATA-SOURCES.md.
+//! `projects/<encoded-cwd>/<sessionId>.jsonl`.
 
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on};
 use crate::limits::{LimitHit, parse_limit};
@@ -7,7 +7,7 @@ use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, 
 use crate::pricing::cost_usd;
 use crate::procfs::ProcessTable;
 use crate::status::{ClaudeFacts, LiveState, claude_status, keep_dead};
-use crate::tail::JsonlTail;
+use crate::tail::{JsonlTail, read_regular};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -422,7 +422,7 @@ impl ClaudeProvider {
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .filter_map(|p| read_regular(&p).ok())
             .filter_map(|s| parse_session_file(&s))
             .collect()
     }

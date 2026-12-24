@@ -69,6 +69,24 @@ fn a_listed_variable_the_client_lacks_is_unset() {
 }
 
 #[test]
+fn a_pane_is_not_the_terminal_the_daemon_was_started_in() {
+    let scene = Scene::new("e-terminal");
+    let own = [
+        ("TMUX", "/tmp/tmux-1000/default,1,0"),
+        ("TMUX_PANE", "%2"),
+        ("STY", "1.screen"),
+        ("TERM_PROGRAM", "tmux"),
+        ("VTE_VERSION", "8003"),
+    ];
+    let _daemon = daemon_with(&scene, &own);
+    let mut client = scene.attach();
+    let echo = r#"echo "${TMUX-none} ${TMUX_PANE-none} ${STY-none} ${TERM_PROGRAM-none} ${VTE_VERSION-none}""#;
+    let pane = open(&mut client, request(WireKind::Shell, &["-c", echo], &[]));
+    client.show(pane);
+    client.picture_until(pane, "no terminal", |rows| rows[0] == "none none none none none");
+}
+
+#[test]
 fn an_agent_is_looked_for_on_the_clients_path() {
     let scene = Scene::new("e-path");
     let _daemon = daemon_with(&scene, &[]);

@@ -316,14 +316,8 @@ impl Info {
     }
 
     pub fn status(&self) -> Option<&Status> {
-        const WORKING: Status = Status::Working { quiet_secs: 0 };
-        let judged = self.busy.filter(|_| !self.exited);
-        let judged = judged.map(|busy| if busy { &WORKING } else { &Status::Idle });
-        match (self.session.as_ref().map(|s| &s.status), judged) {
-            // Its files say idle until something is written to them again.
-            (Some(Status::Idle), Some(printing)) => Some(printing),
-            (known, judged) => known.or(judged),
-        }
+        let known = self.session.as_ref().map(|s| &s.status);
+        fmt::pane_status(known, self.busy, self.exited)
     }
 
     pub fn needs_you(&self) -> bool {

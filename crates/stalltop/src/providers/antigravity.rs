@@ -3,14 +3,13 @@
 //! say where the session runs: that comes from `log/cli-*.log`, which names the
 //! workspace of each `agy` process and the conversations it created. Like Gemini CLI it
 //! exposes no permission state, so sessions are only working / idle / ended.
-//! See docs/DATA-SOURCES.md.
 
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
 use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, Session, TokenUsage, into_session};
 use crate::pricing::cost_usd_at;
 use crate::procfs::{ProcInfo, ProcessTable};
 use crate::status::{gemini_status, keep_dead};
-use crate::tail::JsonlTail;
+use crate::tail::{JsonlTail, read_regular};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -239,7 +238,7 @@ impl AntigravityProvider {
             return;
         };
         for entry in dir.flatten() {
-            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+            if let Ok(text) = read_regular(&entry.path()) {
                 self.workspaces.extend(parse_log(&text));
             }
         }

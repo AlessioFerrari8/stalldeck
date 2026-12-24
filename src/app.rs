@@ -156,8 +156,11 @@ enum Asked {
     /// Another change of the panes.
     Panes,
     Rename,
-    /// The layout is saved under this name.
-    Save(String),
+    /// The layout is saved under this name. `replaces` when one of that name was there.
+    Save {
+        name: String,
+        replaces: bool,
+    },
     /// Which programs a daemon that is gone has left running, for the dialog.
     Leftovers,
     EndLeftovers,
@@ -633,7 +636,10 @@ impl Deck {
                 }
             }
             (Asked::Load, Ok(ReplyBody::Loaded { ui })) => self.start_from(ui.into()),
-            (Asked::Save(name), Ok(_)) => self.flash(format!("layout saved as {name}")),
+            (Asked::Save { name, replaces: false }, Ok(_)) => self.flash(format!("layout saved as {name}")),
+            (Asked::Save { name, replaces: true }, Ok(_)) => {
+                self.flash(format!("layout {name} saved over the one of that name"))
+            }
             (Asked::Leftovers, Ok(ReplyBody::Leftovers(left))) => self.offer_to_end(left),
             (Asked::EndLeftovers, Ok(ReplyBody::LeftoversEnded(ended))) => self.tell_ended(ended),
             (_, Ok(_)) => {}
@@ -871,8 +877,14 @@ impl Deck {
         }
         // The view that is saved is the one the daemon was last told.
         self.report_view();
+        let replaces = self
+            .remote
+            .layouts_dir
+            .as_deref()
+            .is_some_and(|dir| layout::exists(dir, name));
         let req = Request::SaveLayout { name: name.into() };
-        self.ask(Asked::Save(name.into()), req);
+        let name = name.into();
+        self.ask(Asked::Save { name, replaces }, req);
     }
 
     /// The directories the new pane dialog offers.
@@ -1138,8 +1150,8 @@ impl Deck {
                 }
                 if !cands.is_empty() {
                     let last = cands.len() - 1;
-                    // The list is newest first: ↑ goes back in time, ↓ forward.
-                    let s = match (key.code == KeyCode::Up, sel) {
+                    // The list is drawn newest first from the top: ↓ goes down it, back in time.
+                    let s = match (key.code == KeyCode::Down, sel) {
                         (_, None) => 0,
                         (true, Some(s)) => (s + 1).min(last),
                         (false, Some(s)) => s.saturating_sub(1),
@@ -2981,14 +2993,20 @@ mod tests {
             Mode::NewDir { input, .. } => PathBuf::from(input),
             other => panic!("{other:?}"),
         };
-        d.on_key(up);
-        assert_eq!(input(&d), newest.path(), "the newest pane first");
-        d.on_key(up);
-        assert_eq!(input(&d), std::env::temp_dir());
-        d.on_key(up);
-        assert_eq!(input(&d), std::env::temp_dir(), "it stops at the oldest");
         d.on_key(down);
+        assert_eq!(
+            input(&d),
+            newest.path(),
+            "the top of the list, which is the newest pane"
+        );
+        d.on_key(down);
+        assert_eq!(input(&d), std::env::temp_dir(), "the row below");
+        d.on_key(down);
+        assert_eq!(input(&d), std::env::temp_dir(), "it stops at the oldest");
+        d.on_key(up);
         assert_eq!(input(&d), newest.path());
+        d.on_key(up);
+        assert_eq!(input(&d), newest.path(), "and at the top");
     }
 
     #[test]
@@ -3026,6 +3044,33 @@ mod tests {
         d.on_key(key('r'));
         let typed = key('r').into();
         assert_eq!(d.take_outgoing(), [ClientMsg::Key { pane: 1, key: typed }]);
+    }
+
+    #[test]
+    fn saving_over_a_layout_says_so() {
+        let dir = TempDir::new("app-over");
+        let empty = layout::Layout {
+            version: layout::VERSION,
+            sidebar: true,
+            grid: false,
+            focus: 0,
+            panes: vec![],
+        };
+        layout::save(dir.path(), "demo", &empty).unwrap();
+        let mut d = deck_with(&[1]);
+        d.remote.layouts_dir = Some(dir.path().into());
+        d.command(KeyCode::Char('w'));
+        for c in "demo".chars() {
+            d.on_key(key(c));
+        }
+        d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let sent = d.take_outgoing();
+        let [_, ClientMsg::Req { id, .. }] = &sent[..] else {
+            panic!("the view and the request: {sent:?}");
+        };
+        let result = Ok(ReplyBody::Saved(dir.path().join("demo.json").display().to_string()));
+        d.hears(DaemonMsg::Reply { id: *id, result });
+        assert_eq!(d.current_flash(), Some("layout demo saved over the one of that name"));
     }
 
     #[test]

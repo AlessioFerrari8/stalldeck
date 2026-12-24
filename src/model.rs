@@ -117,6 +117,19 @@ impl Status {
     }
 }
 
+/// What a pane is doing: what its session's files say and, for the agents judged by their output
+/// (`busy`), whether it prints. `None` when nothing is known of it.
+pub fn pane_status(session: Option<&Status>, busy: Option<bool>, exited: bool) -> Option<&Status> {
+    const WORKING: Status = Status::Working { quiet_secs: 0 };
+    let judged = busy.filter(|_| !exited);
+    let judged = judged.map(|busy| if busy { &WORKING } else { &Status::Idle });
+    match (session, judged) {
+        // Its files say idle until something is written to them again.
+        (Some(Status::Idle), Some(printing)) => Some(printing),
+        (known, judged) => known.or(judged),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     Prompt,
