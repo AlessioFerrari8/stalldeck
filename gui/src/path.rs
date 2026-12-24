@@ -6,7 +6,7 @@ use stalldeck::platform;
 use stalldeck::pty::Kind;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 /// How long the shell is given: one that asks something or starts a lot must not hold up the first pane.
@@ -14,14 +14,25 @@ const WITHIN: Duration = Duration::from_secs(5);
 /// Stands before and after the answer, as start-up files print things of their own.
 const MARK: &str = "=stalldeck-path=";
 
-/// The `PATH` of the user's terminals, from their login shell. `None` when it does not say in time.
-pub fn of_shell() -> Option<String> {
-    let shell = platform::process_env("SHELL")?.into_string().ok()?;
-    let own = std::env::var("PATH").unwrap_or_default();
-    ask(&shell, WITHIN).map(|path| with(&path, &own))
+/// What came of asking the shell.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    Path(String),
+    /// It did not say in time.
+    Late,
 }
 
-fn ask(shell: &str, within: Duration) -> Option<String> {
+/// The `PATH` of the user's terminals, from their login shell. `None` when there is no shell to tell it.
+pub fn of_shell() -> Option<Answer> {
+    let shell = platform::process_env("SHELL")?.into_string().ok()?;
+    let own = std::env::var("PATH").unwrap_or_default();
+    Some(match ask(&shell, WITHIN)? {
+        Answer::Path(path) => Answer::Path(with(&path, &own)),
+        Answer::Late => Answer::Late,
+    })
+}
+
+fn ask(shell: &str, within: Duration) -> Option<Answer> {
     let mut command = Command::new(shell);
     // `-i`, since that is what reads `~/.bashrc`.
     command.args(["-ilc", &format!("printf '%s%s%s' '{MARK}' \"$PATH\" '{MARK}'")]);
@@ -45,12 +56,26 @@ fn ask(shell: &str, within: Duration) -> Option<String> {
         }
     };
     std::thread::Builder::new().name("path".into()).spawn(read).ok()?;
-    let path = told.recv_timeout(within).ok();
-    if path.is_none() {
-        let _ = child.kill();
-    }
+    let answer = match told.recv_timeout(within) {
+        Ok(path) => Some(Answer::Path(path)),
+        Err(RecvTimeoutError::Timeout) => Some(Answer::Late),
+        // It ended without saying.
+        Err(RecvTimeoutError::Disconnected) => None,
+    };
+    // The answer is all it was asked for: one whose start-up or logout files keep it from ending is not waited for.
+    let _ = child.kill();
     let _ = child.wait();
-    path
+    answer
+}
+
+/// Says, once, that the shell was too slow, as soon as the deck is attached: attaching takes the daemon's log
+/// for the deck's own, and what was noted before is gone with it.
+pub fn say_late(late: &mut bool, deck: &mut Deck) {
+    if *late && deck.lost.is_none() {
+        let why = "the shell did not give its PATH in time: an agent that only its start-up files add is not found";
+        deck.note("PATH", why);
+        *late = false;
+    }
 }
 
 fn between_marks(said: &str) -> Option<String> {
@@ -113,7 +138,9 @@ mod tests {
     fn the_answer_is_found_among_what_start_up_files_print() {
         let shell = "#!/bin/sh\necho welcome\nPATH=/from/rc:$PATH\neval \"$2\"\necho bye\n";
         let folder = Folder::with("shell", "sh", shell);
-        let path = ask(&folder.file("sh"), Duration::from_secs(10)).unwrap();
+        let Some(Answer::Path(path)) = ask(&folder.file("sh"), Duration::from_secs(10)) else {
+            panic!("no answer");
+        };
         assert!(path.starts_with("/from/rc:"), "{path}");
         assert_eq!(ask("/no/such/shell", Duration::from_secs(10)), None);
     }
@@ -122,7 +149,32 @@ mod tests {
     fn a_shell_that_does_not_answer_is_given_up() {
         let folder = Folder::with("hangs", "sh", "#!/bin/sh\nexec sleep 20\n");
         let from = Instant::now();
-        assert_eq!(ask(&folder.file("sh"), Duration::from_millis(100)), None);
+        assert_eq!(ask(&folder.file("sh"), Duration::from_millis(100)), Some(Answer::Late));
+        assert!(from.elapsed() < Duration::from_secs(10));
+        // One that ends without saying it is not late.
+        let folder = Folder::with("silent", "sh", "#!/bin/sh\nexit 0\n");
+        assert_eq!(ask(&folder.file("sh"), Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn a_late_shell_is_told_of_once_the_deck_is_attached() {
+        let mut deck = Deck::new(Prefix(']'), "/".into());
+        let mut late = true;
+        deck.lose("starting…");
+        say_late(&mut late, &mut deck);
+        assert!(late && deck.remote.log.is_empty(), "attaching would drop it");
+        deck.lost = None;
+        say_late(&mut late, &mut deck);
+        say_late(&mut late, &mut deck);
+        assert_eq!(deck.remote.log.len(), 1);
+        assert!(deck.remote.log[0].body.contains("did not give its PATH in time"));
+    }
+
+    #[test]
+    fn a_shell_that_answers_and_does_not_end_is_not_waited_for() {
+        let folder = Folder::with("stays", "sh", "#!/bin/sh\neval \"$2\"\nexec sleep 20\n");
+        let from = Instant::now();
+        assert!(ask(&folder.file("sh"), Duration::from_secs(10)).is_some());
         assert!(from.elapsed() < Duration::from_secs(10));
     }
 

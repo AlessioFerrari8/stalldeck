@@ -162,6 +162,9 @@ pub type Damage = [u32; 4];
 
 #[derive(Default)]
 pub struct Screen {
+    /// Cells that stay as they are, whatever the frames have there: text that is being selected must not move
+    /// from under the mouse. Their marks do change.
+    pub hold: Option<Rect>,
     cols: u16,
     cells: Vec<(Cell, Mark)>,
     /// Cells that are not as they were in the frame before.
@@ -175,7 +178,8 @@ impl Screen {
     pub fn take(&mut self, frame: &Buffer, mark: impl Fn(Position) -> Mark) -> bool {
         let area = frame.area;
         let count = frame.content.len();
-        if self.cols != area.width || self.cells.len() != count {
+        let other_size = self.cols != area.width || self.cells.len() != count;
+        if other_size {
             self.cols = area.width;
             self.cells = vec![Default::default(); count];
             self.before = vec![true; count];
@@ -186,7 +190,19 @@ impl Screen {
                 (i % usize::from(area.width)) as u16,
                 (i / usize::from(area.width)) as u16,
             );
-            let mark = mark(at);
+            let mut mark = mark(at);
+            let held = !other_size && self.hold.is_some_and(|hold| hold.contains(at));
+            if held && mark != Mark::Selected {
+                // The cursor as well stays where it was.
+                mark = if was.1 == Mark::Selected { Mark::None } else { was.1 };
+            }
+            let kept;
+            let cell = if held {
+                kept = was.0.clone();
+                &kept
+            } else {
+                cell
+            };
             if was.0 != *cell || was.1 != mark {
                 // A wide character reaches over the next cell, before or after the change.
                 let wide = is_wide(&was.0) || is_wide(cell);
@@ -250,9 +266,9 @@ impl Screen {
     }
 
     /// The text of the cells from `from` to `to`, both included, in the columns of `area`: line by line, without
-    /// the blanks at their ends.
+    /// the blanks at their ends, and with a line that was wrapped in one piece.
     pub fn text(&self, area: Rect, from: Position, to: Position) -> String {
-        let mut lines = Vec::new();
+        let mut text = String::new();
         for y in from.y..=to.y {
             let first = if y == from.y { from.x } else { area.x };
             let last = if y == to.y {
@@ -268,10 +284,29 @@ impl Screen {
                 line.push_str(cell.symbol());
                 x += self.span(i, usize::from(self.cols - x)) as u16;
             }
-            line.truncate(line.trim_end().len());
-            lines.push(line);
+            text.push_str(line.trim_end());
+            if y < to.y && !self.wraps(area, y) {
+                text.push('\n');
+            }
         }
-        lines.join("\n")
+        text
+    }
+
+    /// Whether row `y` of `area` goes on in the next one. The cells do not say, so it is taken to when the row is
+    /// filled to its last column and the next one begins in its first, with what is not a line or a block that
+    /// a program draws frames with.
+    fn wraps(&self, area: Rect, y: u16) -> bool {
+        let written = |x, y| {
+            let letter = self.letter(Position::new(x, y));
+            !letter.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(&letter)
+        };
+        let mut last = area.right().saturating_sub(1);
+        // A wide character there reaches it from the column before.
+        let before = usize::from(y) * usize::from(self.cols) + usize::from(last.saturating_sub(1));
+        if last > area.x && self.cells.get(before).is_some_and(|(cell, _)| is_wide(cell)) {
+            last -= 1;
+        }
+        written(last, y) && written(area.x, y + 1)
     }
 
     /// The text that `selection` has now.
@@ -527,5 +562,70 @@ mod tests {
         );
         assert_eq!(text((5, 0), (5, 2)), "two\n中文 x\nthree");
         assert_eq!(screen.letter((2, 0).into()), 'n');
+    }
+
+    #[test]
+    fn what_is_held_stays_as_it_was_while_the_program_prints() {
+        let area = Rect::new(0, 0, 8, 1);
+        let frame = |text: &str| {
+            let mut buffer = Buffer::empty(area);
+            buffer.set_string(0, 0, text, ratatui::style::Style::new());
+            buffer
+        };
+        let pane = Rect::new(1, 0, 6, 1);
+        let text = |screen: &Screen| screen.text(area, (0, 0).into(), (7, 0).into());
+        let cursor = |at: Position| {
+            if at.x == 4 {
+                Mark::Cursor { solid: true }
+            } else {
+                Mark::None
+            }
+        };
+        let mut screen = Screen::default();
+        screen.take(&frame("|one   |"), cursor);
+        screen.hold = Some(pane);
+        let selected = |at: Position| if at.x < 3 { Mark::Selected } else { Mark::None };
+        assert!(screen.take(&frame("#two one"), selected), "the marks still move");
+        assert_eq!(text(&screen), "#one   e", "and all beside the pane");
+        assert_eq!(screen.cells[2].1, Mark::Selected);
+        assert_eq!(screen.cells[4].1, Mark::Cursor { solid: true }, "it stays where it was");
+        screen.hold = None;
+        screen.take(&frame("#two one"), plain);
+        assert_eq!(text(&screen), "#two one");
+    }
+
+    /// The text of the whole of a pane, `cols` wide, that shows `lines`, without the margin beside it.
+    fn read_back(cols: u16, lines: &[&str]) -> String {
+        let area = Rect::new(0, 0, cols + 2, lines.len() as u16);
+        let mut buffer = Buffer::empty(area);
+        for (y, line) in lines.iter().enumerate() {
+            buffer.set_string(1, y as u16, line, ratatui::style::Style::new());
+        }
+        let mut screen = Screen::default();
+        screen.take(&buffer, plain);
+        let pane = Rect::new(1, 0, cols, area.height);
+        screen.text(pane, (1, 0).into(), (cols, area.height - 1).into())
+    }
+
+    #[test]
+    fn a_line_that_was_wrapped_is_copied_as_one() {
+        assert_eq!(
+            read_back(10, &["see https:", "//a.test/x", "yz done", "next"]),
+            "see https://a.test/xyz done\nnext"
+        );
+        assert_eq!(
+            read_back(7, &["ab 中文", "cd"]),
+            "ab 中文cd",
+            "a wide character fills it too"
+        );
+        // One that stops short of the edge ends there, and so does one before a line that is indented or blank.
+        assert_eq!(read_back(10, &["short", "lines"]), "short\nlines");
+        assert_eq!(
+            read_back(5, &["abcde", "  in", "fghij", "", "k"]),
+            "abcde\n  in\nfghij\n\nk"
+        );
+        // A frame or a rule that reaches the edge is no wrapped text.
+        assert_eq!(read_back(5, &["│ a │", "│ b │"]), "│ a │\n│ b │");
+        assert_eq!(read_back(5, &["─────", "after", "█"]), "─────\nafter\n█");
     }
 }

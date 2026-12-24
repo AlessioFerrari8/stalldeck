@@ -82,13 +82,22 @@ fn main() -> Result<()> {
     }
     // Before the first frame: a window shows every colour.
     theme::init(args.theme, Depth::Truecolor);
-    let way = way(&args, typed(&matches))?;
+    let setup = setup(&args, typed(&matches));
+    match &args.snapshot {
+        Some(file) => {
+            let (way, deck) = setup?;
+            snapshot::take(way, deck, args.size, file)
+        }
+        None => window::run(setup),
+    }
+}
+
+/// The deck to show and its way to the daemon.
+fn setup(args: &Args, typed: Typed) -> Result<(Way, Deck)> {
+    let way = way(args, typed)?;
     let mut deck = Deck::new(prefix(&args.prefix)?, way.cwd.clone());
     (deck.env, _) = platform::client_env();
-    match &args.snapshot {
-        Some(file) => snapshot::take(way, deck, args.size, file),
-        None => window::run(way, deck),
-    }
+    Ok((way, deck))
 }
 
 fn prefix(text: &str) -> Result<Prefix> {

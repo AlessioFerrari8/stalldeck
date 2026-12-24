@@ -94,6 +94,8 @@ same. Closing the window detaches, like `Alt+Q`. Every key in [Keys](#keys) work
 | middle click | paste what is selected |
 | `Ctrl` `+` / `-` / `0` | larger, smaller, usual text |
 
+A pane stands still while you drag over it, and a line that was wrapped is copied as one.
+
 It uses the monospace font of your GNOME settings, and asks your shell for its `PATH` once at the start, so
 agents installed in a folder that only `.bashrc` or `.zshrc` names are found from the application grid too.
 `--socket`, `--home`, `--no-notify`, `--prefix` and `--theme` are those of [Flags](#flags);

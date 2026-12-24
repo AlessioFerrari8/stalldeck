@@ -12,7 +12,7 @@ use chrono::Utc;
 use crossterm::event::{KeyModifiers, MouseButton as Button, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::layout::{Position, Rect};
-use stalldeck::app::{Action, Deck, Mode};
+use stalldeck::app::{Action, Deck, Mode, Prefix};
 use stalldeck::client::Link;
 use stalldeck::front::{GOODBYE, Way, on_mouse};
 use stalldeck::{platform, ui};
@@ -49,15 +49,34 @@ pub enum News {
     /// The attempt to attach is over.
     Attached(Result<(Link, bool)>),
     /// Where the user's shell looks for programs.
-    Path(String),
+    Path(path::Answer),
     /// What was asked of the clipboard.
     Paste(String),
     /// This process is to end.
     Quit,
 }
 
-/// Shows `deck` in a window until that is closed.
-pub fn run(way: Way, deck: Deck) -> Result<()> {
+/// Shows the deck of `setup` in a window until that is closed, and with no deck to show, why there is none: a
+/// window that the desktop starts has nobody who reads stderr.
+pub fn run(setup: Result<(Way, Deck)>) -> Result<()> {
+    match setup {
+        Ok((way, deck)) => show(Some(way), deck),
+        Err(why) => {
+            // Also where no window opens, what there was to say is what counts.
+            let _ = show(None, never_attached(&why));
+            Err(why)
+        }
+    }
+}
+
+/// A deck that has no daemon and is to get none.
+fn never_attached(why: &anyhow::Error) -> Deck {
+    let mut deck = Deck::new(Prefix(']'), "/".into());
+    deck.lose(&format!("{why:#}"));
+    deck
+}
+
+fn show(way: Option<Way>, deck: Deck) -> Result<()> {
     let event_loop = EventLoop::<News>::with_user_event().build();
     let event_loop = event_loop.context("cannot open a window: this needs a Wayland session")?;
     let news = event_loop.create_proxy();
@@ -65,7 +84,8 @@ pub fn run(way: Way, deck: Deck) -> Result<()> {
     platform::daemon_signals(move || drop(quit.send_event(News::Quit))).context("cannot listen for signals")?;
 
     let pending = Arc::new(AtomicBool::new(false));
-    let (wake, told, daemon) = (way.wake.clone(), pending.clone(), news.clone());
+    let wake = way.as_ref().map(|way| way.wake.clone()).unwrap_or_default();
+    let (told, daemon) = (pending.clone(), news.clone());
     let bridge = move || {
         let mut seen = 0;
         loop {
@@ -112,22 +132,12 @@ pub fn run(way: Way, deck: Deck) -> Result<()> {
         next: None,
         resized: None,
         dump: std::env::var_os(DUMP).map(PathBuf::from),
+        late: false,
         failed: None,
     };
-    app.deck.lose("starting…");
-    let (tell, path) = std::sync::mpsc::channel();
-    let news = app.news.clone();
-    let ask = move || {
-        if let Some(path) = path::of_shell() {
-            let _ = tell.send(path.clone());
-            let _ = news.send_event(News::Path(path));
-        }
-    };
-    std::thread::Builder::new()
-        .name("shell".into())
-        .spawn(ask)
-        .context("cannot start a thread")?;
-    app.attach(Some(path));
+    if app.way.is_some() {
+        app.start()?;
+    }
     event_loop.run_app(&mut app).context("the window ended")?;
     app.failed.map_or(Ok(()), Err)
 }
@@ -145,7 +155,8 @@ struct View {
 }
 
 struct App {
-    way: Way,
+    /// `None` when none was found: there is a window only to say why.
+    way: Option<Way>,
     deck: Deck,
     /// The connection to the daemon, also one that is over.
     link: Option<Link>,
@@ -181,6 +192,8 @@ struct App {
     /// When the window got the size it has, while the programs do not know.
     resized: Option<Instant>,
     dump: Option<PathBuf>,
+    /// The shell did not give its `PATH` in time, and the deck has yet to say so.
+    late: bool,
     /// Why the window could not go on.
     failed: Option<anyhow::Error>,
 }
@@ -208,12 +221,37 @@ impl App {
         Ok(View { window, surface, grid })
     }
 
+    /// Asks the shell for its `PATH`, and goes for the daemon.
+    fn start(&mut self) -> Result<()> {
+        self.deck.lose("starting…");
+        let (tell, path) = std::sync::mpsc::channel();
+        let news = self.news.clone();
+        let ask = move || {
+            if let Some(answer) = path::of_shell() {
+                // One who waits to start a daemon is let go when there is no `PATH` to come.
+                if let path::Answer::Path(path) = &answer {
+                    let _ = tell.send(path.clone());
+                }
+                drop(tell);
+                let _ = news.send_event(News::Path(answer));
+            }
+        };
+        std::thread::Builder::new()
+            .name("shell".into())
+            .spawn(ask)
+            .context("cannot start a thread")?;
+        self.attach(Some(path));
+        Ok(())
+    }
+
     /// Goes for the daemon on a thread of its own, which says with [`News::Attached`] what came of it. One that is
     /// to be started is started with the `PATH` that comes over `path`: it keeps it for as long as it runs.
     fn attach(&mut self, path: Option<Receiver<String>>) {
+        let (Some(mut way), news) = (self.way.clone(), self.news.clone()) else {
+            return;
+        };
         self.attaching = true;
         self.became = None;
-        let (mut way, news) = (self.way.clone(), self.news.clone());
         let work = move || {
             let there = matches!(way.place.connect(), Ok(Some(_)));
             if !there && let Some(path) = path.and_then(|path| path.recv().ok()) {
@@ -228,17 +266,19 @@ impl App {
 
     fn attached(&mut self, result: Result<(Link, bool)>) {
         self.attaching = false;
+        let Some(way) = &self.way else { return };
         let settled = result.and_then(|(mut link, started)| {
-            self.way.settle(&mut self.deck, &mut link, started)?;
+            way.settle(&mut self.deck, &mut link, started)?;
             Ok(link)
         });
         match settled {
             Ok(link) => {
                 self.link = Some(link);
                 self.was_attached = true;
+                path::say_late(&mut self.late, &mut self.deck);
                 self.exchange();
             }
-            Err(e) => self.deck.lose(&self.way.not_attached(&e)),
+            Err(e) => self.deck.lose(&way.not_attached(&e)),
         }
         self.redraw();
     }
@@ -250,12 +290,14 @@ impl App {
         if self.deck.lost.is_some() {
             return;
         }
-        if self.deck.exchange(link) {
+        let more = self.deck.exchange(link);
+        let Some(way) = &self.way else { return };
+        if more {
             // There may be more, after what else is waiting.
-            self.way.wake.raise();
+            way.wake.raise();
         }
         if self.deck.lost.is_some() {
-            self.became = self.way.what_became(&self.deck, link);
+            self.became = way.what_became(&self.deck, link);
         }
     }
 
@@ -265,18 +307,27 @@ impl App {
         }
     }
 
+    /// The pane that text is being selected in, which stays as it was while the button is down. Not under a
+    /// dialog that came up meanwhile, nor when the pane is elsewhere by now.
+    fn holding(&self) -> Option<Rect> {
+        let area = self.selection.as_ref().filter(|selection| selection.held)?.area;
+        let shown = self.deck.lost.is_none() && matches!(self.deck.mode, Mode::Normal | Mode::Scroll);
+        (shown && self.inside(area.as_position()) == Some(area)).then_some(area)
+    }
+
     fn draw(&mut self) -> Result<()> {
+        self.screen.hold = self.holding();
         let Some(view) = &mut self.view else { return Ok(()) };
         let now = Utc::now();
         self.terminal.backend_mut().size = view.grid.size();
         let (deck, attaching, became) = (&mut self.deck, self.attaching, self.became);
-        let was_attached = self.was_attached;
+        let (was_attached, again) = (self.was_attached, self.way.is_some());
         let drawn = self.terminal.draw(|f| {
             if was_attached {
                 ui::render(f, deck, now);
             }
             if let Some(why) = &deck.lost {
-                notice::render(f, why, became, attaching);
+                notice::render(f, why, became, attaching, again);
             }
         })?;
         let frame = drawn.buffer;
@@ -360,7 +411,7 @@ impl App {
         match action {
             Action::None => {}
             Action::Detach => event_loop.exit(),
-            Action::Reconnect if self.attaching => {}
+            Action::Reconnect if self.attaching || self.way.is_none() => {}
             Action::Reconnect => {
                 let cut_off = self.deck.cut_off;
                 self.deck.lose("reconnecting…");
@@ -438,8 +489,10 @@ impl App {
                 let again = last.is_some_and(|(when, place)| place == at && now - when < DOUBLE);
                 let count = if again { count + 1 } else { 1 };
                 self.clicks = (count, Some((now, at)));
+                // A click that takes a dialog away selects nothing: what was on screen there was the dialog.
+                let plain = matches!(self.deck.mode, Mode::Normal | Mode::Scroll);
                 self.mouse(MouseEventKind::Down(Button::Left), event_loop);
-                let inside = self.inside(at).filter(|_| self.deck.lost.is_none());
+                let inside = self.inside(at).filter(|_| plain && self.deck.lost.is_none());
                 self.selection = inside.map(|area| Selection::new(area, at, count));
             }
             (MouseButton::Left, ElementState::Released) => self.select(),
@@ -537,9 +590,16 @@ impl ApplicationHandler<News> for App {
                 self.redraw();
             }
             News::Attached(result) => self.attached(result),
-            News::Path(path) => {
+            News::Path(path::Answer::Path(path)) => {
                 path::use_in(&mut self.deck, &path);
-                self.way.daemon_env = vec![("PATH".into(), path.into())];
+                if let Some(way) = &mut self.way {
+                    way.daemon_env = vec![("PATH".into(), path.into())];
+                }
+                self.redraw();
+            }
+            News::Path(path::Answer::Late) => {
+                self.late = true;
+                path::say_late(&mut self.late, &mut self.deck);
                 self.redraw();
             }
             News::Paste(text) => {
@@ -616,12 +676,28 @@ impl ApplicationHandler<News> for App {
         if let Some(link) = self.link.take()
             && self.deck.lost.is_none()
         {
-            let empty = Deck::new(self.deck.prefix, self.way.cwd.clone());
+            let empty = Deck::new(self.deck.prefix, "/".into());
             std::mem::replace(&mut self.deck, empty).detach(link, GOODBYE);
         }
         if clipboard.is_some_and(|clipboard| !clipboard.close()) {
             // It waits for a program that does not hand over its text, on a connection that is about to go.
             std::process::exit(i32::from(self.failed.is_some()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    #[test]
+    fn what_stopped_the_window_from_starting_is_said_in_it() {
+        let cause = anyhow!("No such file").context("cannot find the program stalldeck");
+        let mut deck = never_attached(&cause);
+        let why = deck.lost.clone().unwrap();
+        assert!(why.contains("cannot find the program stalldeck: No such file"), "{why}");
+        let key = |c| KeyEvent::from(KeyCode::Char(c));
+        assert!(matches!(deck.on_key(key('q')), Action::Detach), "and it can be closed");
     }
 }

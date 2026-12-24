@@ -12,8 +12,8 @@ use stalldeck::ui::theme;
 const WIDTH: u16 = 76;
 
 /// Draws `why` over the middle of the frame, with what `became` of the panes. Only a line while it is
-/// `attaching`: most often that is over before anybody can read it.
-pub fn render(f: &mut Frame, why: &str, became: Option<&str>, attaching: bool) {
+/// `attaching`: most often that is over before anybody can read it. `again` says whether another try can be made.
+pub fn render(f: &mut Frame, why: &str, became: Option<&str>, attaching: bool, again: bool) {
     let area = f.area();
     if attaching {
         let line = Line::from(Span::styled(why, theme::muted())).centered();
@@ -37,8 +37,9 @@ pub fn render(f: &mut Frame, why: &str, became: Option<&str>, attaching: bool) {
     }
     let key =
         |key: &'static str, what: &'static str| [Span::styled(key, theme::bold()), Span::styled(what, theme::muted())];
-    let keys = [key("r", " try again    "), key("q", " close the window")];
-    lines.extend([Line::default(), Line::from(keys.concat())]);
+    let retry = again.then(|| key("r", " try again    "));
+    let keys = retry.into_iter().chain([key("q", " close the window")]);
+    lines.extend([Line::default(), Line::from_iter(keys.flatten())]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::muted())
@@ -94,7 +95,7 @@ mod tests {
 
     fn seen(size: (u16, u16), why: &str, became: Option<&str>, attaching: bool) -> String {
         let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
-        terminal.draw(|f| render(f, why, became, attaching)).unwrap();
+        terminal.draw(|f| render(f, why, became, attaching, true)).unwrap();
         terminal.backend().to_string()
     }
 
@@ -108,6 +109,20 @@ mod tests {
         // However small the window is.
         seen((10, 3), &why, None, false);
         seen((1, 1), &why, None, true);
+    }
+
+    #[test]
+    fn nothing_is_offered_that_cannot_be_done() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|f| render(f, "cannot find the program stalldeck", None, false, false))
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert!(
+            text.contains("cannot find the program") && text.contains("q close"),
+            "{text}"
+        );
+        assert!(!text.contains("try again"), "{text}");
     }
 
     #[test]
