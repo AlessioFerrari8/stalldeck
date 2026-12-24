@@ -319,7 +319,11 @@ impl Info {
         const WORKING: Status = Status::Working { quiet_secs: 0 };
         let judged = self.busy.filter(|_| !self.exited);
         let judged = judged.map(|busy| if busy { &WORKING } else { &Status::Idle });
-        self.session.as_ref().map(|s| &s.status).or(judged)
+        match (self.session.as_ref().map(|s| &s.status), judged) {
+            // Its files say idle until something is written to them again.
+            (Some(Status::Idle), Some(printing)) => Some(printing),
+            (known, judged) => known.or(judged),
+        }
     }
 
     pub fn needs_you(&self) -> bool {
@@ -825,6 +829,42 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (3, 2)] {
             tile(Rect::new(0, 0, w, h), 9);
         }
+    }
+
+    #[test]
+    fn a_pane_that_prints_counts_as_working_although_its_files_say_idle() {
+        let idle = crate::model::Session::new(Agent::Codex, "s", "/p".as_ref(), Utc::now(), Status::Idle);
+        let info = |session: Option<&Session>, busy: Option<bool>| Info {
+            number: 1,
+            kind: Kind::Codex,
+            name: None,
+            project: "p".into(),
+            window_title: String::new(),
+            cwd: "/p".into(),
+            focused: false,
+            exited: false,
+            exit_code: None,
+            pid: None,
+            session: session.cloned(),
+            ctx_level: 0,
+            busy,
+        };
+        let working = Status::Working { quiet_secs: 0 };
+        assert_eq!(info(Some(&idle), Some(true)).status(), Some(&working));
+        assert_eq!(info(Some(&idle), Some(false)).status(), Some(&Status::Idle));
+        let limited = Session {
+            status: Status::RateLimited {
+                kind: "5-hour".into(),
+                reset_at: None,
+            },
+            ..idle.clone()
+        };
+        assert_eq!(info(Some(&limited), Some(true)).status(), Some(&limited.status));
+        assert_eq!(info(None, Some(true)).status(), Some(&working));
+        for kind in [Kind::Codex, Kind::Gemini, Kind::Agy, Kind::Opencode] {
+            assert!(kind.working_while_printing(), "{kind:?}");
+        }
+        assert!(!Kind::Claude.working_while_printing() && !Kind::Shell.working_while_printing());
     }
 
     #[test]

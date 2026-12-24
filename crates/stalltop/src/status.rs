@@ -65,18 +65,25 @@ pub fn gemini_status(
     }
 }
 
-/// Codex: like Gemini, plus the limit read from its last rate-limit snapshot.
+/// Codex: working from the start of a turn to its end, however long nothing is written in between, and limited
+/// by its last rate-limit snapshot. `turn_open` is `None` for a log that names no turns, which is then judged
+/// like a Gemini chat.
 pub fn codex_status(
     dead_since: Option<DateTime<Utc>>,
     limit: Option<&LimitHit>,
+    turn_open: Option<bool>,
     last_write: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Status {
-    match (dead_since, limit) {
-        (None, Some(hit)) => Status::RateLimited {
+    match (dead_since, limit, turn_open) {
+        (None, Some(hit), _) => Status::RateLimited {
             kind: hit.kind.clone(),
             reset_at: hit.reset_at,
         },
+        (None, None, Some(true)) => Status::Working {
+            quiet_secs: secs_since(last_write, now),
+        },
+        (None, None, Some(false)) => Status::Idle,
         _ => gemini_status(dead_since, last_write, now),
     }
 }

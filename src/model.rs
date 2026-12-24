@@ -206,7 +206,7 @@ pub struct PaneState {
     pub spawned_at: DateTime<Utc>,
     /// The workspace it belongs to, if any.
     pub workspace: Option<String>,
-    /// Whether it is printing, for an agent nothing else is known of (see `Kind::judged_by_output`).
+    /// Whether it is printing, for an agent whose files say too little (see `Kind::working_while_printing`).
     pub busy: Option<bool>,
 }
 

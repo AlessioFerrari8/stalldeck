@@ -2,6 +2,7 @@
 //! `sessions/YYYY/MM/DD/rollout-*.jsonl`. See docs/DATA-SOURCES.md. Codex does not
 //! persist approval prompts, so sessions are working / idle / limited / ended.
 
+use super::pair::{Log, SLACK, Writer, pair};
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
 use crate::limits::LimitHit;
 use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, Session, TokenUsage, into_session};
@@ -98,6 +99,8 @@ pub struct Rollout {
     pub activity: Activity,
     /// Set while the last rate-limit snapshot says a limit is reached.
     pub limit: Option<LimitHit>,
+    /// Whether the last turn that the log names is still running, and since when it says so.
+    turn: Option<(bool, DateTime<Utc>)>,
     counters: Counters,
     pub skipped_lines: u64,
 }
@@ -133,6 +136,14 @@ impl Rollout {
                 if p["rate_limits"].is_object() {
                     self.limit = limit_hit(&p["rate_limits"]);
                 }
+            }
+            Some("event_msg") => {
+                match p["type"].as_str() {
+                    Some("task_started" | "turn_started") => self.turn = Some((true, ts)),
+                    Some("task_complete" | "turn_complete" | "turn_aborted") => self.turn = Some((false, ts)),
+                    _ => {}
+                }
+                self.activity.touch(ts);
             }
             Some("response_item") => self.response_item(ts, p),
             Some(_) => self.activity.touch(ts),
@@ -371,6 +382,8 @@ struct Seen {
     proc_start: u64,
     rollout: Option<PathBuf>,
     started_at: DateTime<Utc>,
+    /// When the process started, if the system says.
+    proc_started: Option<DateTime<Utc>>,
     dead_since: Option<DateTime<Utc>>,
 }
 
@@ -449,34 +462,48 @@ impl CodexProvider {
             .collect()
     }
 
-    /// Newest main-thread rollout started in `cwd`.
-    fn newest_for(&self, cwd: &Path) -> Option<PathBuf> {
+    /// The main-thread rollouts of the sessions started in `cwd`.
+    fn logs_for(&self, cwd: &Path) -> Vec<Log> {
         self.rollouts
             .iter()
             .filter(|(_, c)| c.rollout.parent.is_none() && c.rollout.cwd.as_deref() == Some(cwd))
-            .max_by_key(|(_, c)| c.modified)
-            .map(|(p, _)| p.clone())
+            .map(|(path, c)| Log {
+                path: path.clone(),
+                id: c.rollout.thread_id.clone(),
+                started: c.rollout.started_at,
+                modified: c.modified.into(),
+            })
+            .collect()
     }
 
-    fn track(&mut self, running: &[&ProcInfo], now: DateTime<Utc>) {
-        for p in running {
-            let cwd = p.cwd.clone().expect("filtered by the caller");
-            let rollout = self.newest_for(&cwd);
-            let started_at = rollout
-                .as_ref()
-                .and_then(|r| self.rollouts.get(r))
-                .and_then(|c| c.rollout.started_at)
-                .unwrap_or(now);
-            let e = self.seen.entry(p.pid).or_insert(Seen {
-                cwd: cwd.clone(),
-                proc_start: p.start_time,
-                rollout: None,
-                started_at,
-                dead_since: None,
-            });
-            e.cwd = cwd;
-            e.rollout = rollout;
-            e.dead_since = None;
+    fn track(&mut self, running: &[&ProcInfo], procs: &dyn ProcessTable, now: DateTime<Utc>) {
+        let mut folders: HashMap<&Path, Vec<Writer>> = HashMap::new();
+        for &p in running {
+            let cwd = p.cwd.as_deref().expect("filtered by the caller");
+            let resumes = p.argv.iter().any(|a| a == "resume");
+            let had = self.seen.get(&p.pid).filter(|s| s.proc_start == p.start_time);
+            let writer = Writer::new(p, procs, resumes, had.and_then(|s| s.rollout.clone()));
+            folders.entry(cwd).or_default().push(writer);
+        }
+        for (cwd, mut writers) in folders {
+            pair(&mut writers, &self.logs_for(cwd));
+            for w in writers {
+                let rollout = w.log.as_ref().and_then(|r| self.rollouts.get(r));
+                let started_at = rollout.and_then(|c| c.rollout.started_at).unwrap_or(now);
+                let e = self.seen.entry(w.info.pid).or_insert(Seen {
+                    cwd: cwd.to_path_buf(),
+                    proc_start: w.info.start_time,
+                    rollout: None,
+                    started_at,
+                    proc_started: w.started,
+                    dead_since: None,
+                });
+                e.cwd = cwd.to_path_buf();
+                e.proc_start = w.info.start_time;
+                e.proc_started = w.started;
+                e.rollout = w.log;
+                e.dead_since = None;
+            }
         }
         for (pid, s) in self.seen.iter_mut() {
             if s.dead_since.is_none() && !running.iter().any(|p| p.pid == *pid) {
@@ -512,7 +539,11 @@ impl CodexProvider {
                         }
                     }
                 }
-                let status = codex_status(s.dead_since, r.limit.as_ref(), last_write, now);
+                // A turn that an earlier process left open, as one that was killed does, is not this one's.
+                let ours = |since: DateTime<Utc>| s.proc_started.is_none_or(|started| since >= started - SLACK);
+                let turn = r.turn.filter(|&(open, since)| !open || ours(since));
+                let turn_open = turn.map(|(open, _)| open);
+                let status = codex_status(s.dead_since, r.limit.as_ref(), turn_open, last_write, now);
                 let id = r.thread_id.clone().unwrap_or_else(|| format!("pid-{pid}"));
                 into_session(
                     Agent::Codex,
@@ -556,7 +587,7 @@ impl super::Provider for CodexProvider {
                 self.load(&p);
             }
         }
-        self.track(&running, now);
+        self.track(&running, procs, now);
 
         let day = local_day(now);
         let mut today = DayTotals::default();
@@ -578,8 +609,10 @@ impl super::Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Status;
     use crate::procfs::FakeProcs;
     use crate::providers::Provider;
+    use crate::providers::pair::testing::Started;
 
     /// A rollout as Codex writes it: metadata, turn context, a prompt (plus injected
     /// context), a shell call, a patch, the same usage as a `token_count` event and as
@@ -795,6 +828,69 @@ mod tests {
         assert_eq!(s.status, crate::model::Status::Working { quiet_secs: 0 });
         assert_eq!(r.today.tokens.input, 6000);
         assert!(r.state.found);
+    }
+
+    #[test]
+    fn a_new_process_shows_no_session_of_before() {
+        let root = tempfile::tempdir().unwrap();
+        let written: DateTime<Utc> = "2026-09-26T11:40:22Z".parse().unwrap();
+        let dir = day_dir(&root.path().join("sessions"), local_day(written));
+        write(
+            &dir.join("rollout-2026-09-26T11-40-00-0199a1b2.jsonl"),
+            &ROLLOUT,
+            written,
+        );
+        let mut c = CodexProvider::new(root.path().to_path_buf());
+        let later = written + chrono::TimeDelta::hours(3);
+        let procs = Started(vec![(proc(10, 1, &["codex"], "/p"), later)]);
+        let r = c.poll(later, &procs);
+        assert_eq!(r.sessions.len(), 1);
+        assert_eq!(r.sessions[0].id, "pid-10");
+        assert_eq!(
+            (r.sessions[0].tokens, r.sessions[0].context_tokens),
+            (TokenUsage::default(), 0)
+        );
+    }
+
+    #[test]
+    fn a_turn_counts_as_working_from_its_start_to_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let started: DateTime<Utc> = "2026-09-26T11:39:59Z".parse().unwrap();
+        let dir = day_dir(&root.path().join("sessions"), local_day(started));
+        let path = dir.join("rollout-2026-09-26T11-40-00-0199a1b2.jsonl");
+        let event = |at: &str, kind: &str| {
+            format!(r#"{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"{kind}"}}}}"#)
+        };
+        let begun = event("2026-09-26T11:41:00.000Z", "task_started");
+        let mut lines = vec![ROLLOUT[0], ROLLOUT[1], &begun];
+        write(&path, &lines, "2026-09-26T11:41:00Z".parse().unwrap());
+        let mut c = CodexProvider::new(root.path().to_path_buf());
+        let procs = Started(vec![(proc(10, 1, &["codex"], "/p"), started)]);
+        // A long command writes nothing.
+        let later: DateTime<Utc> = "2026-09-26T11:43:00Z".parse().unwrap();
+        let status = |c: &mut CodexProvider, procs: &Started| c.poll(later, procs).sessions[0].status.clone();
+        assert_eq!(status(&mut c, &procs), Status::Working { quiet_secs: 120 });
+
+        for end in ["task_complete", "turn_aborted"] {
+            let done = event("2026-09-26T11:42:59.000Z", end);
+            let ended = [lines.as_slice(), &[done.as_str()]].concat();
+            write(&path, &ended, later);
+            assert_eq!(status(&mut c, &procs), Status::Idle, "{end}");
+            // And the next turn.
+            lines.push(&begun);
+        }
+
+        // Left open by a process that was killed: the one that resumes it is not in that turn.
+        write(&path, &lines[..3], later - chrono::TimeDelta::seconds(60));
+        let mut c = CodexProvider::new(root.path().to_path_buf());
+        let resumed = proc(
+            11,
+            1,
+            &["codex", "resume", "0199a1b2-0000-7000-8000-000000000001"],
+            "/p",
+        );
+        let procs = Started(vec![(resumed, "2026-09-26T11:41:30Z".parse().unwrap())]);
+        assert_eq!(status(&mut c, &procs), Status::Idle);
     }
 
     #[test]

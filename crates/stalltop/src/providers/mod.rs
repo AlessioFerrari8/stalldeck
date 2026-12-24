@@ -4,6 +4,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
+mod pair;
 
 use crate::model::{DayTotals, ProviderState, Session, Snapshot};
 use crate::procfs::ProcessTable;

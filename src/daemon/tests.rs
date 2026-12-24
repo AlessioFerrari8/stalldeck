@@ -1125,6 +1125,10 @@ fn an_idle_daemon_does_nothing() {
     wait_until("the last scan", || {
         daemon.with_hub(|hub, _| hub.scan_due(Instant::now()).is_none())
     });
+    // And the last round for what it printed is the one that tells it as idle.
+    wait_until("the pane to be quiet", || {
+        daemon.with_hub(|hub, _| hub.quiet_due(Instant::now()).is_none())
+    });
     daemon.settle();
     let rounds = daemon.rounds.count();
     assert!(

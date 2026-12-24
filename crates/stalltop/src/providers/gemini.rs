@@ -4,6 +4,7 @@
 //! docs/DATA-SOURCES.md. Gemini CLI does not expose a permission state, so sessions
 //! are only working / idle / ended.
 
+use super::pair::{Log as SessionLog, SLACK, Writer, pair};
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
 use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, Session, TokenUsage, into_session};
 use crate::pricing::cost_usd;
@@ -452,11 +453,32 @@ impl GeminiProvider {
             .unwrap_or_default()
     }
 
-    fn newest_chat(&self, cwd: &Path, ids: &HashMap<PathBuf, String>) -> Option<PathBuf> {
-        project_dirs(&self.root.join("tmp"), cwd, ids)
-            .iter()
-            .flat_map(|d| chat_files(&d.join("chats")))
-            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    /// Loads and lists the chats of `cwd` that were written since `since`, or all of them.
+    fn logs_for(
+        &mut self,
+        cwd: &Path,
+        ids: &HashMap<PathBuf, String>,
+        since: Option<DateTime<Utc>>,
+    ) -> Vec<SessionLog> {
+        let dirs = project_dirs(&self.root.join("tmp"), cwd, ids);
+        let files = dirs.iter().flat_map(|d| chat_files(&d.join("chats")));
+        let written: Vec<(PathBuf, DateTime<Utc>)> = files
+            .filter_map(|path| mtime(&path).map(|at| (path, at)))
+            .filter(|(_, at)| since.is_none_or(|since| *at >= since))
+            .collect();
+        written
+            .into_iter()
+            .filter_map(|(path, modified)| {
+                self.load(&path);
+                let chat = &self.chats.get(&path)?.chat;
+                Some(SessionLog {
+                    id: chat.session_id.clone(),
+                    started: chat.start_time,
+                    modified,
+                    path,
+                })
+            })
+            .collect()
     }
 
     /// Loads the chats modified today and forgets those neither in use nor from today.
@@ -486,35 +508,46 @@ impl GeminiProvider {
         }
     }
 
-    fn track(&mut self, running: &[&ProcInfo], now: DateTime<Utc>) {
+    fn track(&mut self, running: &[&ProcInfo], procs: &dyn ProcessTable, now: DateTime<Utc>) {
         let ids = self.read_projects();
-        for p in running {
-            let cwd = p.cwd.clone().expect("filtered by the caller");
-            let chat_path = self.newest_chat(&cwd, &ids);
-            if let Some(c) = &chat_path {
-                self.load(c);
+        let mut folders: HashMap<&Path, Vec<Writer>> = HashMap::new();
+        for &p in running {
+            let cwd = p.cwd.as_deref().expect("filtered by the caller");
+            let resume = |a: &String| a == "--resume" || a == "-r" || a.starts_with("--resume=");
+            let had = self.seen.get(&p.pid).filter(|s| s.proc_start == p.start_time);
+            let log = had.and_then(|s| s.chat_path.clone());
+            let writer = Writer::new(p, procs, p.argv.iter().any(resume), log);
+            folders.entry(cwd).or_default().push(writer);
+        }
+        for (cwd, mut writers) in folders {
+            // Nothing older than the first of them to start is any of theirs.
+            let since = writers.iter().map(|w| w.started).min().flatten();
+            let logs = self.logs_for(cwd, &ids, since.map(|t| t - SLACK));
+            pair(&mut writers, &logs);
+            for w in writers {
+                let chat = w.log.as_ref().and_then(|c| self.chats.get(c)).map(|c| &c.chat);
+                let started_at = chat.and_then(|c| c.start_time).unwrap_or(now);
+                let subagents = match (&w.log, chat.and_then(|c| c.session_id.as_deref())) {
+                    (Some(path), Some(id)) => subagent_chats(path, id),
+                    _ => Vec::new(),
+                };
+                for s in &subagents {
+                    self.load(s);
+                }
+                let e = self.seen.entry(w.info.pid).or_insert(Seen {
+                    cwd: cwd.to_path_buf(),
+                    proc_start: w.info.start_time,
+                    chat_path: None,
+                    subagents: Vec::new(),
+                    started_at,
+                    dead_since: None,
+                });
+                e.cwd = cwd.to_path_buf();
+                e.proc_start = w.info.start_time;
+                e.chat_path = w.log;
+                e.subagents = subagents;
+                e.dead_since = None;
             }
-            let chat = chat_path.as_ref().and_then(|c| self.chats.get(c)).map(|c| &c.chat);
-            let started_at = chat.and_then(|c| c.start_time).unwrap_or(now);
-            let subagents = match (&chat_path, chat.and_then(|c| c.session_id.as_deref())) {
-                (Some(path), Some(id)) => subagent_chats(path, id),
-                _ => Vec::new(),
-            };
-            for s in &subagents {
-                self.load(s);
-            }
-            let e = self.seen.entry(p.pid).or_insert(Seen {
-                cwd: cwd.clone(),
-                proc_start: p.start_time,
-                chat_path: None,
-                subagents: Vec::new(),
-                started_at,
-                dead_since: None,
-            });
-            e.cwd = cwd;
-            e.chat_path = chat_path;
-            e.subagents = subagents;
-            e.dead_since = None;
         }
         for (pid, s) in self.seen.iter_mut() {
             if s.dead_since.is_none() && !running.iter().any(|p| p.pid == *pid) {
@@ -524,9 +557,9 @@ impl GeminiProvider {
         self.seen.retain(|_, s| s.dead_since.is_none_or(|d| keep_dead(d, now)));
     }
 
-    /// One row per process. Several processes in the same directory find the same
-    /// newest chat: only the first (live before dead, then oldest) shows it, the
-    /// others are listed as `pid-N` without activity, so keys stay unique.
+    /// One row per process. One without a chat of its own (see [`pair`]) is listed
+    /// as `pid-N` without activity, and a chat that a dead process had is shown by
+    /// the live one that has it now, so keys stay unique.
     fn sessions(&self, now: DateTime<Utc>) -> Vec<Session> {
         let mut order: Vec<(&u32, &Seen)> = self.seen.iter().collect();
         order.sort_by_key(|(pid, s)| (s.dead_since.is_some(), s.proc_start, **pid));
@@ -610,7 +643,7 @@ impl super::Provider for GeminiProvider {
             .iter()
             .filter(|p| gemini_pids.contains(&p.pid) && !gemini_pids.contains(&p.ppid) && p.cwd.is_some())
             .collect();
-        self.track(&running, now);
+        self.track(&running, procs, now);
 
         let skipped = self
             .chats
@@ -637,6 +670,7 @@ mod tests {
     use super::*;
     use crate::procfs::FakeProcs;
     use crate::providers::Provider;
+    use crate::providers::pair::testing::Started;
 
     const CHAT: &str = r#"{"sessionId":"g1","startTime":"2026-09-26T12:00:00Z","lastUpdated":"2026-09-26T12:01:00Z","messages":[
       {"id":"1","type":"user","timestamp":"2026-09-26T12:00:00Z","content":"add a test"},
@@ -842,6 +876,32 @@ mod tests {
         let status = |id: u32| r.sessions.iter().find(|s| s.pid == Some(id)).unwrap().status.label();
         assert_eq!(status(20), "working");
         assert_eq!(status(10), "idle");
+    }
+
+    #[test]
+    fn a_new_process_shows_no_chat_of_before() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = root
+            .path()
+            .join("tmp")
+            .join(project_hash(Path::new("/p")))
+            .join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(chats.join("session-2026-09-26T12-00-g1.json"), CHAT).unwrap();
+        let mut g = GeminiProvider::new(root.path().to_path_buf());
+        let later = Utc::now() + chrono::TimeDelta::hours(1);
+        let procs = Started(vec![(proc(10, 100, "/p"), later)]);
+        let r = g.poll(later, &procs);
+        assert_eq!((r.sessions.len(), r.sessions[0].id.as_str()), (1, "pid-10"));
+        assert_eq!(r.sessions[0].tokens, TokenUsage::default());
+
+        // Resumed and written to, it is that process's.
+        let mut resumed = proc(11, 200, "/p");
+        resumed.argv.extend(["--resume".to_string(), "latest".into()]);
+        let procs = Started(vec![(resumed, Utc::now() - chrono::TimeDelta::seconds(30))]);
+        let r = g.poll(Utc::now(), &procs);
+        let live = r.sessions.iter().find(|s| s.pid == Some(11)).unwrap();
+        assert_eq!(live.id, "g1");
     }
 
     #[test]

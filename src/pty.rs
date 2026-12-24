@@ -102,6 +102,13 @@ impl Kind {
         matches!(self, Kind::Agy | Kind::Opencode)
     }
 
+    /// Whether the pane counts as working while its program prints. So do those [judged by their
+    /// output](Kind::judged_by_output), and also Codex and Gemini, whose files are written only now and then:
+    /// a long command or a long thought leaves nothing in them.
+    pub fn working_while_printing(self) -> bool {
+        self.judged_by_output() || matches!(self, Kind::Codex | Kind::Gemini)
+    }
+
     /// Program to start. A shell honours $SHELL.
     pub fn program(self) -> String {
         match self {
@@ -594,7 +601,7 @@ impl Pane {
             workspace: None,
             busy: self
                 .kind
-                .judged_by_output()
+                .working_while_printing()
                 .then(|| self.busy_until().is_some_and(|until| until > Instant::now())),
         }
     }

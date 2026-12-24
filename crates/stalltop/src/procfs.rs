@@ -1,5 +1,6 @@
 //! Process inspection behind a trait, so tests and demos can fake it.
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,15 @@ pub struct ProcInfo {
 pub trait ProcessTable {
     fn get(&self, pid: u32) -> Option<ProcInfo>;
     fn all(&self) -> Vec<ProcInfo>;
+    /// When the process `pid` started, on the wall clock; `None` where that cannot be told.
+    fn started_at(&self, _pid: u32) -> Option<DateTime<Utc>> {
+        None
+    }
 }
+
+/// The unit of the start time in `/proc/<pid>/stat` (`USER_HZ`), a hundredth of a second on every
+/// architecture that stalltop is built for.
+const TICKS_PER_SEC: f64 = 100.0;
 
 /// Reads the real /proc.
 pub struct LinuxProcs;
@@ -38,6 +47,14 @@ impl ProcessTable for LinuxProcs {
             .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
             .filter_map(|pid| read_proc(Path::new("/proc"), pid))
             .collect()
+    }
+
+    fn started_at(&self, pid: u32) -> Option<DateTime<Utc>> {
+        // Not from `btime` in /proc/stat, which is a whole number of seconds.
+        let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+        let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+        let age = uptime - self.get(pid)?.start_time as f64 / TICKS_PER_SEC;
+        Some(Utc::now() - TimeDelta::milliseconds((age.max(0.0) * 1000.0) as i64))
     }
 }
 
@@ -111,5 +128,8 @@ mod tests {
         assert!(me.start_time > 0);
         assert!(!me.argv.is_empty());
         assert!(LinuxProcs.all().iter().any(|p| p.pid == me.pid));
+        let started = LinuxProcs.started_at(me.pid).unwrap();
+        let age = Utc::now() - started;
+        assert!(age >= TimeDelta::zero() && age < TimeDelta::hours(1), "{age}");
     }
 }

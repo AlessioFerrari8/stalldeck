@@ -994,10 +994,10 @@ impl Hub {
         }
     }
 
-    /// When the next agent without data that counts as working at `now` stops doing so, for who does not look
-    /// all the time: no output says that there is none.
+    /// When the next pane that counts as working for what it prints stops doing so, at `now`, for who does not
+    /// look all the time: no output says that there is none.
     pub fn quiet_due(&self, now: Instant) -> Option<Instant> {
-        let judged = self.panes.iter().filter(|p| p.kind.judged_by_output());
+        let judged = self.panes.iter().filter(|p| p.kind.working_while_printing());
         judged.filter_map(Pane::busy_until).filter(|&until| until > now).min()
     }
 
