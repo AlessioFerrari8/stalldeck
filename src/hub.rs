@@ -28,7 +28,7 @@ use crate::limits::{LimitsView, Reading, Window, banner};
 use crate::model::project_name;
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::program::Endings;
-use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_session_id};
+use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_placeholder_id, is_session_id};
 use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
@@ -687,7 +687,7 @@ impl Hub {
             return None;
         }
         let linked = self.session(pane).map(|s| s.id.as_str());
-        linked.or(pane.resumed.as_deref())
+        linked.filter(|id| !is_placeholder_id(id)).or(pane.resumed.as_deref())
     }
 
     /// The last step of a new or restarted pane: its id, or why there is none, and the pane this
@@ -1132,6 +1132,10 @@ impl Hub {
         }
         let mut relinked = false;
         for (i, s) in linked {
+            // A process without a log says nothing about which session its pane has.
+            if is_placeholder_id(&s.id) {
+                continue;
+            }
             let pane = &mut self.panes[i];
             relinked |= pane.last_session.as_ref() != Some(&s.id);
             pane.last_session = Some(s.id.clone());
@@ -2505,6 +2509,35 @@ mod tests {
         let summary = h.summary();
         assert!(summary.iter().any(|l| l.contains("$2.00")), "{summary:?}");
         assert!(summary.last().is_some_and(|l| l.starts_with("total")), "{summary:?}");
+    }
+
+    #[test]
+    fn a_process_without_a_log_is_no_session() {
+        let mut h = hub();
+        let launch = h.prepare_saved("work", &saved("codex", Some("abc")), true, SIZE);
+        let id = h.insert(stand_in(launch.unwrap())).0.unwrap();
+        let mut update = costed_update(id, 0.0);
+        update.snapshot.sessions[0].id = "pid-4242".into();
+        h.absorb(update);
+        assert_eq!(
+            h.panes[0].last_session.as_deref(),
+            Some("abc"),
+            "the one it was opened with"
+        );
+        assert!(h.ledger.is_empty(), "nothing to charge: {:?}", h.ledger);
+        assert!(h.check_resume(Kind::Codex, "abc").is_err(), "and still has open");
+    }
+
+    #[test]
+    fn a_saved_placeholder_is_never_resumed() {
+        for kind in ["codex", "gemini"] {
+            let mut h = hub();
+            let launch = h
+                .prepare_saved("work", &saved(kind, Some("pid-4242")), true, SIZE)
+                .unwrap();
+            assert!(launch.args.is_empty(), "fresh: {:?}", launch.args);
+            assert_eq!(launch.last_session, None);
+        }
     }
 
     #[test]

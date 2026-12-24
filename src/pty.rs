@@ -38,11 +38,20 @@ const SESSION_MAX: usize = 128;
 
 /// Whether `id` looks like a session id: ASCII letters, digits, `.`, `_` and `-`, the first of them a letter
 /// or a digit. It comes from a layout or from a log, which can hold anything, and it goes on the command line
-/// of an agent: a word there that starts with `-` is an option, and an option can run commands.
+/// of an agent: a word there that starts with `-` is an option, and an option can run commands. A
+/// [placeholder](is_placeholder_id) is none either.
 pub fn is_session_id(id: &str) -> bool {
-    id.len() <= SESSION_MAX
+    !is_placeholder_id(id)
+        && id.len() <= SESSION_MAX
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Whether `id` is `pid-<N>`, under which stalltop lists a Codex or Gemini process whose log it has not
+/// found: the agent knows no session of that name, so none can be resumed or charged by it.
+pub fn is_placeholder_id(id: &str) -> bool {
+    id.strip_prefix("pid-")
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What runs inside a pane.
