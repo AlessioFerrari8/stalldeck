@@ -384,11 +384,12 @@ impl Deck {
         }
     }
 
-    /// Says goodbye, with the view as it is now for the next client to start from.
-    pub fn detach(mut self, link: Link, limit: Duration) {
+    /// Says goodbye, with the view as it is now for the next client to start from. Whether the daemon took all
+    /// that it was sent within `limit`.
+    pub fn detach(mut self, link: Link, limit: Duration) -> bool {
         self.report_view();
         self.send(&link);
-        link.detach(limit);
+        link.detach(limit)
     }
 
     /// The messages for the daemon since the last call, in their order.

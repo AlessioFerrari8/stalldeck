@@ -408,16 +408,20 @@ fn open_panes(
 }
 
 /// What is said on leaving, when `running` programs go on in the daemon. `unsent` says that something typed
-/// was still waiting for it, see [`Deck::holds_typing`].
-fn detached(running: usize, unsent: bool) -> String {
+/// was still waiting for it, see [`Deck::holds_typing`], and `taken` that it took all it was sent.
+fn detached(running: usize, unsent: bool, taken: bool) -> String {
     let said = match running {
         0 => "detached".into(),
         1 => "detached · 1 agent running".into(),
         n => format!("detached · {n} agents running"),
     };
-    match unsent {
-        true => format!("{said} · what you typed was still waiting for the daemon and is dropped"),
-        false => said,
+    match (unsent, taken) {
+        (true, _) => format!("{said} · what you typed was still waiting for the daemon and is dropped"),
+        // What it did not take need not be typing.
+        (false, false) => {
+            format!("{said} · the daemon did not take all it was sent: what you typed last may be lost")
+        }
+        (false, true) => said,
     }
 }
 
@@ -596,9 +600,9 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
             let _ = writeln!(std::io::stderr(), "stalldeck: {why}{}", after.unwrap_or_default());
         }
         None => {
-            let said = detached(deck.running(), deck.holds_typing());
-            deck.detach(link, GOODBYE);
-            let _ = writeln!(out, "{said}");
+            let (running, unsent) = (deck.running(), deck.holds_typing());
+            let taken = deck.detach(link, GOODBYE);
+            let _ = writeln!(out, "{}", detached(running, unsent, taken));
         }
     }
     result.map(|()| ExitCode::SUCCESS)
@@ -826,12 +830,19 @@ mod tests {
 
     #[test]
     fn leaving_says_how_many_go_on() {
-        assert_eq!(detached(0, false), "detached");
-        assert_eq!(detached(1, false), "detached · 1 agent running");
-        assert_eq!(detached(3, false), "detached · 3 agents running");
+        assert_eq!(detached(0, false, true), "detached");
+        assert_eq!(detached(1, false, true), "detached · 1 agent running");
+        assert_eq!(detached(3, false, true), "detached · 3 agents running");
+        // What is lost for certain is said once.
+        for taken in [true, false] {
+            assert_eq!(
+                detached(1, true, taken),
+                "detached · 1 agent running · what you typed was still waiting for the daemon and is dropped"
+            );
+        }
         assert_eq!(
-            detached(1, true),
-            "detached · 1 agent running · what you typed was still waiting for the daemon and is dropped"
+            detached(0, false, false),
+            "detached · the daemon did not take all it was sent: what you typed last may be lost"
         );
     }
 

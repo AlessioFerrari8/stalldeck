@@ -771,6 +771,22 @@ fn what_is_typed_right_before_leaving_reaches_a_daemon_that_is_behind() {
     wait_for("the last view", || view_of(&mut scene.attach()).grid);
 }
 
+/// It is given a moment, and then what the socket has no room for is lost.
+#[test]
+fn leaving_says_that_the_daemon_did_not_take_all_that_was_typed() {
+    let scene = Scene::new("sig-untaken");
+    let mut deck = deck_with_a_shell(&scene, "here");
+    let daemon = scene.attach().pid;
+    let _stopped = Stopped::new(daemon);
+    // More than a socket holds, in one message.
+    let text = "-".repeat(1 << 20);
+    deck.types(&format!("\x1b[200~{text}\x1b[201~{PREFIX}d"));
+    assert_eq!(deck.ends(), 0);
+    let after = after_the_screen(&deck);
+    let said = "detached · 1 agent running · the daemon did not take all it was sent: what you typed last may be lost";
+    assert!(after.contains(said), "{after:?}");
+}
+
 /// At once, although the new pane is not there yet, and it says so.
 #[test]
 fn leaving_says_that_what_was_typed_for_a_new_pane_is_dropped() {

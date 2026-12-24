@@ -1246,7 +1246,7 @@ fn detaching_sends_all_that_was_queued_first() {
         "it waits for the daemon to take it"
     );
     drop(go_on);
-    detached.recv_timeout(SOON).unwrap();
+    assert_eq!(detached.recv_timeout(SOON), Ok(true), "it took all of it");
     daemon.ends();
 }
 
@@ -1261,7 +1261,11 @@ fn detaching_from_a_daemon_that_does_not_read_has_a_limit() {
     link.send(paste(BLOCKING)).unwrap();
     let from = Instant::now();
     let detached = in_thread(move || link.detach(Duration::from_millis(100)));
-    detached.recv_timeout(SOON).expect("it leaves all the same");
+    assert_eq!(
+        detached.recv_timeout(SOON),
+        Ok(false),
+        "it leaves all the same, and knows"
+    );
     assert!(from.elapsed() >= Duration::from_millis(100));
     drop(let_go);
     daemon.ends();
@@ -1279,7 +1283,7 @@ fn a_client_that_detaches_leaves_the_panes() {
         let mut remote = Remote::new();
         link.until(&mut remote, "the panes", |r| r.pane(pane).is_some());
         assert!(!remote.pane(pane).unwrap().state.exited);
-        link.detach(SOON);
+        assert!(link.detach(SOON));
     }
     let mut link = attach(daemon.at.path());
     let (id, kill) = Remote::new().request(Request::KillServer);

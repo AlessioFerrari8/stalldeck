@@ -649,10 +649,13 @@ why selecting text needs Shift.
 
 ## Leaving
 
-A client leaves on `Ctrl-] q` or `d`: it sends `Detach`, gives the link up to 1 s to deliver what
-is queued, switches off bracketed paste and mouse capture, restores the terminal, and prints
-`detached · N agents running`, where N counts the panes whose program has not exited, shells
-included. With `--summary` the ledger follows. The panes and the daemon stay.
+A client leaves on `Ctrl-] q` or `d`, on a signal and when its terminal goes away, in this order: it switches
+off bracketed paste and mouse capture and restores the terminal; prints the panics of its other threads; with
+`--summary`, prints the ledger; sends `Detach`, behind what is still queued, and gives the daemon up to 1 s to
+take it (`Link::detach`, which says whether it did); and prints `detached · N agents running`, where N counts
+the panes whose program has not exited, shells included. That line comes last because it also says what is lost:
+what was typed for a pane that is not there yet, or that the daemon did not take all it was sent. The panes and
+the daemon stay. Without a daemon there is nobody to take leave of, and the last line is why it is gone.
 
 If the connection is lost, the client does not quit: the footer shows `daemon gone — r reconnect
 · q quit` with the reason. `r` connects again (and, for a client that may, starts a daemon, with the program

@@ -154,11 +154,9 @@ impl Link {
     }
 
     /// Says goodbye and closes the connection: the panes stay. What was queued is written first, for
-    /// which the daemon has `limit`.
-    pub fn detach(mut self, limit: Duration) {
-        // Both fail when there is nobody left to say it to.
-        let _ = self.send(ClientMsg::Detach);
-        let _ = self.finish(limit);
+    /// which the daemon has `limit`. Whether it took all of it.
+    pub fn detach(mut self, limit: Duration) -> bool {
+        self.send(ClientMsg::Detach).and_then(|()| self.finish(limit)).is_ok()
     }
 }
 
