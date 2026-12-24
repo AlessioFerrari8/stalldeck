@@ -265,7 +265,8 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
     Ok((kind, dir, name))
 }
 
-/// What the daemon is told of this terminal.
+/// What the daemon is told of this terminal: how many colours it shows. Its two colours are not known here, and
+/// the daemon does not use them.
 fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
     let depth = match (palette, depth) {
         (Palette::Mono, _) => proto::Depth::Mono,

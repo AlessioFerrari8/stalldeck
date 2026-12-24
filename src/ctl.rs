@@ -23,7 +23,8 @@ pub const END: Duration = Duration::from_secs(10);
 /// The longest answer to a question that is read, in bytes.
 const TYPED_MAX: u64 = 1024;
 
-/// A terminal that shows no pane, so that its colours do not matter.
+/// A terminal that shows no pane, so that its colours do not matter. A deck sends these two as well: see
+/// [`TermCaps`].
 pub const TERM: TermCaps = TermCaps {
     depth: Depth::Mono,
     ink: (255, 255, 255),

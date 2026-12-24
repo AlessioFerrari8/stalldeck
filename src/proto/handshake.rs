@@ -41,8 +41,10 @@ pub enum HandshakeAnswer {
     Leaving,
 }
 
-/// The client's colours: how many its terminal shows, and the two that a program in a pane is
-/// told when it asks its terminal for them.
+/// What the client's terminal shows. `ink` and `background` are meant for the answer to a program in a pane that
+/// asks its terminal for the two (`OSC 10` and `11`). A client of protocol 1.0 does not know them: it sends a fixed
+/// light on dark, and a daemon of 1.0 does not use them. Whoever first sends the real ones raises [`PROTO_MINOR`],
+/// and a daemon believes them only from a [`Hello`] whose `minor` is that one or later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermCaps {
     pub depth: Depth,

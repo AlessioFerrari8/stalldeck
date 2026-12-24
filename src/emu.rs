@@ -460,7 +460,8 @@ impl Emulator {
     }
 
     /// The foreground and background to report when a program asks, so it can pick colours
-    /// that read on the screen it is drawn on. Until the host knows better, a dark default.
+    /// that read on the screen it is drawn on. Without it, as in every pane, a dark default: no
+    /// client tells the daemon what its terminal has (see [`crate::proto::TermCaps`]).
     pub fn set_query_colours(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         let rgb = |(r, g, b)| Rgb { r, g, b };
         self.query_colours = (rgb(fg), rgb(bg));
