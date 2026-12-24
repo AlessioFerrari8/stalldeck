@@ -60,7 +60,7 @@ pub fn effective_window(kind: Kind, model: Option<&str>, tokens: u64) -> u64 {
 /// Fraction of the window the latest prompt filled, when both are known.
 pub fn fraction(kind: Kind, s: &Session) -> Option<f64> {
     let window = effective_window(kind, s.model.as_deref(), s.context_tokens);
-    (window > 0 && s.context_tokens > 0).then(|| s.context_tokens as f64 / window as f64)
+    (window > 0 && s.context_tokens > 0).then_some(s.context_tokens as f64 / window as f64)
 }
 
 /// The warning level for `frac`, given the level of the previous poll: 2 from `CRITICAL_AT`,
