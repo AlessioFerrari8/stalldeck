@@ -15,7 +15,7 @@ client leaves the daemon and the programs as they are.
 ```
 
 The design and the reasons behind it are in
-[the v3 design](superpowers/specs/2026-12-11-stalldeck-v3-design.md); "spec §" below means a
+[the v3 design](design.md); "spec §" below means a
 section of it. This file says what the code does.
 
 ## Processes

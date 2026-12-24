@@ -33,15 +33,13 @@ agents, and stalldeck itself uses no network.
 
 ## Install
 
-From source (Rust 1.89 or newer), on Linux. stalldeck uses stalltop as a library, so the two
-repositories sit side by side, and `Cargo.toml` points at `../stalltop` (change that path if
-your stalltop folder has another name):
+From source (Rust 1.89 or newer), on Linux:
 
 ```sh
-ls
-# stalldeck  stalltop
+git clone https://github.com/AlessioFerrari8/stalldeck
 cd stalldeck
-cargo install --path .
+cargo install --locked --path .       # stalldeck, in the terminal
+cargo install --locked --path gui     # stalldeck-app, the window (optional)
 ```
 
 The agents you want to run (`claude`, `gemini`, `codex`, `agy`, `opencode`) must be on your `PATH`. The welcome
@@ -369,8 +367,6 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
   Codex or Gemini. Check Claude's row against `/usage` and Codex's against `/status` before you
   trust it.
 - **The GIF is of an earlier look and uses stand-in agents**, so it shows no real sessions or money.
-- **stalldeck needs the `context_tokens` field** that was added to stalltop for it. Until
-  stalltop is published with it, build both from the same checkout pair.
 
 ## Try it without any agent
 
