@@ -2,10 +2,19 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
@@ -17,16 +26,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: stalldeck
-          persist-credentials: false
-
-      # Cargo.toml depends on ../stalltop. STALLTOP_DEPLOY_KEY is the private
-      # half of a read-only deploy key on that repository.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: AlessioFerrari8/stalltop
-          path: stalltop
-          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
           persist-credentials: false
 
       - name: Install the stable toolchain
@@ -34,17 +33,23 @@ jobs:
           rustup toolchain install stable --profile minimal -c clippy -c rustfmt
           rustup default stable
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Format
         run: cargo fmt --all --check
-        working-directory: stalldeck
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-        working-directory: stalldeck
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
-        working-directory: stalldeck
+        run: cargo test --locked
+
+      # The process table behind stalltop is Linux's /proc.
+      - name: Test stalltop
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked -p stalltop --all-targets -- -D warnings
+          cargo test --locked -p stalltop
 
   # stalldeck-app is for Wayland, and `cargo test` in the root folder leaves it out.
   app:
@@ -52,20 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: stalldeck
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: AlessioFerrari8/stalltop
-          path: stalltop
-          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
           persist-credentials: false
 
       - name: Install the stable toolchain
         run: |
           rustup toolchain install stable --profile minimal -c clippy
           rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install fonts
         run: |
@@ -73,28 +72,17 @@ jobs:
           sudo apt-get install -y fontconfig fonts-dejavu fonts-noto-cjk fonts-noto-color-emoji
 
       - name: Clippy
-        run: cargo clippy -p stalldeck-app --all-targets -- -D warnings
-        working-directory: stalldeck
+        run: cargo clippy --locked -p stalldeck-app --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test -p stalldeck-app
-        working-directory: stalldeck
+        run: cargo test --locked -p stalldeck-app
 
-  # The build Windows gets (spec §4.6.8): stalltop off, `NullStats`, the degraded sidebar.
-  # Cargo still reads ../stalltop to resolve the optional dependency, so it is checked out.
+  # The build Windows gets: stalltop off, `NullStats`, the degraded sidebar.
   without-stalltop:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: stalldeck
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: AlessioFerrari8/stalltop
-          path: stalltop
-          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
           persist-credentials: false
 
       - name: Install the stable toolchain
@@ -102,18 +90,35 @@ jobs:
           rustup toolchain install stable --profile minimal -c clippy
           rustup default stable
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: stalltop is not built
         run: |
-          if cargo tree --no-default-features --prefix none | grep '^stalltop '; then
+          if cargo tree --locked --no-default-features --prefix none | grep '^stalltop '; then
             echo "stalltop is in the build without default features"
             exit 1
           fi
-        working-directory: stalldeck
 
       - name: Clippy
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
-        working-directory: stalldeck
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       - name: Test
-        run: cargo test --no-default-features
-        working-directory: stalldeck
+        run: cargo test --locked --no-default-features
+
+  # The oldest Rust the manifests promise.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.89
+        run: |
+          rustup toolchain install 1.89 --profile minimal
+          rustup default 1.89
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
