@@ -747,6 +747,7 @@ fn a_pane() -> PaneMeta {
         last_session: None,
         spawned_at: DateTime::UNIX_EPOCH,
         workspace: None,
+        busy: None,
     }
 }
 

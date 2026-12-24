@@ -342,6 +342,7 @@ mod tests {
             last_session: None,
             spawned_at: chrono::Utc::now(),
             workspace: None,
+            busy: None,
         }]));
         let screen = full_of_x(rows, cols);
         remote.apply(DaemonMsg::Frame(FrameMsg {
@@ -378,6 +379,7 @@ mod tests {
             pid: Some(1),
             session: Some(session),
             ctx_level: 0,
+            busy: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
         let rect = Rect::new(0, 0, width, 6);

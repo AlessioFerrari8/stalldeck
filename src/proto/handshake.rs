@@ -9,7 +9,7 @@ use super::frame::{FrameError, decode};
 use serde::{Deserialize, Serialize};
 
 /// Raised when a message changes in a way an older peer cannot read: the two refuse each other.
-pub const PROTO_MAJOR: u16 = 1;
+pub const PROTO_MAJOR: u16 = 2;
 /// Raised when messages are added. A peer sends one of those only to a peer whose minor has it.
 pub const PROTO_MINOR: u16 = 0;
 
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn minor_zero_client_hello_is_accepted_by_a_newer_decoder() {
         let theirs = decode_hello_prefix(&HELLO).unwrap();
-        assert_eq!(check_hello((PROTO_MAJOR, PROTO_MINOR + 1), theirs, 4242), Ok(()));
+        assert_eq!(check_hello((theirs.0, theirs.1 + 1), theirs, 4242), Ok(()));
         // Fails if a field was added to `Hello`: the old client has no bytes for it.
         assert_eq!(decode::<Hello>(&HELLO).unwrap(), hello());
     }

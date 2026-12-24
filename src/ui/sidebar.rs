@@ -5,7 +5,6 @@ use super::limits::dock_lines;
 use super::{Frames, Info, card_block, theme};
 use crate::limits::LimitsView;
 use crate::model::{self as fmt, Agent, EventKind, Status, clip};
-use crate::pty::Kind;
 use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -199,8 +198,8 @@ fn card(f: &mut Frame, rect: Rect, info: &Info, compact: bool, now: DateTime<Utc
         Style::new().fg(t.ink)
     };
 
-    if info.kind == Kind::Shell {
-        let lines = shell_lines(info, w, compact, project_style);
+    if info.kind.agent().is_none() {
+        let lines = shell_lines(info, w, compact, project_style, tick);
         f.render_widget(Paragraph::new(lines), inner);
         return;
     }
@@ -340,8 +339,8 @@ fn doing_line(info: &Info, w: usize, now: DateTime<Utc>, accent: Color) -> Line<
     }
 }
 
-/// A shell has no session: its card says whether it runs and where.
-fn shell_lines(info: &Info, w: usize, compact: bool, project_style: Style) -> Vec<Line<'static>> {
+/// A shell or an agent nothing is read of has no session: its card says whether it runs, or works, and where.
+fn shell_lines(info: &Info, w: usize, compact: bool, project_style: Style, tick: u64) -> Vec<Line<'static>> {
     let t = theme::t();
     let (mark, state, style) = if info.exited {
         let code = info.exit_code.map(|c| format!(" (code {c})")).unwrap_or_default();
@@ -351,6 +350,9 @@ fn shell_lines(info: &Info, w: usize, compact: bool, project_style: Style) -> Ve
             t.faint
         };
         ("○", format!("exited{code}"), Style::new().fg(color))
+    } else if let Some(status) = info.status() {
+        let (mark, style) = theme::status_mark(status, tick);
+        (mark, status.label().to_string(), style)
     } else {
         ("●", "running".to_string(), Style::new().fg(t.good))
     };
@@ -454,6 +456,7 @@ fn spark_spans(values: &[u64], width: usize, accent: Color) -> Vec<Span<'static>
 mod tests {
     use super::*;
     use crate::model::{Agent, Event, Session, TokenUsage};
+    use crate::pty::Kind;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::Path;
@@ -472,6 +475,7 @@ mod tests {
             pid: None,
             session: None,
             ctx_level: 0,
+            busy: None,
         }
     }
 
@@ -489,6 +493,18 @@ mod tests {
         assert!(text.contains("starting…"), "{text}");
         assert!(text.contains("demo"), "{text}");
         assert!(text.contains("no session data yet"), "{text}");
+    }
+
+    #[test]
+    fn a_card_of_opencode_says_whether_it_is_working_and_where() {
+        for (busy, state) in [(true, "working"), (false, "idle")] {
+            let mut i = info(Kind::Opencode, false);
+            i.busy = Some(busy);
+            let text = draw(&i, 32, 4, false);
+            assert!(text.contains("1 opencode") && text.contains(state), "{text}");
+            assert!(text.contains("demo"), "{text}");
+            assert!(!text.contains("starting"), "{text}");
+        }
     }
 
     #[test]

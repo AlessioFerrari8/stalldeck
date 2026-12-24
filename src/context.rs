@@ -13,7 +13,7 @@ pub const CRITICAL_AT: f64 = 0.95;
 pub const REARM_BELOW: f64 = 0.75;
 
 /// Context window of a model, in tokens: Claude 200k, Gemini 1M, Codex 272k, and 1M when the
-/// model name carries `[1m]` or `-1m`. A shell has none.
+/// model name carries `[1m]` or `-1m`. A shell has none, nor has an agent nothing is read of.
 pub fn context_window(kind: Kind, model: Option<&str>) -> u64 {
     let m = model.unwrap_or("").to_ascii_lowercase();
     if m.contains("[1m]") || m.contains("-1m") {
@@ -23,7 +23,7 @@ pub fn context_window(kind: Kind, model: Option<&str>) -> u64 {
         Kind::Claude => 200_000,
         Kind::Gemini => 1_000_000,
         Kind::Codex => 272_000,
-        Kind::Shell => 0,
+        Kind::Agy | Kind::Opencode | Kind::Shell => 0,
     }
 }
 

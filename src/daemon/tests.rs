@@ -700,13 +700,13 @@ fn options_follow_welcome() {
 fn wrong_major_is_refused() {
     let daemon = daemon();
     let conn = connect(&daemon);
-    // Version 2.300, then what cannot be the rest of a `Hello`.
-    send_raw(&conn, &[&[2, 0xac, 2][..], &[0xff; 12]].concat());
+    // Version 9.300, then what cannot be the rest of a `Hello`.
+    send_raw(&conn, &[&[9, 0xac, 2][..], &[0xff; 12]].concat());
     let HandshakeAnswer::Refused { reason } = decode(&next_frame(&conn).unwrap()).unwrap() else {
         panic!("not refused");
     };
     let pid = format!("process {}", std::process::id());
-    for part in [&format!("{PROTO_MAJOR}.{PROTO_MINOR}"), "2.300", &pid] {
+    for part in [&format!("{PROTO_MAJOR}.{PROTO_MINOR}"), "9.300", &pid] {
         assert!(reason.contains(part), "{part} is not in: {reason}");
     }
     assert_closed(&conn);
@@ -721,7 +721,7 @@ fn garbage_closes_only_that_client() {
     let long = connect(&daemon);
     announce(&long, PRE_WELCOME_MAX + 1);
     let broken = connect(&daemon);
-    send_raw(&broken, &[1, 0, 0xff, 0xff, 0xff]);
+    send_raw(&broken, &[PROTO_MAJOR as u8, 0, 0xff, 0xff, 0xff]);
     let late = welcomed(&daemon);
     send_raw(&late, &[0xff; 20]);
     // After the welcome a message may be longer, up to a limit of its own.

@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `shell`, each optionally
+    /// Panes to open at start: `claude`, `gemini:~/proj`, `codex`, `agy`, `opencode`, `shell`, each optionally
     /// followed by `=name` (`claude:~/api=review`). The directory defaults to the current one.
     /// With a layout, these open after its panes.
     specs: Vec<String>,
@@ -256,7 +256,7 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
         None => (spec, None),
     };
     let Some(kind) = Kind::parse(kind) else {
-        bail!("unknown pane `{kind}`: use claude, gemini, codex or shell");
+        bail!("unknown pane `{kind}`: use claude, gemini, codex, agy, opencode or shell");
     };
     let dir = match dir {
         Some(d) => stalldeck::app::expand_home(d),
@@ -826,6 +826,11 @@ mod tests {
         );
         assert_eq!(spec("shell:/a=b/c"), (Kind::Shell, PathBuf::from("/a=b/c"), None));
         assert_eq!(spec("codex"), (Kind::Codex, cwd.to_path_buf(), None));
+        assert_eq!(spec("agy"), (Kind::Agy, cwd.to_path_buf(), None));
+        assert_eq!(
+            spec("opencode:/x=name"),
+            (Kind::Opencode, PathBuf::from("/x"), Some("name".into()))
+        );
         assert!(parse_spec("vim=x", cwd).is_err());
     }
 
@@ -864,6 +869,7 @@ mod tests {
             last_session: None,
             spawned_at: Utc::now(),
             workspace: None,
+            busy: None,
         };
         let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
         deck.take(Incoming::Msg(DaemonMsg::Panes(vec![pane(1), pane(2)])));

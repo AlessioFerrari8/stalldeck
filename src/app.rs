@@ -214,7 +214,7 @@ pub struct Deck {
     pub shown: Vec<(PaneId, u16, u16)>,
     /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
     /// start; a shell is always available.
-    pub available: [bool; 4],
+    pub available: [bool; 6],
     /// The variables of this client that the panes it starts get (see [`platform::client_env`]).
     pub env: Vec<(String, String)>,
     /// Alerts that arrived since the log was last opened.
@@ -1388,6 +1388,7 @@ mod tests {
             last_session: None,
             spawned_at: Utc::now(),
             workspace: None,
+            busy: None,
         }
     }
 

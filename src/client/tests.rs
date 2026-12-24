@@ -52,6 +52,7 @@ fn meta(id: PaneId) -> PaneMeta {
         last_session: None,
         spawned_at: at(0),
         workspace: None,
+        busy: None,
     }
 }
 

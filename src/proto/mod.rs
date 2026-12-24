@@ -308,6 +308,8 @@ pub struct PaneMeta {
     pub spawned_at: DateTime<Utc>,
     /// The workspace it belongs to; `None` in a daemon that has none.
     pub workspace: Option<String>,
+    /// Whether it has printed just now, for a kind that has no session to say so; `None` for the others.
+    pub busy: Option<bool>,
 }
 
 /// One poll of the transcripts, and what the daemon has worked out from all of them so far.
@@ -483,6 +485,8 @@ pub enum WireKind {
     Claude,
     Gemini,
     Codex,
+    Agy,
+    Opencode,
     Shell,
 }
 
@@ -607,6 +611,7 @@ pub(crate) mod tests {
             last_session: Some("abc".into()),
             spawned_at: at(7),
             workspace: Some("work".into()),
+            busy: Some(true),
         }
     }
 

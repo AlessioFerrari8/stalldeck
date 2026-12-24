@@ -45,13 +45,14 @@ impl Shared {
             if hub.poll_stats() {
                 audience.refresh_stats(hub);
             }
+            hub.hear_rings();
             hub.due_scans(now)
         });
         let scanned = scans.into_iter().filter_map(|scan| scan.read(utc, local)).collect();
         self.with_hub(|hub, audience| {
             hub.end_scans(scanned, now, utc);
             audience.refresh(hub);
-            hub.scan_due(now)
+            hub.scan_due(now).into_iter().chain(hub.quiet_due(now)).min()
         })
     }
 }

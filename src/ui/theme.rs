@@ -32,6 +32,8 @@ pub struct Theme {
     pub claude: Color,
     pub gemini: Color,
     pub codex: Color,
+    pub agy: Color,
+    pub opencode: Color,
     pub shell: Color,
     /// No colours at all: styles lean on bold, dim and reverse video instead.
     pub mono: bool,
@@ -75,6 +77,8 @@ struct Spec {
     claude: Rgb,
     gemini: Rgb,
     codex: Rgb,
+    agy: Rgb,
+    opencode: Rgb,
     shell: Rgb,
     /// The brand colour among the 16 named ones.
     brand16: Color,
@@ -94,12 +98,14 @@ const EMBER: Spec = Spec {
     claude: (0xd9, 0x77, 0x57),
     gemini: (0x8a, 0xb4, 0xf8),
     codex: (0x7e, 0xe0, 0xa1),
+    agy: (0xc5, 0x8a, 0xf9),
+    opencode: (0x5e, 0xd4, 0xd4),
     shell: (0x9a, 0xa0, 0xa6),
     brand16: Color::LightRed,
 };
 
 /// Catppuccin Mocha: text, overlay1, surface2, mantle, surface0, green, peach, red, crust,
-/// mauve, peach, blue, green, overlay2.
+/// mauve, peach, blue, green, pink, teal, overlay2.
 const MOCHA: Spec = Spec {
     ink: (0xcd, 0xd6, 0xf4),
     muted: (0x7f, 0x84, 0x9c),
@@ -114,12 +120,15 @@ const MOCHA: Spec = Spec {
     claude: (0xfa, 0xb3, 0x87),
     gemini: (0x89, 0xb4, 0xfa),
     codex: (0xa6, 0xe3, 0xa1),
+    agy: (0xf5, 0xc2, 0xe7),
+    opencode: (0x94, 0xe2, 0xd5),
     shell: (0x93, 0x99, 0xb2),
     brand16: Color::LightMagenta,
 };
 
 /// Nord: nord4, a lighter nord3 for muted text, nord3, nord0, nord1, aurora for the states,
-/// nord8 (frost) for the brand, nord12, nord9, nord7 for the agents.
+/// nord8 (frost) for the brand, nord12, nord9, nord7,
+/// nord15, nord8 for the agents.
 const NORD: Spec = Spec {
     ink: (0xd8, 0xde, 0xe9),
     muted: (0x81, 0x8b, 0x9f),
@@ -134,6 +143,8 @@ const NORD: Spec = Spec {
     claude: (0xd0, 0x87, 0x70),
     gemini: (0x81, 0xa1, 0xc1),
     codex: (0x8f, 0xbc, 0xbb),
+    agy: (0xb4, 0x8e, 0xad),
+    opencode: (0x88, 0xc0, 0xd0),
     shell: (0xa0, 0xa8, 0xb7),
     brand16: Color::LightCyan,
 };
@@ -164,6 +175,8 @@ impl Theme {
             claude: c(spec.claude, d),
             gemini: c(spec.gemini, d),
             codex: c(spec.codex, d),
+            agy: c(spec.agy, d),
+            opencode: c(spec.opencode, d),
             shell: c(spec.shell, d),
             mono: false,
         }
@@ -185,6 +198,8 @@ impl Theme {
             claude: Color::LightRed,
             gemini: Color::LightBlue,
             codex: Color::LightGreen,
+            agy: Color::LightMagenta,
+            opencode: Color::LightCyan,
             shell: Color::Gray,
             mono: false,
         }
@@ -205,6 +220,8 @@ impl Theme {
             claude: Color::Reset,
             gemini: Color::Reset,
             codex: Color::Reset,
+            agy: Color::Reset,
+            opencode: Color::Reset,
             shell: Color::Reset,
             mono: true,
         }
@@ -278,6 +295,8 @@ pub fn accent(kind: Kind) -> Color {
         Kind::Claude => t.claude,
         Kind::Gemini => t.gemini,
         Kind::Codex => t.codex,
+        Kind::Agy => t.agy,
+        Kind::Opencode => t.opencode,
         Kind::Shell => t.shell,
     }
 }
@@ -532,7 +551,28 @@ mod tests {
     fn mono_has_one_accent() {
         let m = Theme::build(Palette::Mono, Depth::Truecolor);
         assert!(m.mono);
-        assert!([m.gemini, m.codex, m.shell].iter().all(|&a| a == m.claude));
+        assert!(
+            [m.gemini, m.codex, m.agy, m.opencode, m.shell]
+                .iter()
+                .all(|&a| a == m.claude)
+        );
+    }
+
+    #[test]
+    fn every_kind_has_a_colour_of_its_own() {
+        for palette in [Palette::Ember, Palette::Mocha, Palette::Nord] {
+            for depth in [Depth::Truecolor, Depth::Ansi256] {
+                let t = Theme::build(palette, depth);
+                let all = [t.claude, t.gemini, t.codex, t.agy, t.opencode, t.shell];
+                for new in [t.agy, t.opencode] {
+                    assert_eq!(
+                        all.iter().filter(|&&a| a == new).count(),
+                        1,
+                        "{palette:?} {depth:?} {all:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

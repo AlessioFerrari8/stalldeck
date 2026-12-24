@@ -23,7 +23,7 @@ const MIN_WIDTH_FOR_SIDEBAR: u16 = 84;
 /// Rows of an agent's card: a border around status, project, what it is doing, context and
 /// cost.
 const CARD_FULL: u16 = 7;
-/// Rows of a shell's card: a border around its state and where it runs.
+/// Rows of the card of a pane without session data: a border around its state and where it runs.
 const CARD_SHELL: u16 = 4;
 /// Rows of any card when they do not all fit: a border around one line.
 const CARD_COMPACT: u16 = 3;
@@ -31,7 +31,7 @@ const CARD_COMPACT: u16 = 3;
 fn card_height(kind: Kind, compact: bool) -> u16 {
     match (compact, kind) {
         (true, _) => CARD_COMPACT,
-        (false, Kind::Shell) => CARD_SHELL,
+        (false, _) if kind.agent().is_none() => CARD_SHELL,
         (false, _) => CARD_FULL,
     }
 }
@@ -374,6 +374,8 @@ pub struct Info {
     pub session: Option<Session>,
     /// The deck's context warning level for the session (0, 1 or 2; see `context::level`).
     pub ctx_level: u8,
+    /// `PaneState::busy`.
+    pub busy: Option<bool>,
 }
 
 impl Info {
@@ -391,7 +393,10 @@ impl Info {
     }
 
     pub fn status(&self) -> Option<&Status> {
-        self.session.as_ref().map(|s| &s.status)
+        const WORKING: Status = Status::Working { quiet_secs: 0 };
+        let judged = self.busy.filter(|_| !self.exited);
+        let judged = judged.map(|busy| if busy { &WORKING } else { &Status::Idle });
+        self.session.as_ref().map(|s| &s.status).or(judged)
     }
 
     pub fn needs_you(&self) -> bool {
@@ -428,6 +433,7 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
                 focused: i == deck.focus,
                 exited: p.exited,
                 exit_code: p.exit_code,
+                busy: p.busy,
                 pid: p.pid,
                 session: session.cloned(),
                 ctx_level: session.map_or(0, |s| deck.remote.ctx_level(s)),

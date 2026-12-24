@@ -1,7 +1,7 @@
 # Architecture
 
 stalldeck is one Rust binary on top of a small library crate. A **daemon** owns the panes:
-every program (Claude Code, Gemini CLI, Codex CLI or a shell) runs on a pseudo-terminal of its
+every program (Claude Code, Gemini CLI, Codex CLI, agy, opencode or a shell) runs on a pseudo-terminal of its
 own, and the daemon emulates its screen. A **client** is what you see: it attaches over a local
 socket, draws the panes next to a card with live numbers and sends what you type. Closing the
 client leaves the daemon and the programs as they are.
@@ -301,7 +301,7 @@ alternate screen is redrawn by its program on `SIGWINCH`.
 **Restart.** `r` and `R` act only on a pane whose program has exited. The new pane takes the
 slot, kind, folder and name of the old one under a new id; with `R` the arguments come from
 `Kind::resume_args`: `claude --resume <id>` (`--continue` without an id), `codex resume <id>`
-(`--last`), `gemini --resume latest`, nothing for a shell. A restart is refused while the same
+(`--last`), `gemini --resume latest`, `agy --continue`, `opencode --continue`, nothing for a shell. A restart is refused while the same
 session is open in another pane, and when the folder is gone.
 
 **Name.** What the user typed with `,` (or `=name` in a spec), trimmed and cut to 24
@@ -430,7 +430,7 @@ the mouse handler calls the same code to find what was clicked.
   (four panes make 2×2, three make 2+1, five make 3+2). `Deck::zoom` shows the focused pane
   alone while the grid stays on; as in the single view, the hidden panes keep their size
   until they are shown again.
-- **The welcome screen** (no pane yet) lists the four kinds with a tick for the ones found on
+- **The welcome screen** (no pane yet) lists the six kinds with a tick for the ones found on
   `PATH`, and the directory the deck started in.
 - **A pane's cells** come from the picture the client keeps of the daemon's `Frame`s. A pane whose
   size another client set is clipped or padded, and its bottom border says so. `ui/pane.rs` copies each cell's text and style
@@ -445,6 +445,10 @@ the mouse handler calls the same code to find what was clicked.
   (`▏`…`▉`), and every filled cell takes the colour of its place: green below 60 %, amber
   below 85 %, red above. The empty part is a faint line with a `┊` tick on each threshold.
   The percentage turns bold red at 85 %. A shell has no window and no gauge.
+- **agy and opencode** have no `Agent`: none of their files is read, so they have no session,
+  gauge, cost, limits or ledger row, and their card is a shell's. `PaneState::busy` says
+  `working` until `pty::BUSY_FOR` after the last output (`Hub::quiet_due` wakes the keeper for
+  the change), and `Hub::hear_rings` turns their bell into an alert.
 - **Context size** is `Session::context_tokens`, a field added to stalltop for this: the
   input side (fresh input plus cache reads and writes) of the latest billed message. Total
   tokens cannot give this, because they keep growing after the context is compacted. For

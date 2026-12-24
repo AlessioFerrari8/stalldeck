@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Client, Daemon, Scene, shell, wait_for, write_program};
-use stalldeck::proto::{ClientMsg, PaneId, ReplyBody, Request, WireKind};
+use stalldeck::proto::{ClientMsg, DaemonMsg, PaneId, ReplyBody, Request, WireKind};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -101,6 +101,27 @@ fn the_clients_agent_comes_before_the_daemons() {
         let pane = open(&mut client, request(WireKind::Codex, &[], env));
         client.show(pane);
         client.picture_until(pane, row, |rows| rows[0] == row);
+    }
+}
+
+/// The daemon notices by itself that an agent has gone quiet: no output or client wakes it then.
+#[test]
+fn an_agent_that_goes_quiet_is_told_as_idle() {
+    let scene = Scene::new("e-quiet");
+    let bin = scene.path("client-bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_program(&bin.join("opencode"), "echo hello; exec /bin/sleep 30\n");
+    // No poll for a minute, or it would wake the daemon by itself.
+    let mut cmd = scene.daemon(&["--interval", "60000"]);
+    cmd.env("PATH", &bin);
+    let _daemon = scene.start_as(cmd);
+    let mut client = scene.attach();
+    let pane = open(&mut client, request(WireKind::Opencode, &[], &[]));
+    for (what, busy) in [("working", true), ("idle", false)] {
+        client.until(what, |msg| match msg {
+            DaemonMsg::Panes(panes) => panes.iter().any(|p| p.id == pane && p.busy == Some(busy)).then_some(()),
+            _ => None,
+        });
     }
 }
 

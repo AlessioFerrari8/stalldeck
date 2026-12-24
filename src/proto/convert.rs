@@ -41,7 +41,7 @@ macro_rules! same_cases {
     };
 }
 
-same_cases!(WireKind, Kind, [Claude, Gemini, Codex, Shell]);
+same_cases!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
 same_cases!(WireAgent, Agent, [Claude, Codex, Gemini]);
 same_cases!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
 same_cases!(WireLevel, LogLevel, [Info, Warn, Bad]);
@@ -83,6 +83,7 @@ impl From<&PaneState> for PaneMeta {
             last_session: p.last_session.clone(),
             spawned_at: p.spawned_at,
             workspace: p.workspace.clone(),
+            busy: p.busy,
         }
     }
 }
@@ -103,6 +104,7 @@ impl From<PaneMeta> for PaneState {
             last_session: p.last_session,
             spawned_at: p.spawned_at,
             workspace: p.workspace,
+            busy: p.busy,
         }
     }
 }
@@ -516,6 +518,7 @@ mod tests {
             last_session: Some("abc".into()),
             spawned_at: at(7),
             workspace: Some("work".into()),
+            busy: Some(true),
         }
     }
 
@@ -612,7 +615,7 @@ mod tests {
                 every_variant_roundtrips(vec![$($wire::$case),+]);
             };
         }
-        check!(WireKind, Kind, [Claude, Gemini, Codex, Shell]);
+        check!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
         check!(WireAgent, Agent, [Claude, Codex, Gemini]);
         check!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
         check!(WireLevel, LogLevel, [Info, Warn, Bad]);

@@ -25,6 +25,7 @@ use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitsView, Reading, Window, banner};
+use crate::model::project_name;
 use crate::model::{self as fmt, Agent, PaneState, Session};
 use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane};
@@ -938,6 +939,32 @@ impl Hub {
         self.end_scans(scanned, now, utc);
     }
 
+    /// Raises an alert, with its bell, for each agent without data that has rung its own since the last call:
+    /// it has no other way to say that it waits.
+    pub fn hear_rings(&mut self) {
+        let rang: Vec<(u64, String)> = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind.judged_by_output() && p.take_ring())
+            .map(|(i, p)| {
+                let name = p.name.clone().unwrap_or_else(|| project_name(&p.cwd));
+                (p.id, format!("{} {} · {name}", i + 1, p.kind.label()))
+            })
+            .collect();
+        for (pane, title) in rang {
+            self.alert(Some(pane), LogLevel::Warn, title, "rang the bell".into());
+            self.events.push(HubEvent::Bell);
+        }
+    }
+
+    /// When the next agent without data that counts as working at `now` stops doing so, for who does not look
+    /// all the time: no output says that there is none.
+    pub fn quiet_due(&self, now: Instant) -> Option<Instant> {
+        let judged = self.panes.iter().filter(|p| p.kind.judged_by_output());
+        judged.filter_map(Pane::busy_until).filter(|&until| until > now).min()
+    }
+
     /// The first step of reading the limit messages on the agents' screens (spec §6.5.7): the ones to
     /// be read by now. A pane of an agent is scanned when its screen changed and at least
     /// `SCAN_EVERY` after its last scan. Then comes [`Scan::read`] for each, and `end_scans`.
@@ -1313,6 +1340,7 @@ mod tests {
     use crate::model::Status;
     use crate::platform::process_start;
     use crate::platform::testing::{self, TempDir, mode_of};
+    use crate::pty::BUSY_FOR;
     use crossterm::event::KeyCode;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -2227,6 +2255,7 @@ mod tests {
             last_session: Some("abc".into()),
             spawned_at: pane.spawned_at,
             workspace: None,
+            busy: None,
         };
         assert_eq!(states, [expected]);
     }
@@ -2852,6 +2881,43 @@ mod tests {
         h.scan_screens(t0 + Duration::from_millis(999), utc, rome());
         assert_eq!(h.scans_done, 1, "changed, but within the second");
         scanned(&mut h, t0 + Duration::from_secs(1), utc);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn an_agent_without_data_is_working_while_it_prints_and_idle_after() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Opencode, "echo one; sleep 30") else {
+            return;
+        };
+        wait_until("the output to count", || h.pane_states()[i].busy == Some(true));
+        let due = h.quiet_due(Instant::now()).expect("somebody is to look again");
+        assert!(due <= Instant::now() + BUSY_FOR);
+        wait_until("the quiet to count", || h.pane_states()[i].busy == Some(false));
+        assert_eq!(h.quiet_due(Instant::now()), None, "nothing to wake up for");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_bell_of_agy_is_an_alert_and_rings() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Agy, "printf 'done\\a'; sleep 30") else {
+            return;
+        };
+        wait_until("the bell to be heard", || {
+            h.hear_rings();
+            !h.log.is_empty()
+        });
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.body.as_str()),
+            (Some(h.panes[i].id), "rang the bell")
+        );
+        assert!(entry.title.starts_with("1 agy"), "{}", entry.title);
+        assert!(h.take_events().contains(&HubEvent::Bell));
+        h.hear_rings();
+        assert_eq!(h.log.len(), 1, "once");
+        assert!(h.limits_view(Utc::now()).agents.is_empty(), "no row in the dock");
         stop(&mut h);
     }
 

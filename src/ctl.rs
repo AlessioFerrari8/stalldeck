@@ -95,7 +95,11 @@ fn list(panes: &[PaneMeta]) -> String {
     let row = |(i, pane): (usize, &PaneMeta)| {
         let project = || project_name(Path::new(&pane.cwd));
         let state = match (pane.exited, pane.exit_code) {
-            (false, _) => "running".into(),
+            (false, _) => match pane.busy {
+                Some(true) => "working".into(),
+                Some(false) => "idle".into(),
+                None => "running".into(),
+            },
             (true, Some(code)) => format!("exited ({code})"),
             (true, None) => "exited".into(),
         };
@@ -385,6 +389,7 @@ mod tests {
             last_session: None,
             spawned_at: Utc::now(),
             workspace: None,
+            busy: None,
         }
     }
 

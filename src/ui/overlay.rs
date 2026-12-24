@@ -45,6 +45,8 @@ fn kind_key(kind: Kind) -> &'static str {
         Kind::Claude => "c",
         Kind::Gemini => "g",
         Kind::Codex => "x",
+        Kind::Agy => "a",
+        Kind::Opencode => "o",
         Kind::Shell => "s",
     }
 }
@@ -56,14 +58,14 @@ fn kind_line(kind: Kind, available: bool) -> Line<'static> {
         return Line::from(vec![
             Span::styled(format!(" {} ", kind_key(kind)), theme::faint()),
             Span::raw("  "),
-            Span::styled(format!("● {:<6}", kind.label()), theme::faint()),
+            Span::styled(format!("● {:<8}", kind.label()), theme::faint()),
         ]);
     }
     Line::from(vec![
         key(kind_key(kind)),
         Span::raw("  "),
         Span::styled("●", Style::new().fg(theme::accent(kind))),
-        Span::styled(format!(" {:<6}", kind.label()), Style::new().fg(t.ink)),
+        Span::styled(format!(" {:<8}", kind.label()), Style::new().fg(t.ink)),
     ])
 }
 
@@ -142,7 +144,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             }
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled("any other key cancels", theme::faint())));
-            let inner = dialog(f, area, 26, lines.len() as u16, t.surface_hi, "new pane");
+            let inner = dialog(f, area, 28, lines.len() as u16, t.surface_hi, "new pane");
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::NewDir {
@@ -558,9 +560,9 @@ fn inspect(f: &mut Frame, area: Rect, info: &Info, now: DateTime<Utc>) {
         }
         None => {
             let mut lines = vec![field("pid", pid), field("cwd", clip(&info.cwd, col.saturating_sub(15)))];
-            if info.kind == crate::pty::Kind::Shell {
+            if info.kind.agent().is_none() {
                 let state = match (info.exited, info.exit_code) {
-                    (false, _) => "running".to_string(),
+                    (false, _) => info.status().map_or("running", |status| status.label()).to_string(),
                     (true, Some(c)) => format!("exited, code {c}"),
                     (true, None) => "exited".to_string(),
                 };
@@ -722,7 +724,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
         (
             "Panes",
             &[
-                ("n", "new pane (claude, gemini, codex, shell)", true),
+                ("n", "new pane (c g x a o, s shell)", true),
                 ("1-9", "go to pane", true),
                 ("Tab / ⇧Tab", "next / previous pane", true),
                 ("␣ / a", "jump to whoever waits", true),
@@ -953,9 +955,26 @@ mod tests {
     }
 
     #[test]
+    fn agy_and_opencode_have_a_key_and_a_line_on_the_welcome_screen() {
+        let mut deck = deck();
+        deck.available = [true; 6];
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| welcome(f, f.area(), &deck)).unwrap();
+        let welcomed = t.backend().to_string();
+        deck.mode = Mode::NewKind;
+        let dialog = rows(&deck, 80, 24).join("\n");
+        for text in [welcomed, dialog] {
+            assert!(
+                text.contains(" a   ● agy") && text.contains(" o   ● opencode"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_agent_is_marked_not_found() {
         let mut deck = deck();
-        deck.available = [true, true, false, true];
+        deck.available = [true, true, false, true, true, true];
         deck.mode = Mode::NewKind;
         let rows = rows(&deck, 80, 24);
         let codex = rows.iter().find(|r| r.contains("codex")).expect("codex is listed");

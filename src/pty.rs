@@ -29,35 +29,56 @@ pub const DEFAULT_HISTORY: usize = 5000;
 /// The system knows it a moment later, unless what hung up was not the end of the program (spec §4.3).
 const CODE_WITHIN: Duration = Duration::from_secs(1);
 
+/// How long after its last output a pane still counts as working: longer than the pauses of a spinner or of an
+/// answer that comes in pieces.
+pub const BUSY_FOR: Duration = Duration::from_secs(2);
+
 /// What runs inside a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Claude,
     Gemini,
     Codex,
+    Agy,
+    Opencode,
     Shell,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Claude, Kind::Gemini, Kind::Codex, Kind::Shell];
+    pub const ALL: [Kind; 6] = [
+        Kind::Claude,
+        Kind::Gemini,
+        Kind::Codex,
+        Kind::Agy,
+        Kind::Opencode,
+        Kind::Shell,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
             Kind::Gemini => "gemini",
             Kind::Codex => "codex",
+            Kind::Agy => "agy",
+            Kind::Opencode => "opencode",
             Kind::Shell => "shell",
         }
     }
 
-    /// The agent whose transcripts describe this pane (none for a plain shell).
+    /// The agent whose transcripts describe this pane (none for a plain shell, or an agent nothing is read of).
     pub fn agent(self) -> Option<Agent> {
         match self {
             Kind::Claude => Some(Agent::Claude),
             Kind::Gemini => Some(Agent::Gemini),
             Kind::Codex => Some(Agent::Codex),
-            Kind::Shell => None,
+            Kind::Agy | Kind::Opencode | Kind::Shell => None,
         }
+    }
+
+    /// Whether this is an agent whose files are not read: that it prints is all that says it is working, and
+    /// its bell all that says it wants somebody.
+    pub fn judged_by_output(self) -> bool {
+        matches!(self, Kind::Agy | Kind::Opencode)
     }
 
     /// Program to start. A shell honours $SHELL.
@@ -78,6 +99,7 @@ impl Kind {
             (Kind::Codex, Some(id)) => vec!["resume", id],
             (Kind::Codex, None) => vec!["resume", "--last"],
             (Kind::Gemini, _) => vec!["--resume", "latest"],
+            (Kind::Agy | Kind::Opencode, _) => vec!["--continue"],
             (Kind::Shell, _) => vec![],
         };
         args.into_iter().map(String::from).collect()
@@ -88,6 +110,8 @@ impl Kind {
             "claude" | "c" => Some(Kind::Claude),
             "gemini" | "g" => Some(Kind::Gemini),
             "codex" | "x" => Some(Kind::Codex),
+            "agy" | "a" => Some(Kind::Agy),
+            "opencode" | "o" => Some(Kind::Opencode),
             "shell" | "sh" | "s" => Some(Kind::Shell),
             _ => None,
         }
@@ -136,6 +160,10 @@ struct Changes {
     id: u64,
     /// Bumped after each change, by the reader thread and by a resize; read without any lock.
     rev: AtomicU64,
+    /// When the program last printed.
+    output_at: Mutex<Option<Instant>>,
+    /// Whether it has rung its bell since that was last asked.
+    rang: AtomicBool,
     /// The one all panes share.
     wake: Arc<Wake>,
     /// Those who watch this pane, each under a number of its own.
@@ -149,6 +177,8 @@ impl Changes {
         Changes {
             id,
             rev: AtomicU64::new(0),
+            output_at: Mutex::default(),
+            rang: AtomicBool::new(false),
             wake,
             watchers: Mutex::default(),
             over: AtomicBool::new(false),
@@ -541,7 +571,23 @@ impl Pane {
             last_session: self.last_session.clone(),
             spawned_at: self.spawned_at,
             workspace: None,
+            busy: self
+                .kind
+                .judged_by_output()
+                .then(|| self.busy_until().is_some_and(|until| until > Instant::now())),
         }
+    }
+
+    /// Until when the pane counts as working if it prints nothing more; `None` for one that has printed nothing
+    /// or has ended.
+    pub fn busy_until(&self) -> Option<Instant> {
+        let output = *lock(&self.changes.output_at);
+        output.filter(|_| !self.exited()).map(|at| at + BUSY_FOR)
+    }
+
+    /// Whether the program has rung its bell since the last call.
+    pub fn take_ring(&self) -> bool {
+        self.changes.rang.swap(false, Ordering::AcqRel)
     }
 
     /// The screen's revision, which changes whenever the program's output or a resize changes
@@ -713,8 +759,12 @@ fn read_output(
             Ok(chunk) => {
                 // Somebody else may want it, and would hardly get it while the program goes on.
                 screen.give_a_turn();
+                *lock(&changes.output_at) = Some(Instant::now());
                 screen.change(|emu| {
                     emu.feed(&chunk);
+                    if emu.take_bell() {
+                        changes.rang.store(true, Ordering::Release);
+                    }
                     emu.take_replies()
                 })
             }
@@ -1428,6 +1478,21 @@ mod tests {
         pane.write(&[0x04]);
         let text = wait_for(&mut pane, "20000");
         assert!(text.contains("20000"), "screen: {text:?}");
+    }
+
+    #[test]
+    fn agy_and_opencode_are_parsed_and_continue_their_last_conversation() {
+        for (kind, name, short) in [(Kind::Agy, "agy", "a"), (Kind::Opencode, "opencode", "o")] {
+            assert_eq!(Kind::parse(name), Some(kind));
+            assert_eq!(Kind::parse(short), Some(kind));
+            assert_eq!((kind.label(), kind.program().as_str()), (name, name));
+            assert_eq!(kind.resume_args(None), ["--continue"]);
+            assert_eq!(
+                kind.agent(),
+                None,
+                "nothing of theirs is read, so no limits and no link"
+            );
+        }
     }
 
     #[test]

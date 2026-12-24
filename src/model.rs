@@ -206,6 +206,8 @@ pub struct PaneState {
     pub spawned_at: DateTime<Utc>,
     /// The workspace it belongs to, if any.
     pub workspace: Option<String>,
+    /// Whether it is printing, for an agent nothing else is known of (see `Kind::judged_by_output`).
+    pub busy: Option<bool>,
 }
 
 /// One poll: when it ran and every session it found.

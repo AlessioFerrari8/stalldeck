@@ -4,7 +4,7 @@
 
 ![stalldeck: three Claude Code panes and a shell; the first one asks for a permission and its card turns amber](demo/stalldeck.gif)
 
-You run Claude Code in one terminal, Gemini CLI in another, Codex in a third, and every few
+You run Claude Code in one terminal, Gemini CLI in another, Codex, agy or opencode in more, and every few
 minutes you go round them to see who is waiting for you, whose context is nearly full and what
 it has all cost. `stalldeck` runs them **in one terminal**, one at a time or tiled, and keeps a
 card next to them: status, model, project, a context gauge, tokens, cost and a sparkline of
@@ -44,7 +44,7 @@ cd stalldeck
 cargo install --path .
 ```
 
-The agents you want to run (`claude`, `gemini`, `codex`) must be on your `PATH`. The welcome
+The agents you want to run (`claude`, `gemini`, `codex`, `agy`, `opencode`) must be on your `PATH`. The welcome
 screen ticks the ones it found, and the new pane dialog greys out the others.
 
 A daemon that is already running stays the old program after an install: end it with
@@ -77,7 +77,7 @@ Everything you type goes to the focused pane. Deck commands start with the **pre
 
 | Key after the prefix | Action |
 |---|---|
-| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `s` shell, then the directory (Enter starts it; `Tab` completes, `↑` `↓` recent directories, `Ctrl-U` clears, `Ctrl-W` drops the last folder) |
+| `n` / `c` | new pane: `c` Claude, `g` Gemini, `x` Codex, `a` agy, `o` opencode, `s` shell, then the directory (Enter starts it; `Tab` completes, `↑` `↓` recent directories, `Ctrl-U` clears, `Ctrl-W` drops the last folder) |
 | `1`-`9` | focus that pane |
 | `Space` / `a` | focus the pane that waits: the one that has needed you longest first, then the next, then the rate-limited ones |
 | `Tab` `→` `↓` `l` `j` | next pane |
@@ -158,7 +158,8 @@ stalldeck -l work shell:~/logs      # the layout, plus one more pane
 
 `-l` and `--last` are refused while the daemon has panes. Without `--resume` every agent starts
 a new session; with it, `claude --resume <id>`, `codex resume <id>` or
-`gemini --resume latest`. A pane whose directory is gone is skipped with an entry in the alert
+`gemini --resume latest`; `agy` and `opencode` have no id to keep, so `R` on their pane runs
+`--continue` and `-l` starts them fresh. A pane whose directory is gone is skipped with an entry in the alert
 log, **and `last` is then written without it**, session id included; a layout saved with `w`
 is not rewritten. For the same reason `Ctrl-]` `r` is refused when the pane's directory no
 longer exists.
@@ -167,7 +168,7 @@ longer exists.
 
 | Flag | |
 |---|---|
-| `[SPEC]...` | panes to open: `claude`, `gemini`, `codex`, `shell`, each optionally `:directory`, then `=name` |
+| `[SPEC]...` | panes to open: `claude`, `gemini`, `codex`, `agy`, `opencode`, `shell`, each optionally `:directory`, then `=name` |
 | `--socket <path>` | the daemon's socket, in place of the usual one; `$STALLDECK_SOCKET` does the same. A directory where another user could put a socket of their own is refused |
 | `-l`, `--layout <name>` | open a saved layout |
 | `--last` | open the panes that were open last |
@@ -282,9 +283,11 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 - **The context percentage is an estimate.** The windows are constants per agent: a Claude
   session on the 1M window is measured against 200k until its context passes 200k.
 - **No real agent has been run on this version.** The tests and the runs by hand use
-  stand-ins. Claude Code, Gemini CLI and Codex in a pane, and desktop notifications, are still
-  to be checked. Gemini and Codex expose no permission state, so their cards are never amber
-  for "needs you".
+  stand-ins. Claude Code, Gemini CLI, Codex, agy and opencode in a pane, and desktop
+  notifications, are still to be checked. Gemini and Codex expose no permission state, so their cards are never amber
+  for "needs you". Nothing of agy's or opencode's files is read: their cards say `working`
+  while they print and `idle` otherwise, their bell goes to the alert log, and they have no
+  context, cost or limits.
 - **A subset of the terminal protocol.** No kitty keyboard protocol (Shift+Enter arrives as
   Enter; in Claude Code type `\` then Enter), no inline images, no clipboard escape (OSC 52),
   and the mouse is not passed on to the programs.

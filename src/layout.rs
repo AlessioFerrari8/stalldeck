@@ -28,7 +28,7 @@ const TURN_PAUSE: Duration = Duration::from_millis(2);
 /// One pane as saved.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct SavedPane {
-    /// `Kind::label`: claude, gemini, codex or shell.
+    /// `Kind::label`: claude, gemini, codex, agy, opencode or shell.
     pub kind: String,
     pub cwd: PathBuf,
     pub name: Option<String>,
