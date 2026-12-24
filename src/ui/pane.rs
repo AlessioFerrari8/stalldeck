@@ -585,8 +585,8 @@ mod tests {
     fn a_long_folder_is_cut_at_a_folder() {
         assert_eq!(folder("~/web"), "~/web");
         assert_eq!(
-            folder("~/Documents/HackClub/StallDeckApp/gui"),
-            "…/HackClub/StallDeckApp/gui"
+            folder("~/Documents/Projects/StallDeckApp/gui"),
+            "…/Projects/StallDeckApp/gui"
         );
         let long = "x".repeat(40);
         assert_eq!(folder(&long).chars().count(), 28);

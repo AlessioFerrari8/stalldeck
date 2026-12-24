@@ -221,7 +221,7 @@ Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) sa
 report security problems as [SECURITY.md](SECURITY.md) describes.
 
 StallDeck reads the agents' logs with [stalltop](https://github.com/AlessioFerrari8/StallTop), a monitor for the
-same agents. It was made for [Hack Club](https://hackclub.com) Stardance.
+same agents.
 
 ## License
 
