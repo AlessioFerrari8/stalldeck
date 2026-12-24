@@ -11,6 +11,7 @@ use stalldeck::proto::{
     PROTO_MAJOR, PROTO_MINOR, Request, StatsView, UiState, WireKind, WireLevel, decode, read_frame, write_frame,
 };
 use stalldeck::transport::Listener;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -312,22 +313,105 @@ fn silent_daemon(scene: &Scene) -> Receiver<()> {
     came
 }
 
-#[test]
-fn a_signal_ends_a_deck_that_reconnects_to_a_silent_daemon() {
-    let scene = Scene::new("sig-silent-again");
-    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+/// What was printed once the terminal was as before.
+fn after_the_screen(deck: &OnTerminal) -> String {
+    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
+    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    after.to_string()
+}
+
+/// Ends the daemon of `deck` with `kill-server`, and returns when the deck knows and the daemon is gone.
+fn loses_its_daemon(scene: &Scene, deck: &OnTerminal) {
     assert_eq!(scene.run(&["kill-server", "--yes"]).code, Some(0));
-    wait_for("the footer", || deck.shows("reconnect"));
+    wait_for("the footer", || deck.on_screen("r reconnect"));
     wait_for("the daemon to go", || !scene.socket().exists());
+}
+
+/// The deck can be left as it can when it does nothing: `leave` is given its process. Why the first daemon went
+/// is its last word, since there is no other one that it could be detached from.
+fn leaves_while_it_reconnects(tag: &str, how: &str, leave: impl FnOnce(&mut OnTerminal)) {
+    let scene = Scene::new(tag);
+    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+    loses_its_daemon(&scene, &deck);
     let came = silent_daemon(&scene);
     deck.types("r");
     came.recv_timeout(SOON).unwrap();
     let from = Instant::now();
-    send_signal("TERM", deck.pid());
+    leave(&mut deck);
     assert_eq!(deck.ends(), 0);
+    // It would wait for an answer for five.
     assert!(from.elapsed() < Duration::from_secs(4), "{:?}", from.elapsed());
-    assert_restored(&deck.printed(), "TERM");
-    assert!(deck.shows("stalldeck: the daemon was told to end"), "why it was lost");
+    assert_restored(&deck.printed(), how);
+    let after = after_the_screen(&deck);
+    assert!(after.contains("stalldeck: the daemon was told to end"), "{after:?}");
+    assert!(!after.contains("detached"), "{after:?}");
+}
+
+#[test]
+fn a_signal_ends_a_deck_that_reconnects_to_a_silent_daemon() {
+    leaves_while_it_reconnects("sig-silent-again", "TERM", |deck| send_signal("TERM", deck.pid()));
+}
+
+#[test]
+fn q_ends_a_deck_that_reconnects_to_a_silent_daemon() {
+    leaves_while_it_reconnects("sig-silent-q", "q", |deck| deck.types("xq"));
+}
+
+/// It is typed for a deck that has no pane yet, and by who sees none: a second `r` is the first that comes to mind.
+#[test]
+fn what_is_typed_while_the_deck_reconnects_goes_to_no_pane() {
+    let scene = Scene::new("sig-again-typed");
+    let mut deck = scene.on_a_terminal(scene.deck(&[]));
+    loses_its_daemon(&scene, &deck);
+    let _daemon = scene.start(&[]);
+    let mut client = scene.attach();
+    let pane = client.open(&[]);
+    client.show(pane);
+    deck.types("rr\recho LEAK$((6*7))\r\x1b[200~echo PASTE$((6*7))\r\x1b[201~");
+    wait_for("the pane", || deck.on_screen("NORMAL"));
+    deck.types("echo then$((6*7))\r");
+    client.picture_until(pane, "what is typed after that", |rows| {
+        assert!(
+            !rows.iter().any(|row| row.contains("LEAK") || row.contains("PASTE")),
+            "{rows:?}"
+        );
+        rows.iter().any(|row| row.contains("then42"))
+    });
+}
+
+/// A deck lives longer than the program it was started with, after an update for example.
+#[test]
+fn r_starts_a_daemon_with_the_program_that_is_there_now() {
+    let scene = Scene::new("sig-again-new");
+    let program = scene.path("stalldeck");
+    // Not written by this process: a program that another test starts meanwhile would have it open for a moment,
+    // and what is open for writing cannot be run.
+    let copy = |to: &Path| {
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_stalldeck"))
+            .arg(to)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+    };
+    copy(&program);
+    let mut cmd = scene.deck(&[]);
+    cmd.get_argv_mut()[0] = program.clone().into();
+    let mut deck = scene.on_a_terminal(cmd);
+
+    let new = scene.path("new");
+    copy(&new);
+    std::fs::rename(&new, &program).unwrap();
+    loses_its_daemon(&scene, &deck);
+    deck.types("r");
+    wait_for("the new daemon's deck", || deck.on_screen("NORMAL"));
+
+    std::fs::remove_file(&program).unwrap();
+    loses_its_daemon(&scene, &deck);
+    deck.types("r");
+    wait_for("what to do", || {
+        deck.on_screen("q quit   quit and start stalldeck again: its program was moved")
+    });
 }
 
 /// It is not asked for the second pane, and the deck does not show itself as if there were one.
@@ -461,8 +545,7 @@ fn leaving_with_summary_says_what_each_session_cost() {
     wait_for("the costs", || deck.shows("12.50"));
     deck.types(&format!(" {PREFIX}d"));
     assert_eq!(deck.ends(), 0);
-    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
-    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    let after = after_the_screen(&deck);
     assert!(after.contains("cost by session"), "{after:?}");
     assert!(after.contains("api") && after.contains("12.50"), "{after:?}");
 }
@@ -475,8 +558,7 @@ fn leaving_with_d_says_what_goes_on() {
     assert_eq!(deck.ends(), 0);
     let out = deck.printed();
     assert_restored(&out, "d");
-    let text = String::from_utf8_lossy(&out).into_owned();
-    let (_, after) = text.rsplit_once("\x1b[?1049l").unwrap();
+    let after = after_the_screen(&deck);
     assert!(after.contains("detached · 1 agent running"), "{after:?}");
     assert!(!after.contains("cost by session"), "only with --summary: {after:?}");
 
@@ -553,8 +635,7 @@ fn r_attaches_to_a_new_daemon_when_the_first_is_gone() {
     });
     deck.types("q");
     assert_eq!(deck.ends(), 0);
-    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
-    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    let after = after_the_screen(&deck);
     assert!(
         after.contains("stalldeck: ") && after.contains("told to end"),
         "{after:?}"
@@ -591,8 +672,7 @@ fn leaving_says_that_what_was_typed_for_a_new_pane_is_dropped() {
     let _stopped = Stopped::new(daemon);
     deck.types(&format!("{PREFIX}ns\recho lost\r{PREFIX}d"));
     assert_eq!(deck.ends(), 0);
-    let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
-    let (_, after) = printed.rsplit_once("\x1b[?1049l").unwrap();
+    let after = after_the_screen(&deck);
     assert!(
         after.contains("detached · 1 agent running · what you typed"),
         "{after:?}"

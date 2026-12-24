@@ -278,6 +278,9 @@ fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
 
 /// How this deck gets to its daemon, at the start and when that one is gone.
 struct Way {
+    /// The program a daemon is started with. Asked for once: a system that is asked again after an update has
+    /// replaced the file names the one that is gone.
+    exe: PathBuf,
     place: Place,
     /// Whether it starts one when there is none, which `stalldeck attach` does not.
     starts: bool,
@@ -289,11 +292,11 @@ struct Way {
 }
 
 impl Way {
-    /// Attaches `deck` to the daemon, which is started when there is none and `starts`. Gives up when `stop`
-    /// is set. Returns with the link what is to be said of the start-up flags that a daemon which was running
-    /// already does not go by; it is in the deck's log by then.
-    fn attach(&self, deck: &mut Deck, stop: &AtomicBool) -> Result<(Link, Option<String>)> {
-        let exe = std::env::current_exe().context("cannot find the program to start the daemon with")?;
+    /// Attaches `deck` to the daemon, which is started when there is none and `starts`. Gives up as soon as
+    /// `leave`, which is asked again and again, says so. Returns with the link what is to be said of the
+    /// start-up flags that a daemon which was running already does not go by; it is in the deck's log by then.
+    fn attach(&self, deck: &mut Deck, mut leave: impl FnMut() -> bool) -> Result<(Link, Option<String>)> {
+        let exe = self.exe.clone();
         let args = self.start.daemon_args(self.place.socket(), &self.cwd);
         let (place, term, wake, starts) = (self.place.clone(), self.term, self.wake.clone(), self.starts);
         // On a thread of its own, which can be left alone: a daemon that hangs is waited for in many places.
@@ -306,7 +309,7 @@ impl Way {
                 let mut daemon = std::process::Command::new(&exe);
                 runtime::autostart(&place, daemon.args(&args), StartLimits::default())
             };
-            // Nobody listens any more after a stop.
+            // Nobody listens any more after it was given up.
             let _ = tell.send(client::attach(&place, term, &wake, connect));
         };
         let spawned = std::thread::Builder::new().name("attach".into()).spawn(work);
@@ -314,7 +317,7 @@ impl Way {
         let (mut link, started) = loop {
             match attached.recv_timeout(TURN) {
                 Ok(attached) => break attached?,
-                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => bail!("stopped"),
+                Err(RecvTimeoutError::Timeout) if leave() => bail!("given up"),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("cannot attach to the daemon"),
             }
@@ -325,6 +328,17 @@ impl Way {
             deck.note("start-up flags", said);
         }
         Ok((link, said))
+    }
+
+    /// Why [`Way::attach`] failed, for the footer, which cuts off the end: what to do comes first.
+    fn not_attached(&self, e: &anyhow::Error) -> String {
+        let cause = e.root_cause().downcast_ref::<std::io::Error>();
+        let not_found = cause.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if self.starts && not_found && !self.exe.exists() {
+            format!("quit and start stalldeck again: its program was moved ({e:#})")
+        } else {
+            format!("{e:#}")
+        }
     }
 
     /// What to say of the typed start-up flags that the daemon of `deck` does not go by, unless this client
@@ -473,6 +487,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         width.saturating_sub(ui::SIDEBAR_W + 2).max(2),
     );
     let way = Way {
+        exe: std::env::current_exe().context("cannot find the program to start the daemon with")?,
         place: Place::find(&platform::process_env, start.socket.as_deref())?,
         starts,
         start: start.clone(),
@@ -489,8 +504,8 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
             runtime::PANE_OF
         );
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let (mut link, unheeded) = way.attach(&mut deck, &stop)?;
+    // Ctrl-C ends the program while it waits here.
+    let (mut link, unheeded) = way.attach(&mut deck, || false)?;
     // Before the screen is taken, where it stays to be read.
     if let Some(said) = unheeded {
         eprintln!("stalldeck: {said}");
@@ -511,6 +526,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
 
     // Not before: until here there is no screen to restore, and Ctrl-C or a signal ends the deck at once, also
     // while it waits for a daemon that hangs.
+    let stop = Arc::new(AtomicBool::new(false));
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
@@ -577,7 +593,7 @@ fn run(
     stop: &AtomicBool,
     tty: Option<&TtyWatch>,
 ) -> Result<()> {
-    let gone = || tty.is_some_and(|tty| platform::tty_state(tty, Duration::ZERO).is_ok_and(|t| t == Tty::Gone));
+    let gone = || is_gone(tty);
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     // How often `wake` had been raised when the last frame was begun.
     let mut drawn = 0;
@@ -658,13 +674,22 @@ fn run(
                         let lost = deck.lost.take();
                         deck.lose("reconnecting…");
                         terminal.draw(|f| ui::render(f, deck, Utc::now()))?;
-                        match way.attach(deck, stop) {
+                        let mut left = false;
+                        let mut leave = || {
+                            // The key that leaves is read once.
+                            left = left || stop.load(Ordering::Relaxed) || is_left(tty);
+                            left
+                        };
+                        let attached = way.attach(deck, &mut leave);
+                        // What was typed since it last asked is not for the panes either.
+                        let leaves = leave();
+                        match attached {
                             Ok((new, _)) => *link = new,
-                            Err(_) if stop.load(Ordering::Relaxed) => {
-                                deck.lost = lost;
-                                return Ok(());
-                            }
-                            Err(e) => deck.lose(&format!("{e:#}")),
+                            Err(_) if leaves => deck.lost = lost,
+                            Err(e) => deck.lose(&way.not_attached(&e)),
+                        }
+                        if leaves {
+                            return Ok(());
                         }
                     }
                 },
@@ -678,6 +703,29 @@ fn run(
             }
         }
     }
+}
+
+/// Whether the terminal has hung up. Nothing may be asked of crossterm then.
+fn is_gone(tty: Option<&TtyWatch>) -> bool {
+    tty.is_some_and(|tty| platform::tty_state(tty, Duration::ZERO).is_ok_and(|t| t == Tty::Gone))
+}
+
+/// Whether the user leaves a deck that has no daemon: by what they typed, or since the terminal is gone. All else
+/// that was typed is dropped, up to there.
+fn is_left(tty: Option<&TtyWatch>) -> bool {
+    if is_gone(tty) {
+        return true;
+    }
+    while let Ok(true) = crossterm::event::poll(Duration::ZERO) {
+        match crossterm::event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release && Deck::on_key_when_lost(k) == Action::Detach => {
+                return true;
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// What the mouse does on a terminal of size `area`.

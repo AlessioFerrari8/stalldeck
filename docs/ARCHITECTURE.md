@@ -655,7 +655,10 @@ is queued, switches off bracketed paste and mouse capture, restores the terminal
 included. With `--summary` the ledger follows. The panes and the daemon stay.
 
 If the connection is lost, the client does not quit: the footer shows `daemon gone — r reconnect
-· q quit` with the reason. `r` connects again (and, for a client that may, starts a daemon).
+· q quit` with the reason. `r` connects again (and, for a client that may, starts a daemon, with the program
+file the deck was started from: `Way.exe`, asked for once, since after an update the system names the old file).
+Meanwhile the terminal is read: `q`, a signal and a hang-up end the deck, and all else that is typed is dropped,
+so that none of it reaches a pane that nobody has seen yet.
 
 `ratatui::try_init` installs a panic hook that restores only raw mode and the alternate screen;
 `main` adds one that first switches off bracketed paste and mouse capture. Signals are

@@ -797,7 +797,7 @@ impl Deck {
     }
 
     /// What a key does once the daemon is gone.
-    fn on_key_when_lost(key: KeyEvent) -> Action {
+    pub fn on_key_when_lost(key: KeyEvent) -> Action {
         match key.code {
             _ if key.modifiers.contains(KeyModifiers::CONTROL) => Action::None,
             KeyCode::Char('r') => Action::Reconnect,
