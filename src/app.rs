@@ -323,8 +323,9 @@ pub struct Deck {
     pub pending_copy: Option<String>,
     /// What the user has selected and copied, for the client to put on the clipboard.
     pub copied: Option<Copied>,
-    /// The copies asked for and not answered yet, each with whether the mouse made it.
-    copy_asked: VecDeque<bool>,
+    /// The copies asked for and not answered yet, each with its pane and whether the mouse made it. One of a pane
+    /// that was closed meanwhile may never be answered.
+    copy_asked: VecDeque<(PaneId, bool)>,
     grip: Option<Grip>,
     /// The clicks that came in a row on one cell, and when and where the last one was.
     clicks: (u32, Option<(Instant, PaneId, u16, u16)>),
@@ -698,6 +699,7 @@ impl Deck {
             self.listed = true;
             self.follow(focused);
             self.keep_to_marked_pane();
+            self.forget_mouse_of_gone_panes();
         }
         if empties {
             self.offer_last();
@@ -715,7 +717,7 @@ impl Deck {
                     *found = Some((at, of));
                 }
             }
-            Some(Effect::Copied { text, cut, .. }) => self.copy_came(text, cut),
+            Some(Effect::Copied { pane, text, cut }) => self.copy_came(pane, text, cut),
             Some(Effect::Unmarked(pane)) => self.marks_dropped(pane),
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
@@ -1768,13 +1770,14 @@ impl Deck {
     }
 
     fn ask_copy(&mut self, pane: PaneId, by_mouse: bool) {
-        self.copy_asked.push_back(by_mouse);
+        self.copy_asked.push_back((pane, by_mouse));
         self.mark(pane, MarkOp::Copy);
     }
 
     /// The text of a selection has come: it goes to the clipboard, if it was asked for.
-    fn copy_came(&mut self, text: String, cut: bool) {
-        let Some(by_mouse) = self.copy_asked.pop_front() else {
+    fn copy_came(&mut self, pane: PaneId, text: String, cut: bool) {
+        let asked = self.copy_asked.iter().position(|&(of, _)| of == pane);
+        let Some((_, by_mouse)) = asked.and_then(|at| self.copy_asked.remove(at)) else {
             return;
         };
         if text.is_empty() {
@@ -1874,6 +1877,14 @@ impl Deck {
         }
         let row = u16::try_from(row).unwrap_or(0);
         self.mark(pane, MarkOp::Press { row, col, unit });
+    }
+
+    /// A button that is down on a pane that is gone, and a selection left marked in one, are over with it.
+    fn forget_mouse_of_gone_panes(&mut self) {
+        let panes = &self.remote.panes;
+        let gone = |pane| panes.iter().all(|p| p.state.id != pane);
+        self.grip.take_if(|grip| gone(grip.pane));
+        self.highlight.take_if(|&mut pane| gone(pane));
     }
 
     /// Takes away the mark of what the mouse selected.
@@ -4014,6 +4025,38 @@ mod tests {
         assert_eq!(d.take_outgoing(), []);
         // With nothing marked there is nothing to do.
         d.hears(gone(1));
+        assert_eq!(d.take_outgoing(), []);
+    }
+
+    #[test]
+    fn a_copy_that_a_closed_pane_never_answers_does_not_shift_the_next_answers() {
+        let mut d = searching();
+        d.press(0, (2, 3));
+        d.drag(2, 6);
+        d.release();
+        // The daemon has no pane 1 any more when the copy gets there.
+        d.list(&[2]);
+        d.take_outgoing();
+        d.command(KeyCode::Char('v'));
+        assert_eq!(
+            d.take_outgoing(),
+            [mark(2, MarkOp::Cursor)],
+            "nothing of the pane that is gone"
+        );
+        d.on_key(key('y'));
+        d.hears(copied(2, "with the keys"));
+        let text = Copied {
+            text: "with the keys".into(),
+            by_mouse: false,
+        };
+        assert_eq!(d.copied.take(), Some(text));
+        // Neither is the button that was down on it asked for a copy when it comes up.
+        d.list(&[2, 3]);
+        d.press(1, (2, 3));
+        d.drag(2, 6);
+        d.take_outgoing();
+        d.list(&[2]);
+        d.release();
         assert_eq!(d.take_outgoing(), []);
     }
 
