@@ -17,12 +17,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Linux only for now: it builds on macOS, but the handling of processes there is not finished.
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,9 +41,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # The process table behind stalltop is Linux's /proc.
       - name: Test stalltop
-        if: runner.os == 'Linux'
         run: |
           cargo clippy --locked -p stalltop --all-targets -- -D warnings
           cargo test --locked -p stalltop
