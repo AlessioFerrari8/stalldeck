@@ -27,7 +27,7 @@ of it. This file says what the code does. Where the two differ, this one is righ
 | `stalldeck attach` | the user | a client that starts nothing |
 | `stalldeck ls`, `kill-server` | the user | clients without a deck (`ctl.rs`): they ask one thing and leave. They start nothing |
 | `stalldeck __daemon` | a client | the daemon. It has no terminal; stdin, stdout and stderr are on the null device, and it writes `daemon.log` in the state directory |
-| `stalldeck __statusline` | Claude Code | the limits tap (see [Limits](#limits)) |
+| `stalldeck __statusline` | Claude Code, agy | the limits tap (see [Limits](#limits)) |
 
 The daemon holds everything that has to outlive a terminal: the panes, the stats thread, the
 limits collector, the ledger, the alert log, the context levels and the files it keeps. A client
@@ -537,19 +537,19 @@ drains the events that are already queued, so a burst of keys or a paste draws o
 ## Limits
 
 The last rows of the list (`ui/limits.rs`, placed by `ui/sidebar.rs`) draw a
-`LimitsView`: for each agent kind that has a pane, the merged 5-hour, weekly and quota
+`LimitsView`: for each agent kind that has a pane, the merged 5-hour, weekly, daily and quota
 readings. Everything is local and passive: no network, no credential file.
 
 **Readings.** One figure is a `Reading { agent, window, used_pct, resets_at, source,
 observed_at }`; `used_pct` is clamped to 0–100 and a non-finite value is rejected. Windows are
-`FiveHour`, `Weekly` and `Quota` (a Codex or Gemini hit, which names no window). Sources:
+`FiveHour`, `Weekly`, `Daily` (Gemini's footer) and `Quota` (a hit that names no window). Sources:
 
 | Source | Where it comes from | Runs on |
 |---|---|---|
-| `StatusLine` | Claude's status-line JSON, through the tap | stats thread |
+| `StatusLine` | the status-line JSON of Claude and of agy, through the tap (`limits/tap.rs`, `limits/agy.rs`) | stats thread |
 | `Rollout` | the `rate_limits` of Codex's newest `token_count` event, `window_minutes` 300 = 5 h and 10080 = weekly (`limits/codex.rs`, only `cfg(stalltop)`) | stats thread |
 | `Session` | a session stalltop reports as rate-limited (5-hour or session → `FiveHour`, weekly → `Weekly`, at 100 %) | stats thread |
-| `Screen` | a limit message in a pane's text (`limits/banner.rs`; Claude's needs stalltop's parser) | keeper thread |
+| `Screen` | a limit message or Gemini's footer in a pane's text (`limits/banner.rs`; Claude's needs stalltop's parser) | keeper thread |
 
 **The tap.** A Claude pane is started as `claude --settings <limits dir>/claude-settings.json …`
 (`limits/launch.rs`, from `Launch::spawn`, outside the `Hub`'s lock, so new panes, restarts, resumes
@@ -564,7 +564,8 @@ is `auto` with an alert), read from the daemon's environment, decides whether to
 argument of the user's wins. Nor is a pane tapped when somebody else could have put the limits directory
 there: the runtime directory it is in has to be private, one named with `STALLDECK_LIMITS_DIR` must be where no
 other user can swap it. A status line set by an organization's managed settings outranks
-the tap and cannot be seen from here.
+the tap and cannot be seen from here. agy panes are tapped the same way (`STALLDECK_AGY_TAP`; spec §6.5.14), into
+one file for all of them.
 
 **Where it runs.** `limits::Collector` runs on the stats thread right after `collect`, at the
 same interval, and returns its readings in `Update.limits`; a panic in it is caught and costs
@@ -589,7 +590,7 @@ readings with those, with the daemon's clock, and the result goes to the clients
    chosen one when it is the same window (within 2 minutes): a hit on screen lifts the tap's
    95 % to 100 %.
 
-A window with no surviving reading is not shown, nor is an agent with none. A reading older
+A window with no surviving reading is not shown; an agent with a pane and none of them says `no data`. A reading older
 than 5 minutes is drawn as stale. Estimates (`est.`) never appear.
 
 **Their room.** The entries come first. The limits take what is left under `+ New agent`, a blank row

@@ -18,3 +18,13 @@ All notable changes to this project are written down here. The format follows
 - Layouts, restart and resume, scrollback and a log of alerts.
 - The empty deck offers to reopen the panes of last time.
 - Desktop notifications when an agent needs you or a rate limit is near.
+- The limits panel reads more agents: agy's 5-hour and weekly quota (through a status line named for
+  the session, `STALLDECK_AGY_TAP`), the daily percentage in Gemini CLI's footer, and opencode's free
+  limit with the time it ends. It names every agent that has a pane, with `no data` where there is no
+  figure.
+- Protocol 2.2. A client and a daemon of 2.1 and 2.2 work together: the older side is not sent what it
+  does not know.
+
+### Fixed
+
+- A Codex session begun before yesterday showed no limits: the last 8 days of session logs are read.

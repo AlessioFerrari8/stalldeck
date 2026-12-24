@@ -25,8 +25,8 @@ Rust and runs on Linux.
   history.
 - **Tracks context and cost.** You see the context percentage and API-equivalent cost of each session, and a
   warning at 85 % and 95 % of the context window.
-- **Shows usage limits.** The 5-hour and weekly figures that Claude Code and Codex report, at the bottom of the
-  list.
+- **Shows usage limits.** What each agent says of its own limits, at the bottom of the list: a percentage where
+  the agent gives one, a hit where it only says that, and `no data` otherwise.
 - **Brings your panes back.** After a reboot, press `r` on the empty deck to reopen the last panes, with their
   sessions resumed. You can also save layouts by name.
 - **Runs real terminals.** Colours, scrollback, paste and full-screen programs work. Look at one pane at a time
@@ -43,9 +43,14 @@ Agents differ in what they leave on disk, so StallDeck cannot show the same thin
 |---|---|---|---|---|---|---|
 | **Claude Code** | working, idle, limited | yes | yes | yes | 5-hour and weekly | its own session |
 | **Codex** | working, idle, limited | no | yes | yes | 5-hour and weekly | its own session |
-| **Gemini CLI** | working, idle | no | yes | yes | only once reached | the latest session |
-| **opencode**, **agy** | working while it prints, else idle | bell only | no | no | no | the latest session |
+| **Gemini CLI** | working, idle | no | yes | yes | daily, and once reached | the latest session |
+| **agy** | working while it prints, else idle | bell only | no | no | 5-hour and weekly | the latest session |
+| **opencode** | working while it prints, else idle | bell only | no | no | only once reached | the latest session |
 | **shell** | running or ended | no | no | no | no | |
+
+The limit figures are not all equally good. Claude's, Codex's and agy's are figures the agent writes out for
+programs; Gemini's and opencode's are read off the screen, from text that a new version may word otherwise. So far
+they are tested against stand-ins, not against the real agents: [where each comes from](docs/guide.md#limits).
 
 - Codex and Gemini do not record that they are waiting for a permission, so their entries never turn amber.
 - For opencode and agy, a terminal bell becomes an entry in the alert log.
@@ -148,19 +153,20 @@ There is no configuration file. The flags you are most likely to want:
 | `STALLDECK_THEME` | same as `--theme` |
 | `STALLDECK_SOCKET` | same as `--socket`: which daemon to use |
 | `STALLDECK_CLAUDE_TAP` | `never` turns off the reading of Claude's limits, `always` forces it ([why](docs/guide.md#limits)) |
+| `STALLDECK_AGY_TAP` | the same for agy |
 | `NO_COLOR` | the terminal program draws the deck without colour |
 
 | StallDeck reads | |
 |---|---|
 | `~/.claude`, or `$CLAUDE_CONFIG_DIR` | Claude Code sessions, and whether you have a status line |
 | `~/.codex`, or `$CODEX_HOME` | Codex sessions |
-| `~/.gemini` | Gemini CLI sessions |
+| `~/.gemini` | Gemini CLI sessions, and whether you have a status line in agy |
 
 | StallDeck writes | |
 |---|---|
 | `~/.config/stalldeck/layouts` | layouts |
 | `~/.local/state/stalldeck` | the daemon's log and the list of running programs |
-| `$XDG_RUNTIME_DIR/stalldeck` | the socket, lock files and Claude's limit figures |
+| `$XDG_RUNTIME_DIR/stalldeck` | the socket, lock files and the limit figures of Claude and agy |
 
 It does not change the agents' own files. Screens and history stay in the daemon's memory. All flags and paths are
 in the [guide](docs/guide.md#flags).

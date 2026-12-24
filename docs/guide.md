@@ -185,31 +185,43 @@ stalldeck · cost by session (API-equivalent)
 
 ## Limits
 
-Below the list, each agent that has a pane shows how much of its 5-hour and weekly limits is used. When one of them is
-nearly full, it shows when that resets:
+Below the list, each agent that has a pane shows how much of its limits is used. When one of them is nearly full, it
+shows when that resets:
 
 ```
- claude  5h 62% · wk 41%
- codex   5h 91% · resets 1h40m
- gemini  at its limit · 2h07m
+ claude    5h 62% · wk 41%
+ codex     5h 91% · 1h40m
+ gemini    day 12%
+ agy       no data
+ opencode  limit · 2h07m
 ```
 
-These are the agents' own figures, read on your machine. An agent that has reported nothing has no row.
+These are the agents' own figures, read on your machine: StallDeck asks no server and reads no login. `no data`
+means that the agent has said nothing that StallDeck can read, not that nothing is used.
 
-| Agent | Source |
-|---|---|
-| Claude Code | the figures it gives to its status line, and limit messages on the screen |
-| Codex | its session log, and limit messages on the screen |
-| Gemini CLI | the limit message on the screen; there is no percentage before that |
+| Agent | Source | How good it is |
+|---|---|---|
+| Claude Code | the figures it gives to its status line, and limit messages on the screen | 5-hour and weekly, with reset times. Only Pro, Max and Ultra accounts have them, after the first answer of a session |
+| Codex | its session log, of the last 8 days, and limit messages on the screen | 5-hour and weekly, with reset times, as old as the last turn. The shape of the log has not been checked against a real turn |
+| Gemini CLI | the `quota` item of its footer, and the limit message on the screen | the day's percentage, with no reset time. The weakest: it needs the footer on screen with its `quota` item, in a pane wide enough for it, and goes away after 30 minutes without new output |
+| agy | the figures it gives to its status line | 5-hour and weekly of the model group in use (Gemini, or Claude and GPT). Not yet tried with a real agy |
+| opencode | the "free messages" message on the screen | only the hit, of its free tier, with about the time it ends. It concerns the model in use: another one may still answer |
 
-### Claude's status line
+A figure read off a screen is only as good as the agent's wording: after an update that changes it, the row says
+`no data`. A time that opencode gives without a date is taken as today's.
 
-Claude Code gives its limits only to a status-line command. So StallDeck starts Claude in its panes as
-`claude --settings <file>`, where the file names `stalldeck __statusline` as the status line. That command stores the
-session id and the two limits, and prints nothing.
+### The status line of Claude and agy
 
-If you have a status line of your own, in your settings or the project's, StallDeck leaves it alone. The alert log
-then says that the tap was skipped, and Claude's limits come only from its messages. `STALLDECK_CLAUDE_TAP` decides:
+Claude Code and agy give their limits to a status-line command. So StallDeck starts them in its panes with
+`--settings <file>`, where the file names `stalldeck __statusline` as the status line for that run; your own settings
+files are not changed. For Claude the command stores the session id and the two limits, and prints nothing. For agy
+it stores the two limits of the model in use and nothing else of what agy tells it (which includes your account's
+address), and asks agy to go on showing its own line with it.
+
+If you have a status line of your own (for Claude in your settings or the project's, for agy in
+`~/.gemini/antigravity-cli/settings.json`), StallDeck leaves it alone. The alert log then says that the tap was
+skipped, and the row has only what the screen says (for agy, `no data`). `STALLDECK_CLAUDE_TAP` and
+`STALLDECK_AGY_TAP` decide:
 
 | Value | Effect |
 |---|---|
@@ -217,7 +229,8 @@ then says that the tap was skipped, and Claude's limits come only from its messa
 | `always` | use it anyway, in place of your status line, in StallDeck's panes only |
 | `never` | never use it |
 
-The daemon reads the variable, so set it before the daemon starts.
+The daemon reads the variables, so set them before the daemon starts. An agy too old to know `--settings` would not
+start in a pane: set `STALLDECK_AGY_TAP=never` for it.
 
 ## What survives what
 
@@ -335,8 +348,8 @@ you that yours are ignored. A full history of 5000 lines at 200 columns takes ab
 |---|---|
 | `STALLDECK_SOCKET` | same as `--socket` |
 | `STALLDECK_THEME` | same as `--theme` |
-| `STALLDECK_CLAUDE_TAP` | `auto`, `always` or `never`, see [Limits](#limits) (daemon) |
-| `STALLDECK_LIMITS_DIR` | another folder for Claude's limit figures (daemon) |
+| `STALLDECK_CLAUDE_TAP`, `STALLDECK_AGY_TAP` | `auto`, `always` or `never`, see [Limits](#limits) (daemon) |
+| `STALLDECK_LIMITS_DIR` | another folder for the limit figures of Claude and agy (daemon) |
 | `NO_COLOR` | if set and not empty, the terminal program uses the `mono` theme |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | where those agents keep their files (daemon) |
 | `SHELL` | the program of a `shell` pane (daemon) |
@@ -354,7 +367,7 @@ that is active where you run `stalldeck` is active in the panes you open from th
 |---|---|
 | layouts | `$XDG_CONFIG_HOME/stalldeck/layouts`, else `~/.config/stalldeck/layouts` |
 | `daemon.log`, `panes.json` | `$XDG_STATE_HOME/stalldeck`, else `~/.local/state/stalldeck` |
-| socket, lock files, Claude's limit figures | `$XDG_RUNTIME_DIR/stalldeck`, else `/run/user/<uid>/stalldeck`, else `/tmp/stalldeck-<uid>` |
+| socket, lock files, limit figures of Claude and agy | `$XDG_RUNTIME_DIR/stalldeck`, else `/run/user/<uid>/stalldeck`, else `/tmp/stalldeck-<uid>` |
 
 `daemon.log` holds no pane content. `panes.json` lists the pid and command of each running program, so that the next
 daemon can find those a crash left behind. With `--socket`, the lock files are beside the socket.
@@ -397,6 +410,11 @@ opencode and agy never have figures.
 
 **Codex or Gemini waits for me and nothing turns amber.** They do not record it. See the
 [table in the README](../README.md#what-works-with-which-agent).
+
+**A row says `no data` and you expected a figure.** See the table under [Limits](#limits) for what each agent has to
+do first: Codex has to have answered a turn in the last 8 days, Gemini's footer has to show its `quota`. After an
+upgrade, the daemon that was already running is still the old one and reads less; `stalldeck kill-server` ends it,
+with its panes.
 
 **Claude's limits are missing.** They arrive after the first answer of a session, and only on accounts that have such
 limits. Look in the alert log (`Ctrl-]` `!`) for a note that the tap was skipped, which means that you have a status

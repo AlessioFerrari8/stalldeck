@@ -51,13 +51,13 @@ v2 answered "which of my agents needs me, and what has it cost". What v2 users s
   (§4.6.2). No TCP listener exists. Nothing goes over the network unless the user configures
   ntfy.
 - Usage shows real tokens and API-equivalent cost per day, project and model. Limit figures an
-  agent reports (Claude's status line, Codex's session log, a limit message on a pane's screen)
+  agent reports (Claude's and agy's status line, Codex's session log, a message or the footer on a pane's screen)
   are shown as reported, with their source and age. Figures stalldeck computes itself (the
   Claude 5-hour window and weekly cap from transcripts, budgets) are **estimates**, labelled
   `est.` wherever they appear (§6.1, §6.5.4).
 - A limits dock at the bottom of the sidebar shows, for each agent kind that has a pane open,
-  how much of its 5-hour and weekly limits is used and when they reset, from local, passive
-  sources only (§6.5).
+  what that agent says of its limits (how much is used, when it resets) or `no data`, from local,
+  passive sources only (§6.5).
 - It runs on Linux, macOS and Windows 10 1809 or later (§4.6), with the same keys and screens.
   The differences are the ones §4.6 lists; one of them is a **degraded mode** on macOS and
   Windows (cards without tokens, cost, context, session status and alerts; on Windows also
@@ -100,7 +100,7 @@ v2 answered "which of my agents needs me, and what has it cost". What v2 users s
 | Fuzzy matching | `nucleo-matcher` 0.3.1 (MPL-2.0, file-level copyleft, used unmodified) **[cargo]** | Writing a matcher: scoring is the hard part |
 | Config | `$XDG_CONFIG_HOME/stalldeck/config.toml` (`toml` 1.2 **[cargo]**), every key optional | Flags only (v2): budgets, thresholds and ntfy need persistent settings |
 | HTTP for ntfy | Run `curl` (present on the machine, `/usr/bin/curl`) with a timeout, arguments as an argv, never through a shell | `ureq` 3.6: its default `rustls` feature pulls `aws-lc-rs` **[cargo: feature list]**, a C/assembly crypto build, for one POST |
-| Where limit figures come from | What the agents themselves report, read locally: Claude's status-line JSON through a tap (`claude --settings`), Codex's session log, limit messages on a pane's screen (§6.5) | Anthropic's usage endpoint with the login stored on disk: a credential read and a network call. Transcripts alone: they hold no window and no cap, so every figure would be a guess (§6.1) |
+| Where limit figures come from | What the agents themselves report, read locally: the status-line JSON of Claude and agy through a tap (`--settings`), Codex's session log, limit messages and Gemini's footer on a pane's screen (§6.5) | Anthropic's usage endpoint with the login stored on disk: a credential read and a network call. Transcripts alone: they hold no window and no cap, so every figure would be a guess (§6.1) |
 | Platforms | Linux is the reference; macOS and Windows follow. One module, `src/platform/`, holds every `cfg(unix)`, `cfg(windows)`, `libc` and `windows-sys` use, and a test fails when one appears elsewhere | `cfg` blocks scattered through the code: each feature would add Unix-only code that the Windows port must then undo. A fork per system: three code bases |
 | stalltop | An optional dependency, declared for Unix targets only and on by default there; stalldeck's own model types (`src/model.rs`) sit between it and everything else, so the UI, the wire and the limits dock never name a stalltop type (§4.6.8) | Making stalltop itself portable: work in another project for two systems that are not supported yet. stalltop as a plain dependency: no Windows build |
 | Local IPC | `interprocess` 2.4.11 `local_socket` (0BSD OR Apache-2.0, MSRV 1.75) **[cargo]**: a Unix socket on Unix, a named pipe on Windows, behind a small transport trait of ours; the name is always a path (`GenericFilePath`) | `AF_UNIX` on Windows: `std::os::unix::net` exists only on Unix, so it would need a third-party crate, and its peer check is **unverified**. Loopback TCP: any local process could connect, and v3 has no network listener |
@@ -1079,12 +1079,12 @@ much of each account's usage limit is gone and when it comes back, without openi
 leaving the pane. The header chips and the Usage dialog (§6.4) answer "what did it cost"; the
 dock answers "how long can I keep going".
 
-The dock has one entry per agent kind (Claude, Codex, Gemini), not one per model: limits belong to an
+The dock has one entry per agent kind (Claude, Codex, Gemini, agy, opencode), not one per model: limits belong to an
 account, and Claude Code's status-line data has no per-model figure **[web]**.
 
 **Goals**
-- For every agent kind with a pane open, show how much of its 5-hour and weekly limits is used
-  and when each resets, at the bottom of the sidebar, whenever the sidebar shows.
+- For every agent kind with a pane open, show what it says of its limits: how much is used and
+  when that resets, at the bottom of the sidebar, whenever the sidebar shows.
 - Use only local, passive sources: what the agents write to their own files, what Claude Code
   hands to a status-line command, what a pane's screen shows. No network, no credential file.
 - Show an agent's own figure as reported, with its source and age; never label it an estimate.
@@ -1095,8 +1095,8 @@ account, and Claude Code's status-line data has no per-model figure **[web]**.
 - Per-model quota tables, spend limits and credits, "time to limit" prediction.
 - Showing, restyling or replacing the user's own Claude status line (§6.5.5).
 - The header chips and the Usage dialog: unchanged here; they read the same data (§6.4).
-- Gemini quota figures: they need its login and the network (Q17). Gemini shows `limit reached`
-  and a time, from the screen.
+- Gemini's quota as its server tells it: that needs its login and the network (Q17). What its own
+  footer shows is read off the screen (§6.5.15).
 - Accounts that no pane or session on this machine uses.
 
 **Anti-goals** (a failure even if it runs)
@@ -1127,13 +1127,16 @@ redraw (Q15).
 | Claude | **Screen**: the hit line `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`; the banner `You've used 96% of your 5-hour limit · resets 3:10pm (Europe/Rome) · /upgrade to keep using Claude Code` | A hit; the percentage when near the limit | hit line **[local]** (transcripts); banner: seen on screen |
 | Codex | **Session log** (`rollout-*.jsonl`): an `event_msg` with `payload.type = "token_count"` and `rate_limits.primary` / `.secondary` = `{used_percent, window_minutes, resets_at}` | Both windows with a percentage, told apart by `window_minutes` (300 = 5 h, 10080 = weekly) | shape from stalltop's test fixture **[src]**; never seen in a real log (G8). The snap package keeps its sessions in `~/snap/codex/current/sessions` **[local]** |
 | Codex | Session status (as Claude) and **Screen**: `You've hit your usage limit. … or try again at 3:45 PM.` | A hit with its time | **[src]** fixtures; never seen live |
-| Gemini | **Screen** only: the dialog `Usage limit reached for all Pro models.` and `Access resets at 3:42 PM PST.` | One fact: limit reached, until a time | strings in the installed Gemini CLI 0.73.0 bundle **[local]**; never seen on screen (G9). Nothing on disk: its quota is fetched live **[local]** |
+| agy | **Tap** (§6.5.14): the JSON agy pipes to its status-line command | `quota.<group>-…-5h` and `-weekly`, each with `remaining_fraction` and `reset_time` | field names from third-party status lines **[web]**; `--settings` in `agy --help` **[local]**; never run against a real agy (G10) |
+| opencode | **Screen** only (§6.5.16): `You've used today's free messages. They reset at 9:44 PM.` | A hit of the free tier, with its time | text in the installed opencode 2.5.0 binary **[local]**; never seen on screen (G12) |
+| Gemini | **Screen**, its footer (§6.5.15): the `quota` column, `12% used` or `limit reached` | The day's percentage, no reset time | layout in the installed Gemini CLI 0.73.0 bundle **[local]**; never seen on screen (G11) |
+| Gemini | **Screen**: the dialog `Usage limit reached for all Pro models.` and `Access resets at 3:42 PM PST.` | One fact: limit reached, until a time | strings in the installed Gemini CLI 0.73.0 bundle **[local]**; never seen on screen (G9). Nothing on disk: its quota is fetched live **[local]** |
 
 #### 6.5.4 What a figure is, and which one wins
 
 **A reading** is one figure from one source: `{window, used_pct, resets_at, source, observed_at}`.
-The window is `FiveHour`, `Weekly` or `Quota` (Gemini's dialog, which names no window). The
-source is `StatusLine` (the tap), `Rollout` (Codex's log), `Session` (stalltop's status) or
+The window is `FiveHour`, `Weekly`, `Daily` (Gemini's footer) or `Quota` (a hit whose message names
+no window). The source is `StatusLine` (a tap), `Rollout` (Codex's log), `Session` (stalltop's status) or
 `Screen` (a message on a pane). `observed_at` is when stalldeck last saw the figure; `resets_at`
 can be missing.
 
@@ -1153,7 +1156,8 @@ arrive in, run at draw time with the machine's clock. For each agent and window:
 1. Drop a reading whose `resets_at` is not after `now` (that window is over), and one with no
    `resets_at` that is more than 30 minutes old.
 2. Drop an implausible one: a `resets_at` further ahead than the window is long plus slack,
-   5 h 10 min for `FiveHour`, 7 d 1 h for `Weekly` and `Quota`. This bounds a mis-read date.
+   5 h 10 min for `FiveHour`, 1 d 1 h for `Daily`, 7 d 1 h for `Weekly` and `Quota`. This bounds a
+   mis-read date.
 3. Among the rest that are not from the screen, keep the reading with the latest `resets_at`
    (the newest window). Readings whose `resets_at` are within 2 minutes of each other are the
    same window (messages print minutes only); of those the higher `used_pct` wins (use only
@@ -1166,8 +1170,11 @@ arrive in, run at draw time with the machine's clock. For each agent and window:
 5. `used_pct` is clamped to 0–100; a NaN or infinite value is rejected when the reading is made.
 
 Nothing is remembered about a window that ended: a window with no surviving reading shows `–`,
-an agent with none at all shows `no data`. There is no "reset" state to get wrong; a limit that
-has come back simply leaves the dock.
+an agent with a pane and none at all shows `no data`. There is no "reset" state to get wrong; a
+limit that has come back simply leaves the dock. A screen reading without a reset (Gemini's footer)
+is replaced by the next one found, whose `observed_at` is new, and so lasts 30 minutes past the last
+time the pane's output changed with the footer on it. agy's tap has one file for all panes, because
+its quota is the account's and its figures can go down: there the newest word wins, not the higher.
 
 #### 6.5.5 The Claude tap (B)
 
@@ -1253,22 +1260,25 @@ stalldeck reads the percentages itself, with stalltop's public pieces and no cha
 `providers::Roots::resolve` for the Codex home (with `--home H` that is `H/.codex` and
 `CODEX_HOME` is ignored, so tests with `--home /nonexistent` see nothing), one extra root,
 `<home>/snap/codex/current` (the home of Codex's snap package **[local]**), `providers::local_day`
-and `providers::codex::day_dir` for today's and yesterday's `rollout-*.jsonl`, and
+and `providers::codex::day_dir` for the `rollout-*.jsonl` of the last 8 days (a
+session is logged under the day it began, and the weekly window is 7 days long), and
 `tail::JsonlTail` to read each file incrementally (a half-written last line waits for the next
 poll).
 
 Per file the last `token_count` event with `rate_limits` counts. Each of `primary` and
 `secondary` becomes a reading by its `window_minutes` (300 → `FiveHour`, 10080 → `Weekly`; any
 other value is ignored in v1, not guessed from the name); `observed_at` is the event's
-`timestamp`, else the file's mtime. Both windows `null` (API-key login) → no reading. Codex's
+`timestamp`, else the file's mtime. Both windows `null` (API-key login) → no reading. An event whose
+`rate_limits.limit_id` is set and is not `codex` counts another limit and is ignored. Codex's
 "Heads up, you have less than 25% of your 5h limit left" notice is not parsed in v1.
 
 #### 6.5.7 Messages on the screen (A, secondary)
 
-The weakest source, and the only one for Gemini.
+The weakest source, and the only one for Gemini and opencode. Gemini's footer is §6.5.15 and
+opencode's message §6.5.16.
 
-**Where.** On the UI thread after `poll_stats`, for panes of kind Claude, Codex or Gemini (never a
-shell). A pane is scanned only if its screen changed (`Pane::rev()`, a counter the reader bumps
+**Where.** On the UI thread after `poll_stats`, for panes of kind Claude, Codex, Gemini or opencode
+(never agy or a shell). A pane is scanned only if its screen changed (`Pane::rev()`, a counter the reader bumps
 next to `dirty` and a resize bumps too, since it re-wraps and cuts rows; read without any lock)
 and at least 1 s after its last scan.
 `Pane::try_scan_text(rows)` takes the emulator's lock with `try_lock` (busy lock or exited pane:
@@ -1298,7 +1308,7 @@ the UI; the scan must not add to it.)
   `Usage limit reached for …` with `Access resets at <time>.`. Both are `Quota` readings: neither message says
   which window ended (and Gemini has no 5-hour or weekly window), so each is shown as a hit on the agent, not
   on a row (§6.5.9). A time without a zone is the machine's local time, a time without a date means its next
-  occurrence, and Gemini's zone abbreviation is ignored.
+  occurrence (opencode's is the exception, §6.5.16), and Gemini's zone abbreviation is ignored.
 - A message without a reset time is ignored (the card already says `limited`), and so is a reset
   time in the past.
 - A hit is a reading of 100 %. A later scan that finds the same reading keeps its first
@@ -1317,13 +1327,16 @@ No new crate: matching is plain string search, as in stalltop.
   the UI thread (§6.5.7) and its readings live on the `Deck`; `merge` runs at draw time.
 - **With the daemon.** The collector and the scan move into the daemon's hub, which owns the stats
   thread and the emulators. It sends the merged `Limits(LimitsView)` (latest-wins like `Stats`,
-  in the first message set, so no protocol bump); a client only draws. The tap files and the
-  launch change stay as they are.
+  in the first message set); a client only draws. The tap files and the launch change stay as they
+  are. Protocol 2.2 added agy, opencode and the daily window. A peer of 2.1 is sent the message
+  without them, since postcard cannot skip a variant it does not know; a client that cannot decode a
+  `Limits` message shows nothing from it and keeps its connection.
 
 #### 6.5.9 What it looks like
 
 At the bottom of the sidebar (32 columns, 30 inside), one entry per agent kind that has a pane
-open, in the order Claude, Codex, Gemini. The dock uses all 30 inner columns, the first of them
+open, in the order of their panes' kinds (Claude, Codex, Gemini, agy, opencode), with `no data` where
+nothing is known. The dock uses all 30 inner columns, the first of them
 a blank margin as below; no line it builds is wider than 30 (the cards use 28 because of
 their own padding):
 
@@ -1436,6 +1449,11 @@ them (§12). This is what to look at by hand.
   (`window_minutes` 300 and 10080, `resets_at` in seconds), and the snap directory is read.
 - **G9** Gemini: on a real quota stop, the dialog's words, the time and its zone are as the
   bundle says.
+- **G10** agy: a pane starts with `--settings`, its own status line still shows, `<limits
+  dir>/agy/quota.json` appears after an answer and its figures match `/usage`.
+- **G11** Gemini: with a pane wide enough for the footer's `quota` item, the row shows the same
+  figure.
+- **G12** opencode: at the free limit, the row says so, with the time on the screen.
 
 #### 6.5.12 Details left open
 
@@ -1463,6 +1481,47 @@ min) and expiry (30 min) constants.
 9. No `refreshInterval`, no `STALLDECK_PANE`.
 10. Stale after 5 minutes; a reading without a reset expires after 30; tap files are swept after
     24 hours.
+
+#### 6.5.14 The agy tap
+
+`agy` panes are started as `agy --settings <limits dir>/agy-settings.json …`, by the same rules as
+Claude's (§6.5.5): a `--settings` (or `-settings`) of the user's wins; a `statusLine` in
+`~/.gemini/antigravity-cli/settings.json` (under `--home` when given) leaves the pane untapped with one
+alert; `STALLDECK_AGY_TAP` is `auto`, `always` or `never`; the limits directory must be private. The
+file is `{"statusLine":{"type":"command","command":"'<exe>' __statusline --agy '<dir>'",
+"stack_with_default":true}}`: the last key keeps agy's own line on screen, and the command prints
+nothing.
+
+The command takes `quota` and `model` from the payload and nothing else (it also names the account's
+address, the conversation and paths). Buckets are named after the model group that counts them: `3p`
+for Claude and GPT, `gemini` for Gemini. Only the group of the model in use is taken, the most used
+bucket of each window; a disabled bucket, one without `remaining_fraction` in 0 to 1 or with an
+unreadable `reset_time` gives no figure. A payload with no quota leaves the file as it was; one whose
+model is of neither group empties it. `<limits dir>/agy/quota.json` holds
+`{"v":1,"observed_at":…,"five_hour":…,"weekly":…}` and is replaced atomically, mode 0600.
+
+#### 6.5.15 Gemini's footer
+
+The footer is columns, each a header over a value, at least two blanks apart; `quota` is among the
+default items and says `N% used` or `limit reached` of the daily quota. It is read from the last two
+rows of the pane's text: the header row must have `quota` and also `/model` or `workspace
+(/directory)`; the value must begin in the screen column where `quota` begins, or, when `quota` is the
+last column (which Gemini aligns right), be the last value and end where the header ends. The column
+decides because `context` beside it is worded alike. The last two rows only, so that a table in an
+answer, further up, is never read; anything Gemini draws under the footer hides it until it is gone.
+The reading is `Daily`, has no reset time (the footer shows none) and does not take part in the
+"seen before" rule below.
+
+#### 6.5.16 opencode's message
+
+At the free tier's limit opencode 2.5.0 draws in the session `You've used today's free messages.
+They reset at <time>.` and under it `Upgrade to OpenCode Go → …`. All three parts are required, the
+first with only blanks before it on its row (the user's own words are drawn behind a border). The
+time is what the machine's locale writes, `9:44 PM` or `21:44`, alone when it is the same day and
+with ` · <date>` otherwise; a date is read as D/M/Y, M/D/Y or Y-M-D, whichever lands within the next
+week. A time without a date that has passed is over, not tomorrow's: it is remembered with the other
+readings already seen, so that the same words the next day are not taken for a new hit. The reading
+is `Quota` at 100 %. The free limit is per model, which the dock does not tell.
 
 ## 7. Git per pane, worktrees
 
@@ -1723,7 +1782,7 @@ checks what.
 | Q13 | Keep `vt100` behind a flag during the transition? | No; one emulator, merged after the manual checklist |
 | Q15 | When the user has their own Claude `statusLine`, skip the tap or chain it (run the user's command too and show its output)? | Skip and say so once (§6.5.5) |
 | Q16 | Dock or cards when the sidebar is short? | Cards first; the dock takes what is left, in three steps (§6.5.9) |
-| Q17 | Show Gemini's quota figures (needs its login and the network, option C of §6.5.2)? | No: Gemini shows only `limit reached` with a time, from the screen; no figure |
+| Q17 | Show Gemini's quota figures (needs its login and the network, option C of §6.5.2)? | No login and no network: only what Gemini's own footer and dialog put on the screen (§6.5.15) |
 | Q18 | How do macOS and Windows get stalltop's process data (§4.6.8)? | They do not: stalltop is optional and Unix-only, and both systems run in the degraded mode |
 | Q21 | macOS config and state directories: XDG style (`~/.config/stalldeck`) or `~/Library/Application Support/stalldeck`? | XDG style: one documented path for Linux and macOS, and the layouts the user keeps by hand are in a dotfile-friendly place |
 | Q22 | Windows default shell for a plain pane? | `pwsh.exe` if on `PATH`, else `powershell.exe`, else `%COMSPEC%`; `--shell` or the config overrides |
