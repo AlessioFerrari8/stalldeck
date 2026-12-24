@@ -129,6 +129,9 @@ pub fn pane_status<'a>(
     match (reported.filter(|_| !exited), session) {
         // A program that says it is idle does not know to say that it has hit a limit.
         (Some(Status::Idle), Some(limit @ Status::RateLimited { .. })) => return Some(limit),
+        // Nor does its word of working say that anything still comes of it: a report is made once, and one that
+        // hangs never takes it back. Its files say since when nothing was written.
+        (Some(Status::Working { .. }), Some(session @ Status::Working { .. })) => return Some(session),
         (Some(reported), _) => return Some(reported),
         (None, _) => {}
     }
@@ -506,5 +509,18 @@ mod tests {
         assert_eq!(pane_status(Some(&idle), Some(&limit), None, false), Some(&limit));
         assert_eq!(pane_status(Some(&asks), None, None, false), Some(&asks));
         assert_eq!(pane_status(Some(&asks), None, None, true), None, "its program is gone");
+    }
+
+    #[test]
+    fn a_report_of_working_does_not_hide_that_the_session_has_gone_quiet() {
+        let working = Status::Working { quiet_secs: 0 };
+        let quiet = Status::Working {
+            quiet_secs: QUIET_AFTER_SECS,
+        };
+        assert_eq!(pane_status(Some(&working), Some(&quiet), None, false), Some(&quiet));
+        assert_eq!(
+            pane_status(Some(&working), Some(&Status::Idle), None, false),
+            Some(&working)
+        );
     }
 }

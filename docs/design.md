@@ -242,9 +242,10 @@ pane: whoever is blocked, else whoever works, else the root record. The protocol
 breaks one is dropped whole. A new prompt (`OSC 133 ; A`) and the end of the program drop what was under way, a
 full reset drops all.
 
-A reported state beats every other source: the files of the session and the output. One exception: a session that
-is idle by its program's word but has hit a limit by its files stays limited, which the protocol has no state for.
-While a pane reports, no "needs you" is raised from its session's files, and its bell is only a bell.
+A reported state beats every other source: the files of the session and the output. Two exceptions: a session that
+is idle by its program's word but has hit a limit by its files stays limited, which the protocol has no state for;
+and one that is working by both keeps what the files say of how long nothing was written, since a report has no
+heartbeat and a hung agent would stay "working" for good. While a pane reports, no "needs you" is raised from its session's files, and its bell is only a bell.
 
 **Notifications** (`src/notices.rs`): `OSC 9` (not ConEmu's numbered commands, progress among them), `OSC 777 ;
 notify` and kitty's `OSC 99`, whose pieces are put together. The question `OSC 99 ; p=?` is **not** answered:
