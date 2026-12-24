@@ -17,6 +17,7 @@ use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
 use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
 use stalldeck::hub::clean_name;
+use stalldeck::keys;
 use stalldeck::layout;
 use stalldeck::limits::tap::Tapped;
 use stalldeck::platform::{self, Tty, TtyWatch};
@@ -444,6 +445,9 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     platform::register_shutdown(&stop).context("cannot listen for signals")?;
     // ratatui::try_init installs a panic hook that restores the terminal.
     let mut terminal = ratatui::try_init().context("cannot open the terminal")?;
+    // What a terminal without the protocol sends for some chords is read as another key (see
+    // [`keys::from_legacy_terminal`]). One that does not answer is taken to be such.
+    let legacy = !matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true));
     let _ = execute!(
         std::io::stdout(),
         EnableMouseCapture,
@@ -470,7 +474,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         restore_screen(info);
     }));
     let tty = TtyWatch::open();
-    let result = run(&mut terminal, &mut deck, &mut link, &way, &stop, tty.as_ref());
+    let result = run(&mut terminal, &mut deck, &mut link, &way, &stop, tty.as_ref(), legacy);
     restore_modes();
     // Not `ratatui::restore`, whose `eprintln!` would panic on a terminal that is gone.
     if let Err(e) = ratatui::try_restore() {
@@ -545,7 +549,8 @@ fn restore_modes() {
 }
 
 /// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
-/// ends the loop like `d` does; without it the deck relies on `SIGHUP` alone.
+/// ends the loop like `d` does; without it the deck relies on `SIGHUP` alone. `legacy` is whether the
+/// terminal lacks the kitty keyboard protocol.
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     deck: &mut Deck,
@@ -553,6 +558,7 @@ fn run(
     way: &Way,
     stop: &AtomicBool,
     tty: Option<&TtyWatch>,
+    legacy: bool,
 ) -> Result<()> {
     let gone = || is_gone(tty);
     // When what was drawn is out of date though nothing came: its times are, or an alert has been shown enough.
@@ -635,7 +641,9 @@ fn run(
         // Drain what is waiting so a burst of keys or paste draws once.
         loop {
             let action = match crossterm::event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => deck.on_key(k),
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    deck.on_key(if legacy { keys::from_legacy_terminal(k) } else { k })
+                }
                 Event::Mouse(m) => on_mouse(terminal.size()?.into(), deck, m),
                 Event::Paste(text) => {
                     deck.on_paste(&text);

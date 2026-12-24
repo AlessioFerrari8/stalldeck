@@ -244,7 +244,11 @@ impl Scene {
 
     /// Runs `cmd` on a terminal of its own, and returns when it has drawn its first frame.
     pub fn on_a_terminal(&self, cmd: CommandBuilder) -> OnTerminal {
-        let deck = OnTerminal::start(cmd);
+        let mut deck = OnTerminal::start(cmd);
+        // The deck asks which keys the terminal tells apart (`CSI ? u`), and then what it is, which is all that
+        // one without the kitty protocol answers. Left without an answer it waits some seconds.
+        wait_for("the question about the keyboard", || deck.shows("\x1b[?u\x1b[c"));
+        deck.types("\x1b[?62c");
         // The last row, which a frame ends with: the focused pane may have ended by then.
         wait_for("the first frame", || deck.shows("Alt+Q") || deck.shows("Exited"));
         deck

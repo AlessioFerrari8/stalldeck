@@ -36,6 +36,22 @@ pub fn to_program(key: KeyEvent, modes: Modes, agent: bool) -> Vec<u8> {
     encode(key, modes.application_cursor)
 }
 
+/// The key that was pressed, for one read from a terminal without the kitty keyboard protocol. Such a terminal
+/// sends Ctrl+\, Ctrl+], Ctrl+^ and Ctrl+_ as the bytes 0x1c-0x1f, which crossterm calls Ctrl+4 to Ctrl+7: a
+/// program that asked for the protocol would be told of the digit.
+pub fn from_legacy_terminal(mut key: KeyEvent) -> KeyEvent {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        key.code = match key.code {
+            KeyCode::Char('4') => KeyCode::Char('\\'),
+            KeyCode::Char('5') => KeyCode::Char(']'),
+            KeyCode::Char('6') => KeyCode::Char('^'),
+            KeyCode::Char('7') => KeyCode::Char('_'),
+            code => code,
+        };
+    }
+    key
+}
+
 /// Bytes for `key`. `app_cursor` is the program's "application cursor keys" mode (DECCKM).
 pub fn encode(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -363,6 +379,20 @@ mod tests {
         assert_eq!(encode(k(KeyCode::Char('b'), KeyModifiers::ALT), false), [0x1b, b'b']);
         assert_eq!(encode(k(KeyCode::Char(']'), KeyModifiers::CONTROL), false), [0x1d]);
         assert_eq!(encode(k(KeyCode::Char('5'), KeyModifiers::CONTROL), false), [0x1d]);
+    }
+
+    #[test]
+    fn a_digit_that_stands_for_a_control_byte_is_the_key_that_was_pressed() {
+        let ctrl = KeyModifiers::CONTROL;
+        for (read, pressed) in [('4', '\\'), ('5', ']'), ('6', '^'), ('7', '_')] {
+            for modifiers in [ctrl, ctrl | KeyModifiers::ALT] {
+                let key = from_legacy_terminal(k(KeyCode::Char(read), modifiers));
+                assert_eq!(key, k(KeyCode::Char(pressed), modifiers));
+            }
+        }
+        for key in [k(KeyCode::Char('4'), KeyModifiers::NONE), k(KeyCode::Char('3'), ctrl)] {
+            assert_eq!(from_legacy_terminal(key), key);
+        }
     }
 
     #[test]

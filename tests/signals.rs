@@ -133,6 +133,19 @@ fn shift_enter_of_a_terminal_that_tells_it_is_a_new_line_in_the_pane() {
     wait_for("the help", || deck.shows("One chord"));
 }
 
+/// A terminal without that protocol sends Ctrl+\\, Ctrl+^ and Ctrl+_ as the bytes 0x1c, 0x1e and 0x1f, which
+/// crossterm calls Ctrl+4, 6 and 7. A program that asked the deck for the protocol is told the keys that were
+/// pressed, not those digits.
+#[test]
+fn the_control_bytes_of_a_terminal_without_the_protocol_keep_their_keys() {
+    let scene = Scene::new("sig-legacy");
+    let mut deck = deck_with_a_shell(&scene, "ask");
+    deck.types("printf '\\033[>1u'; stty raw -echo; echo go$((6*7)); head -c 21 | cat -v; stty sane\r");
+    wait_for("the program to read", || deck.shows("go42"));
+    deck.types("\x1c\x1e\x1f");
+    wait_for("the three keys", || deck.on_screen("^[[92;5u^[[94;5u^[[95;5u"));
+}
+
 /// Where `text` starts on the screen, as the terminal numbers columns and rows: from 1.
 fn place_of(deck: &OnTerminal, text: &str) -> (usize, usize) {
     let rows = deck.screen();
