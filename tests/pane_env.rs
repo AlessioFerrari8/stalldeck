@@ -128,7 +128,8 @@ fn an_agent_that_goes_quiet_is_told_as_idle() {
     let scene = Scene::new("e-quiet");
     let bin = scene.path("client-bin");
     std::fs::create_dir(&bin).unwrap();
-    write_program(&bin.join("opencode"), "echo hello; exec /bin/sleep 30\n");
+    // It waits before it prints: news of the pane that came before the answer to `open` would be read past.
+    write_program(&bin.join("opencode"), "/bin/sleep 1; echo hello; exec /bin/sleep 30\n");
     // No poll for a minute, or it would wake the daemon by itself.
     let mut cmd = scene.daemon(&["--interval", "60000"]);
     cmd.env("PATH", &bin);
