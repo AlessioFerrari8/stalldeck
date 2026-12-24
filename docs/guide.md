@@ -196,6 +196,9 @@ shows when that resets:
  opencode  limit · 2h07m
 ```
 
+A figure more than 5 minutes old is dimmed and says its age (`wk 40% · 6d ago`), in place of the other window
+or the reset time where there is no room for both.
+
 These are the agents' own figures, read on your machine: StallDeck asks no server and reads no login. `no data`
 means that the agent has said nothing that StallDeck can read, not that nothing is used.
 

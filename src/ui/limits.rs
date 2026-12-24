@@ -98,6 +98,9 @@ impl Ctx<'_> {
         } else {
             self.window(label, &most)
         };
+        // An old percentage says its age before anything else, or it would read like a fresh one. A hit
+        // holds until it ends, whenever it was read.
+        let age = (!label.is_empty() && most.stale(self.now)).then(|| age_label(most.observed_at, self.now));
         let mut lines = Vec::new();
         if let (Some(five_hour), Some(weekly)) = (agent.five_hour, agent.weekly)
             && Self::pct(&most) < NEARLY
@@ -105,13 +108,18 @@ impl Ctx<'_> {
             let mut both = self.window("5h", &five_hour);
             both.push(Span::styled(" · ", Style::new().fg(self.theme.faint)));
             both.extend(self.window("wk", &weekly));
-            if most.stale(self.now) {
-                lines.push(with(
-                    both.clone(),
-                    format!(" · {}", age_label(most.observed_at, self.now)),
-                ));
+            lines.push(match &age {
+                Some(age) => with(both, format!(" · {age}")),
+                None => both,
+            });
+        }
+        if let Some(age) = &age {
+            if let Some(at) = most.resets_at {
+                let at = reset_label(at, self.now, self.zone);
+                lines.push(with(short.clone(), format!(" · {age} · resets {at}")));
             }
-            lines.push(both);
+            lines.push(with(short.clone(), format!(" · {age}")));
+            lines.push(with(short.clone(), format!(" {age}")));
         }
         if let Some(at) = most.resets_at {
             let at = reset_label(at, self.now, self.zone);
@@ -311,6 +319,41 @@ mod tests {
         let line = &lines(vec![old], 2, 29, &ember())[0];
         let figure = line.spans.iter().find(|s| s.content == "62%").unwrap();
         assert!(figure.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    /// `agent` as it was `ago`.
+    fn seen(mut agent: AgentLimits, ago: TimeDelta) -> AgentLimits {
+        let windows = [&mut agent.five_hour, &mut agent.weekly, &mut agent.quota];
+        for shown in windows.into_iter().flatten() {
+            shown.observed_at = now() - ago;
+        }
+        agent
+    }
+
+    #[test]
+    fn an_old_figure_says_its_age_before_anything_else() {
+        let week_old = || {
+            let codex = agent(LimitAgent::Codex, None, shown(40.0, TOMORROW), None);
+            seen(codex, TimeDelta::days(6))
+        };
+        assert_eq!(texts(vec![week_old()], 2, 29), ["codex  wk 40% · 6d ago"]);
+        assert_eq!(
+            texts(vec![week_old()], 2, 200),
+            ["codex  wk 40% · 6d ago · resets Wed 09:00"]
+        );
+        // Beside the longest name on a narrow screen, the dot makes way.
+        let beside = vec![week_old(), unknown(LimitAgent::Opencode)];
+        assert_eq!(texts(beside, 2, 23)[0], "codex     wk 40% 6d ago");
+        // It is worth more than the other window, and than when this one ends.
+        let both = seen(claude(62.0, 41.0), TimeDelta::hours(4));
+        assert_eq!(texts(vec![both], 2, 29), ["claude  5h 62% · 4h ago"]);
+        let nearly = seen(claude(90.0, 41.0), TimeDelta::hours(4));
+        assert_eq!(texts(vec![nearly], 2, 29), ["claude  5h 90% · 4h ago"]);
+        // A hit holds until it ends, however long ago it was read.
+        let mut hit = claude(12.0, 3.0);
+        hit.quota = shown(100.0, TimeDelta::minutes(127));
+        let hit = seen(hit, TimeDelta::hours(4));
+        assert_eq!(texts(vec![hit], 2, 29), ["claude  at its limit · 2h07m"]);
     }
 
     #[test]

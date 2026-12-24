@@ -1147,9 +1147,10 @@ agent's own figure: shown without `est.`, with its source and age. A reported re
 the estimate for the same window, and a reported weekly `resets_at` anchors the `week` estimate.
 The dock never shows an estimate (with no reading it says `no data`); estimates appear only in
 the header chip and the Usage dialog (§6.4), for a window with no surviving reading. A reading
-older than 5 minutes is marked stale (the full dock says how old, e.g. `14m ago`; the compact
-forms dim the figure): Claude hands over its numbers only when it redraws its status line, so an
-idle pane's figure ages.
+older than 5 minutes is marked stale (its figure is dimmed, and its age, e.g. `14m ago`, takes the
+place of the second window and of the reset time where there is no room for all; a hit, which holds
+until it ends, keeps the reset time; the one line for all agents only dims): Claude hands over its
+numbers only when it redraws its status line, so an idle pane's figure ages.
 
 **Merging is a pure function** `merge(readings, now)`, independent of the order the readings
 arrive in, run at draw time with the machine's clock. For each agent and window:
