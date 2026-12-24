@@ -312,7 +312,7 @@ impl Shared {
     }
 
     fn save_layout(&self, client: &Client, name: &str) -> Result<ReplyBody> {
-        ensure!(!layout::is_last(name), layout::LAST_IS_KEPT);
+        ensure!(!layout::is_kept(name), layout::KEPT_BY_DAEMON);
         let dir = self.layouts_dir(name)?;
         let layout = self.with_hub(|hub, audience| hub.snapshot(audience.view_of(client.id).into()));
         let file = layout::save(&dir, name, &layout)?;
@@ -354,6 +354,7 @@ impl Shared {
         };
         // The saved focus, or the nearest pane before it that did open.
         let mut focus = None;
+        let mut skipped = false;
         for (at, saved) in layout.panes.iter().enumerate() {
             if self.is_ending() {
                 // Half a deck: `last` stays as it was, also for what is saved at the end.
@@ -364,6 +365,7 @@ impl Shared {
                 Ok(id) if at <= layout.focus || focus.is_none() => focus = Some(id),
                 Ok(_) => {}
                 Err(e) => {
+                    skipped = true;
                     let pane = Kind::parse(&saved.kind).map_or(format!("pane {}", at + 1), |k| k.label().into());
                     let (title, body) = (format!("layout {name}"), format!("{pane} skipped: {e:#}"));
                     self.with_hub(|hub, _| hub.alert(None, LogLevel::Warn, title, body));
@@ -379,6 +381,8 @@ impl Shared {
             // The end may have begun while the last pane was started, and then that one did not go in.
             if self.is_ending() {
                 std::mem::forget(hold);
+            } else if skipped {
+                hub.keep_last_until_changed(hold);
             } else {
                 drop(hold);
                 hub.save_again();

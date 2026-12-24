@@ -123,7 +123,7 @@ impl Way {
             // The log has room for little more than the command.
             deck.note(
                 "the daemon died",
-                "leave and run stalldeck --last --resume to have its panes back; a new pane here replaces what that opens",
+                "r reopens its panes · after a new one: stalldeck -l previous --resume",
             );
         }
         let said = self.unheeded(deck, started);

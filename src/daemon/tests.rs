@@ -1806,6 +1806,34 @@ fn a_loaded_layout_is_kept_as_last() {
     assert_eq!(layout::load(dir.path(), "last").unwrap().panes.len(), 2);
 }
 
+/// A pane that a load could not open is not gone from `last` for that: an agent that is missing from `PATH`, or
+/// a disk that is not mounted, is there again the next time. Only a pane that somebody opens or closes after it
+/// makes the deck what `last` is, and then the whole is in `previous`.
+#[test]
+fn a_load_that_skipped_a_pane_leaves_last_as_it_was() {
+    for opens_one in [false, true] {
+        let dir = TempDir::new("load-skipped");
+        save(&dir, "last", &[&temp(), "/definitely/not/here"], 0);
+        let whole = layout::load(dir.path(), "last").unwrap();
+        let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+        let mut client = TestClient::attach(&daemon);
+        client.ask(load("last")).unwrap();
+        daemon.daemon.shared.files.wait(SOON);
+        assert_eq!(layout::load(dir.path(), "last").unwrap(), whole, "after the load");
+        if opens_one {
+            client.ask(new_pane(WireKind::Shell, vec![])).unwrap();
+            wait_until("the deck to be kept", || {
+                layout::load(dir.path(), "previous").is_ok_and(|previous| previous == whole)
+            });
+            daemon.daemon.shared.files.wait(SOON);
+            assert_eq!(layout::load(dir.path(), "last").unwrap().panes.len(), 2);
+        } else {
+            daemon.daemon.shutdown();
+            assert_eq!(layout::load(dir.path(), "last").unwrap(), whole, "after the end");
+        }
+    }
+}
+
 /// After an orderly end `panes.json` lists what still runs, and the next daemon has nothing to tell of.
 #[test]
 fn the_end_takes_the_ended_programs_off_the_list() {

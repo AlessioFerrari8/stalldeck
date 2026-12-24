@@ -3,7 +3,7 @@
 //! then, and the next daemon can say so.
 
 use crate::hub::plain;
-use crate::layout::{self, LAST, Layout};
+use crate::layout::{self, LAST, Layout, PREVIOUS};
 use crate::platform;
 use crate::wake::lock;
 use anyhow::{Context, Result};
@@ -146,6 +146,8 @@ struct Turn {
     /// The numbers of the newest that were put.
     last: u64,
     programs: u64,
+    /// Whether what another daemon left as `last` has been seen to.
+    kept_previous: bool,
     /// What is still to be written.
     next_last: Option<Layout>,
     next_programs: Option<Vec<Known>>,
@@ -190,8 +192,12 @@ impl Files {
                 self.written.notify_all();
                 return result;
             }
+            let first = last.is_some() && !std::mem::replace(&mut turn.kept_previous, true);
             drop(turn);
             if let (Some(dir), Some(last)) = (&self.layouts, last) {
+                if first {
+                    result = result.and(keep_previous(dir));
+                }
                 result = result.and(layout::save(dir, LAST, &last).map(drop));
             }
             if let (Some(dir), Some(programs)) = (&self.state, programs) {
@@ -205,6 +211,15 @@ impl Files {
         let turn = lock(&self.turn);
         let waited = self.written.wait_timeout_while(turn, limit, |turn| turn.writing);
         drop(waited.unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Keeps the deck that `last` holds as `previous`, before this daemon writes its own over it: after a reboot or
+/// `kill-server` it is the one way back to those sessions. A file that is no deck keeps nothing.
+fn keep_previous(dir: &Path) -> Result<()> {
+    match layout::load(dir, LAST) {
+        Ok(old) if !old.panes.is_empty() => layout::save(dir, PREVIOUS, &old).map(drop),
+        _ => Ok(()),
     }
 }
 
@@ -310,6 +325,28 @@ mod tests {
         assert!(!files.put(kept(4, Some(deck("/four")), &[4])));
         files.write().unwrap();
         assert_eq!((last(&dir), leftover_pids(&dir)), (deck("/four"), vec![5]));
+    }
+
+    #[test]
+    fn a_new_daemon_keeps_the_old_last_as_previous() {
+        let dir = TempDir::new("kept-previous");
+        let layouts = dir.path().join("layouts");
+        let previous = || load(&layouts, PREVIOUS);
+        layout::save(&layouts, LAST, &deck("/before")).unwrap();
+        let daemon = files(&dir);
+        assert!(daemon.put(kept(1, Some(deck("/one")), &[1])));
+        daemon.write().unwrap();
+        assert_eq!((previous().unwrap(), last(&dir)), (deck("/before"), deck("/one")));
+        assert!(daemon.put(kept(2, Some(deck("/two")), &[2])));
+        daemon.write().unwrap();
+        assert_eq!(previous().unwrap(), deck("/before"), "only what another daemon left");
+
+        // A `last` that cannot be read takes the place of no deck.
+        std::fs::write(layouts.join("last.json"), "half a fi").unwrap();
+        let next = files(&dir);
+        assert!(next.put(kept(1, Some(deck("/three")), &[3])));
+        next.write().unwrap();
+        assert_eq!((previous().unwrap(), last(&dir)), (deck("/before"), deck("/three")));
     }
 
     #[test]

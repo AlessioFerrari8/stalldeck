@@ -269,6 +269,8 @@ pub struct Deck {
     pub cut_off: bool,
     /// Whether the daemon has said which panes there are.
     listed: bool,
+    /// As `offer_last` found it.
+    last_panes: usize,
     /// What the daemon was last told of the view.
     reported: Option<Shown>,
     outgoing: Vec<ClientMsg>,
@@ -309,6 +311,7 @@ impl Deck {
             lost: None,
             cut_off: false,
             listed: false,
+            last_panes: 0,
             reported: None,
             outgoing: Vec::new(),
             asked: HashMap::new(),
@@ -525,11 +528,16 @@ impl Deck {
     /// Takes one thing that came from the daemon.
     pub fn take(&mut self, incoming: Incoming) {
         let lists = matches!(incoming, Incoming::Msg(DaemonMsg::Panes(_)));
+        // Where `last` is comes with the one, and that no pane is left with the other.
+        let empties = lists || matches!(incoming, Incoming::Msg(DaemonMsg::Attached { .. }));
         let focused = self.focused();
         let effect = self.remote.take(incoming);
         if lists {
             self.listed = true;
             self.follow(focused);
+        }
+        if empties {
+            self.offer_last();
         }
         match effect {
             None => {}
@@ -549,6 +557,27 @@ impl Deck {
                 self.cut_off = !matches!(end, End::Bye(_));
                 self.lose(&end.to_string());
             }
+        }
+    }
+
+    /// Looks up, for an empty deck, how many panes `last` has, which `r` then opens again. It is read when the
+    /// deck becomes empty, not at each frame that shows the offer.
+    pub(crate) fn offer_last(&mut self) {
+        let dir = self
+            .remote
+            .layouts_dir
+            .as_ref()
+            .filter(|_| self.remote.panes.is_empty());
+        let last = dir.and_then(|dir| layout::load(dir, layout::LAST).ok());
+        self.last_panes = last.map_or(0, |last| last.panes.len());
+    }
+
+    /// How many panes of last time an empty deck has to offer.
+    pub fn last_panes(&self) -> usize {
+        if self.remote.panes.is_empty() {
+            self.last_panes
+        } else {
+            0
         }
     }
 
@@ -907,7 +936,9 @@ impl Deck {
         }
         match self.mode.clone() {
             Mode::Normal => {
-                if self.prefix.matches(&key) {
+                if key.code == KeyCode::Char('r') && key.modifiers.is_empty() && self.last_panes() > 0 {
+                    self.load_layout(layout::LAST, true);
+                } else if self.prefix.matches(&key) {
                     self.mode = Mode::Prefix;
                 } else {
                     self.send_key(key);
@@ -959,8 +990,8 @@ impl Deck {
                             self.flash("use letters, digits, . _ -");
                             return Action::None;
                         }
-                        if layout::is_last(name) {
-                            self.flash(layout::LAST_IS_KEPT);
+                        if layout::is_kept(name) {
+                            self.flash(layout::KEPT_BY_DAEMON);
                             return Action::None;
                         }
                         self.mode = Mode::Normal;
@@ -1475,6 +1506,7 @@ mod tests {
     use crate::client::{End, Opened, attach};
     use crate::frame::{Attrs, Rgbish, Row, Run};
     use crate::hub::LOG_CAP;
+    use crate::layout::{Layout, SavedPane};
     use crate::platform::testing::{self, TempDir, in_thread};
     use crate::proto::{
         FRAME_MAX, FrameMsg, HandshakeAnswer, LimitsView, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR,
@@ -2960,6 +2992,43 @@ mod tests {
     }
 
     #[test]
+    fn r_on_an_empty_deck_reopens_the_panes_of_last_time() {
+        let dir = TempDir::new("app-last");
+        let pane = SavedPane {
+            kind: "shell".into(),
+            cwd: std::env::temp_dir(),
+            name: None,
+            session: None,
+        };
+        let last = Layout {
+            version: layout::VERSION,
+            panes: vec![pane.clone(), pane],
+            focus: 0,
+            grid: false,
+            sidebar: true,
+        };
+        let mut d = deck();
+        d.remote.layouts_dir = Some(dir.path().into());
+        d.list(&[]);
+        assert_eq!(d.last_panes(), 0, "there is no `last`");
+        d.on_key(key('r'));
+        assert!(d.take_outgoing().is_empty());
+
+        layout::save(dir.path(), layout::LAST, &last).unwrap();
+        d.list(&[]);
+        assert_eq!(d.last_panes(), 2);
+        d.on_key(key('r'));
+        let asked = d.answer(Err("as the daemon sees it"));
+        assert!(matches!(asked, Request::LoadLayout { name, resume: true, .. } if name == "last"));
+
+        // With a pane open the key is its program's.
+        d.list(&[1]);
+        d.on_key(key('r'));
+        let typed = key('r').into();
+        assert_eq!(d.take_outgoing(), [ClientMsg::Key { pane: 1, key: typed }]);
+    }
+
+    #[test]
     fn w_saves_the_layout_under_a_valid_name() {
         let mut d = deck_with(&[1, 2]);
         d.remote.layouts_dir = Some("/c/layouts".into());
@@ -3004,7 +3073,7 @@ mod tests {
         d.command(KeyCode::Char('w'));
         d.on_key(enter);
         assert_eq!(d.mode, Mode::SaveLayout { input: String::new() }, "nor under no name");
-        for name in ["last", "LAST", " last "] {
+        for name in ["last", "LAST", " last ", "previous", "Previous"] {
             d.on_key(ctrl('u'));
             for c in name.chars() {
                 d.on_key(key(c));

@@ -690,22 +690,24 @@ fn leaving_after_the_daemon_died_says_how_to_have_the_panes_back() {
     the_panes_come_back(&scene);
 }
 
-/// The new daemon has none of them, and the first pane that is opened in it is all that `--last` has then.
+/// The new daemon has none of them, and `r` on its empty deck opens them again.
 #[test]
 fn a_new_daemon_after_one_that_died_says_how_to_have_the_panes_back() {
     let scene = Scene::new("sig-died-again");
     let mut deck = deck_of_a_dead_daemon(&scene);
     deck.types("r");
-    let hint = format!("leave and run {BACK} to have its panes back");
+    let hint = "r reopens its panes";
     wait_for("the hint", || deck.on_screen(&format!("the daemon died: {hint}")));
+    wait_for("the offer", || deck.on_screen("reopen the pane of last time"));
     deck.types(&format!("{PREFIX}!"));
-    wait_for("the log", || {
-        deck.on_screen(&format!("the daemon died  leave and run {BACK}"))
+    wait_for("the log", || deck.on_screen(&format!("the daemon died  {hint}")));
+    deck.types("qr");
+    wait_for("the pane", || deck.on_screen("· shell ·"));
+    let panes = scene.attach().until("the panes", |msg| match msg {
+        DaemonMsg::Panes(panes) => Some(panes.len()),
+        _ => None,
     });
-    deck.types(&format!("q{PREFIX}q"));
-    assert_eq!(deck.ends(), 0);
-    wait_for("the new daemon to go", || !scene.socket().exists());
-    the_panes_come_back(&scene);
+    assert_eq!(panes, 1);
 }
 
 /// Its panes are where they were.

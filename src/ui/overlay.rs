@@ -824,8 +824,17 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
         lines.push(line);
     }
     let hint = |k: &str, what: &str| Line::from(vec![key(k), Span::styled(format!("   {what}"), theme::muted())]);
+    lines.push(Line::raw(""));
+    let last = match deck.last_panes() {
+        0 => None,
+        1 => Some("reopen the pane of last time".to_string()),
+        n => Some(format!("reopen the {n} panes of last time")),
+    };
+    if let Some(what) = last {
+        let resumed = Line::from(Span::styled("      sessions resumed", theme::faint()));
+        lines.extend([hint("r", &what), resumed]);
+    }
     lines.extend([
-        Line::raw(""),
         hint("Alt+N", "start the first one"),
         hint("Alt+H", "every key"),
         Line::raw(""),
@@ -951,6 +960,37 @@ mod tests {
             dialog.contains("a   agy") && dialog.contains("o   opencode"),
             "{dialog}"
         );
+    }
+
+    #[test]
+    fn the_welcome_screen_offers_the_panes_of_last_time() {
+        let dir = crate::platform::testing::TempDir::new("welcome-last");
+        let pane = crate::layout::SavedPane {
+            kind: "shell".into(),
+            cwd: "/tmp".into(),
+            name: None,
+            session: None,
+        };
+        let last = crate::layout::Layout {
+            version: crate::layout::VERSION,
+            panes: vec![pane],
+            focus: 0,
+            grid: false,
+            sidebar: true,
+        };
+        let mut deck = deck();
+        let welcomed = |deck: &Deck| {
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| welcome(f, f.area(), deck)).unwrap();
+            t.backend().to_string()
+        };
+        assert!(!welcomed(&deck).contains("reopen"), "nothing to reopen");
+        crate::layout::save(dir.path(), crate::layout::LAST, &last).unwrap();
+        deck.remote.layouts_dir = Some(dir.path().into());
+        deck.offer_last();
+        let text = welcomed(&deck);
+        assert!(text.contains("reopen the pane of last time"), "{text}");
+        assert!(text.contains("sessions resumed"), "{text}");
     }
 
     #[test]

@@ -424,6 +424,8 @@ pub struct Hub {
     saves: u64,
     /// While this is alive `last` is not written: see [`Hub::hold_last`].
     last_held: Weak<()>,
+    /// The hold of a load that could not open all of its layout, until the panes are changed.
+    kept_whole: Option<Arc<()>>,
 }
 
 impl Hub {
@@ -465,6 +467,7 @@ impl Hub {
             unsaved: false,
             saves: 0,
             last_held: Weak::new(),
+            kept_whole: None,
         }
     }
 
@@ -830,6 +833,7 @@ impl Hub {
     /// For a pane that came or went. Whoever waits is woken to look at it: what a program did before
     /// its pane was in raised the wake too, for a Hub that did not have the pane yet.
     fn panes_changed(&mut self) {
+        self.kept_whole = None;
         self.publish_panes();
         self.panes_differ();
         self.wake.raise();
@@ -864,6 +868,12 @@ impl Hub {
         let hold = Arc::new(());
         self.last_held = Arc::downgrade(&hold);
         hold
+    }
+
+    /// Has `hold` last until a pane is opened or closed: for a load that left some of its layout out, which `last`
+    /// is then still the one to have whole.
+    pub fn keep_last_until_changed(&mut self, hold: Arc<()>) {
+        self.kept_whole = Some(hold);
     }
 
     /// Has the next `take_unsaved` give what there is, as after a change: for the end, when the view may have
