@@ -304,7 +304,8 @@ pub enum DaemonMsg {
         at: u32,
         of: u32,
     },
-    /// The answer to a [`MarkOp::Copy`]: the text, wrapped lines joined, and whether it was too long and is cut.
+    /// The answer to a [`MarkOp::Copy`]: the text, wrapped lines joined, and whether some of the selection is not
+    /// in it, since it was too long or its first lines have left the history.
     /// Since [`MARK_MINOR`].
     Copied {
         pane: PaneId,

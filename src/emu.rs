@@ -883,19 +883,24 @@ impl Emulator {
     }
 
     /// The text from `from` to `to`, both included: a wrapped line is one line, blanks at the end of a line
-    /// are left out, and no control character but tab and line feed is in it. Cut to [`PICK_MAX`] bytes,
-    /// which the second value tells.
+    /// are left out, and no control character but tab and line feed is in it. Cut to [`PICK_MAX`] bytes, and
+    /// without the lines at its start that have left a full history, both of which the second value tells.
+    /// Empty when nothing of the range is there any more.
     pub fn text(&self, from: Spot, to: Spot) -> (String, bool) {
+        // Every line printed drops the oldest, while a selection from there waits to be copied.
+        let oldest = self.lines().0;
+        let lost = from.line < oldest && to.line >= oldest;
+        let from = if lost { Spot { line: oldest, col: 0 } } else { from };
         let (Some(from), Some(to)) = (self.point(from), self.point(to)) else {
             return (String::new(), false);
         };
         let mut text = self.term.bounds_to_string(from, self.text_end(to));
         text.retain(|c| !c.is_control() || c == '\n' || c == '\t');
-        let cut = text.len() > PICK_MAX;
-        if cut {
+        let long = text.len() > PICK_MAX;
+        if long {
             text.truncate((0..=PICK_MAX).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0));
         }
-        (text, cut)
+        (text, lost || long)
     }
 
     /// Where the text of a range that ends at `to` ends. A wide character that did not fit at the end of a row

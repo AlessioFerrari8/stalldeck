@@ -1,6 +1,7 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
 use crate::client::{self, AHEAD, Effect, End, Incoming, Link, Remote};
+use crate::emu::PICK_MAX;
 use crate::hub::{self, LogEntry, LogLevel, View, plain};
 use crate::kept::COMMAND_MAX;
 use crate::keys;
@@ -1740,7 +1741,12 @@ impl Deck {
             1 => many(text.chars().count(), "character"),
             lines => many(lines, "line"),
         };
-        let cut = if cut { " · cut at 1 MiB" } else { "" };
+        let cut = match cut {
+            false => "",
+            // The daemon cuts at a whole character, which can be some bytes short.
+            true if text.len() > PICK_MAX - 4 => " · cut at 1 MiB",
+            true => " · the oldest lines are gone",
+        };
         self.flash(format!("copied {size}{cut}"));
         self.copied = Some(Copied { text, by_mouse });
     }
@@ -3899,6 +3905,25 @@ mod tests {
         };
         assert_eq!(d.copied.take(), Some(text));
         assert_eq!(d.current_flash(), Some("copied 2 lines"));
+    }
+
+    #[test]
+    fn a_copy_that_is_not_all_of_the_selection_says_why() {
+        let mut d = searching();
+        let long = "x".repeat(PICK_MAX);
+        for (text, said) in [
+            ("tail", "copied 4 characters · the oldest lines are gone"),
+            (long.as_str(), "copied 1048576 characters · cut at 1 MiB"),
+        ] {
+            d.command(KeyCode::Char('v'));
+            d.on_key(key('y'));
+            d.hears(DaemonMsg::Copied {
+                pane: 1,
+                text: text.into(),
+                cut: true,
+            });
+            assert_eq!(d.current_flash(), Some(said));
+        }
     }
 
     #[test]

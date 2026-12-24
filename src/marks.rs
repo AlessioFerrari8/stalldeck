@@ -749,4 +749,26 @@ mod tests {
         let at = |col| Spot { line: 0, col };
         assert_eq!(emu.text(at(0), at(9)), ("a\tb".into(), false));
     }
+
+    #[test]
+    fn what_has_left_a_full_history_is_left_out_of_a_copy_and_said() {
+        let mut emu = Emulator::new(2, 20, 3);
+        for i in 1..=10 {
+            emu.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let mut marks = live(&emu);
+        marks.cursor(&emu);
+        marks.motion(&emu, Motion::Top);
+        marks.select(&emu, false);
+        marks.motion(&emu, Motion::Bottom);
+        marks.motion(&emu, Motion::Up);
+        marks.motion(&emu, Motion::LineEnd);
+        assert_eq!(marks.copy(&emu), ("line 7\nline 8\nline 9\nline 10".into(), false));
+        emu.feed(b"one more\r\n");
+        assert_eq!(marks.copy(&emu), ("line 8\nline 9\nline 10".into(), true));
+        for i in 1..=10 {
+            emu.feed(format!("later {i}\r\n").as_bytes());
+        }
+        assert_eq!(marks.copy(&emu), (String::new(), false), "nothing of it is left");
+    }
 }

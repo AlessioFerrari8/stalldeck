@@ -30,7 +30,8 @@ pub enum Effect {
     Clipboard { pane: PaneId, text: String },
     /// Where a search in `pane` is: the match counted from the newest, of how many.
     Found { pane: PaneId, at: u32, of: u32 },
-    /// The text of what was selected in `pane`, and whether it was too long and is cut.
+    /// The text of what was selected in `pane`, and whether some of it is missing (see
+    /// [`DaemonMsg::Copied`]).
     Copied { pane: PaneId, text: String, cut: bool },
     /// The answer to a request made with [`Remote::request`], which comes once. The error is for the
     /// user to read.
