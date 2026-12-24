@@ -8,7 +8,8 @@ use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
 use crate::proto::{
-    ClientMsg, DaemonMsg, Leftover, PaneId, REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd,
+    ClientMsg, DaemonMsg, Leftover, MARK_MINOR, MarkOp, PaneId, REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR,
+    WireLeftoverEnd,
 };
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
@@ -17,6 +18,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// The longest text that can be searched for, in characters.
+const SEARCH_CHARS: usize = 200;
 
 /// How long an alert or error stays in the footer.
 const FLASH_FOR: Duration = Duration::from_secs(8);
@@ -64,6 +68,18 @@ pub enum Mode {
         ending: Ending,
     },
     Help,
+    /// Typing what to look for in the text of this pane.
+    Search {
+        pane: PaneId,
+        input: String,
+    },
+    /// At a match of `pattern` in the history of this pane. `found` is which one, counted from the newest, of
+    /// how many, both 0 with none, once the daemon has said.
+    Found {
+        pane: PaneId,
+        pattern: String,
+        found: Option<(u32, u32)>,
+    },
     /// Asking before the program of this pane, still running, is ended by closing it. `seen` once the question
     /// is on the screen: only then does `y` count.
     Close {
@@ -630,6 +646,7 @@ impl Deck {
         if lists {
             self.listed = true;
             self.follow(focused);
+            self.keep_to_marked_pane();
         }
         if empties {
             self.offer_last();
@@ -640,6 +657,13 @@ impl Deck {
             Some(Effect::Alert(entry)) => self.alerted(&entry),
             Some(Effect::Bell) => self.pending_bell |= self.bell,
             Some(Effect::Clipboard { pane, text }) => self.copy_wanted(pane, text),
+            Some(Effect::Found { pane: of_pane, at, of }) => {
+                if let Mode::Found { pane, found, .. } = &mut self.mode
+                    && *pane == of_pane
+                {
+                    *found = Some((at, of));
+                }
+            }
             Some(Effect::Reply { id, result }) => {
                 if let Some((asked, _)) = self.asked.remove(&id) {
                     self.answered(asked, result);
@@ -1056,6 +1080,10 @@ impl Deck {
                     self.on_scroll_key(KeyCode::Esc.into());
                     return self.on_chord(command);
                 }
+                Mode::Found { .. } => {
+                    self.leave_marks();
+                    return self.on_chord(command);
+                }
                 _ => {}
             }
         }
@@ -1172,6 +1200,14 @@ impl Deck {
             }
             Mode::Help | Mode::Costs | Mode::Inspect => {
                 self.mode = Mode::Normal;
+                Action::None
+            }
+            Mode::Search { pane, input } => {
+                self.on_search_key(key, pane, input);
+                Action::None
+            }
+            Mode::Found { pane, pattern, .. } => {
+                self.on_found_key(key, pane, pattern);
                 Action::None
             }
             Mode::Close { pane, seen } => {
@@ -1395,6 +1431,7 @@ impl Deck {
                     self.mode = Mode::Scroll;
                 }
             }
+            KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('K') => self.ask(Asked::Leftovers, Request::Leftovers),
             _ if is_detach(&key) => return Action::Detach,
@@ -1415,6 +1452,7 @@ impl Deck {
         let seen = here.map_or(rows, |&(_, here, _)| rows.min(here));
         let page = i32::from(seen.saturating_sub(1).max(1));
         let by = match key.code {
+            KeyCode::Char('/') => return self.open_search(),
             KeyCode::Up | KeyCode::Char('k') => 1,
             KeyCode::Down | KeyCode::Char('j') => -1,
             KeyCode::PageUp => page,
@@ -1429,6 +1467,96 @@ impl Deck {
         };
         let pane = pane.state.id;
         self.outgoing.push(ClientMsg::Scroll { pane, by });
+    }
+
+    /// Opens the search line for the focused pane. The daemon does the searching: one from before protocol
+    /// 2.4 cannot.
+    fn open_search(&mut self) {
+        let Some(pane) = self.focused() else { return };
+        if self.remote.minor < MARK_MINOR {
+            self.flash("the running daemon is too old to search · stalldeck kill-server ends it and its panes");
+            return;
+        }
+        self.mode = Mode::Search {
+            pane,
+            input: String::new(),
+        };
+    }
+
+    fn on_search_key(&mut self, key: KeyEvent, pane: PaneId, mut input: String) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return self.leave_marks(),
+            KeyCode::Enter if input.is_empty() => return self.leave_marks(),
+            KeyCode::Enter => {
+                self.find(pane, &input, true);
+                self.mode = Mode::Found {
+                    pane,
+                    pattern: input,
+                    found: None,
+                };
+                return;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if ctrl => input.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() && input.chars().count() < SEARCH_CHARS => input.push(c),
+            _ => {}
+        }
+        self.mode = Mode::Search { pane, input };
+    }
+
+    /// At a match: `n` or ↑ goes to the older one, `N` or ↓ to the newer, `/` searches anew, and `Esc`, `q` or
+    /// `Enter` goes back to the live screen. No key reaches the program.
+    fn on_found_key(&mut self, key: KeyEvent, pane: PaneId, pattern: String) {
+        match key.code {
+            KeyCode::Char('n') | KeyCode::Up => self.find(pane, &pattern, true),
+            KeyCode::Char('N') | KeyCode::Down => self.find(pane, &pattern, false),
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search {
+                    pane,
+                    input: String::new(),
+                };
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.leave_marks(),
+            _ => {}
+        }
+    }
+
+    fn find(&mut self, pane: PaneId, pattern: &str, older: bool) {
+        let op = MarkOp::Find {
+            pattern: pattern.into(),
+            older,
+        };
+        self.outgoing.push(ClientMsg::Mark { pane, op });
+    }
+
+    /// The pane whose text the mode is about: its search line, or a match in it.
+    fn marked_pane(&self) -> Option<PaneId> {
+        match self.mode {
+            Mode::Search { pane, .. } | Mode::Found { pane, .. } => Some(pane),
+            _ => None,
+        }
+    }
+
+    /// Takes the marks away and the view back to the live screen.
+    pub fn leave_marks(&mut self) {
+        if let Some(pane) = self.marked_pane() {
+            self.outgoing.push(ClientMsg::Mark {
+                pane,
+                op: MarkOp::Clear,
+            });
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// A search is about the pane on which it was opened: once another has the focus, or that one is gone, it
+    /// is over.
+    fn keep_to_marked_pane(&mut self) {
+        if self.marked_pane().is_some_and(|pane| Some(pane) != self.focused()) {
+            self.leave_marks();
+        }
     }
 
     /// Shows the alert log, whose entries count as read from then on.
@@ -1450,6 +1578,7 @@ impl Deck {
     fn point_at(&mut self, index: usize) {
         let was = self.focus;
         self.focus_index(index);
+        self.keep_to_marked_pane();
         // The question was about the pane that was focused.
         if matches!(self.mode, Mode::Close { .. }) {
             self.mode = Mode::Normal;
@@ -1535,6 +1664,10 @@ impl Deck {
             }
             Mode::SaveLayout { input } => input.extend(text.trim().chars().filter(|c| !c.is_control())),
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
+            Mode::Search { input, .. } => {
+                let room = SEARCH_CHARS.saturating_sub(input.chars().count());
+                input.extend(text.chars().filter(|c| !c.is_control()).take(room));
+            }
             Mode::Normal | Mode::Prefix => {
                 self.mode = Mode::Normal;
                 self.send_input(|pane| ClientMsg::Paste {
@@ -3302,6 +3435,112 @@ mod tests {
         d.on_paste("a\nb");
         let text = "a\nb".into();
         assert_eq!(d.take_outgoing(), [ClientMsg::Paste { pane: 1, text }]);
+    }
+
+    /// A deck with two panes whose daemon can search.
+    fn searching() -> Deck {
+        let mut d = deck_with(&[1, 2]);
+        d.remote.minor = MARK_MINOR;
+        d
+    }
+
+    fn mark(pane: PaneId, op: MarkOp) -> ClientMsg {
+        ClientMsg::Mark { pane, op }
+    }
+
+    fn find(pane: PaneId, pattern: &str, older: bool) -> ClientMsg {
+        let pattern = pattern.into();
+        mark(pane, MarkOp::Find { pattern, older })
+    }
+
+    fn typing(d: &mut Deck, text: &str) {
+        for c in text.chars() {
+            d.on_key(key(c));
+        }
+    }
+
+    #[test]
+    fn a_search_is_typed_and_stepped_through() {
+        let mut d = searching();
+        d.command(KeyCode::Char('/'));
+        typing(&mut d, "errr");
+        d.on_key(KeyCode::Backspace.into());
+        typing(&mut d, "or n");
+        assert_eq!(d.take_outgoing(), [], "nothing is asked while it is typed");
+        d.on_key(KeyCode::Enter.into());
+        assert_eq!(d.take_outgoing(), [find(1, "error n", true)]);
+        let footer = d.draw(100, 24);
+        assert!(footer.contains("Searching   error n"), "{footer}");
+        d.hears(DaemonMsg::Found { pane: 1, at: 2, of: 5 });
+        let footer = d.draw(100, 24);
+        assert!(footer.contains("Found 2/5   error n   n older"), "{footer}");
+        for (code, older) in [(KeyCode::Char('n'), true), (KeyCode::Char('N'), false)] {
+            d.on_key(code.into());
+            assert_eq!(d.take_outgoing(), [find(1, "error n", older)]);
+        }
+        d.on_key(KeyCode::Up.into());
+        d.on_key(KeyCode::Down.into());
+        assert_eq!(d.take_outgoing(), [find(1, "error n", true), find(1, "error n", false)]);
+        // Nothing reaches the program, the prefix neither.
+        d.on_key(ctrl('b'));
+        typing(&mut d, "xy");
+        assert_eq!(d.take_outgoing(), []);
+        d.on_key(key('/'));
+        typing(&mut d, "two");
+        d.on_key(KeyCode::Enter.into());
+        assert_eq!(d.take_outgoing(), [find(1, "two", true)]);
+        d.hears(DaemonMsg::Found { pane: 1, at: 0, of: 0 });
+        assert!(d.draw(100, 24).contains("No match"));
+        d.on_key(KeyCode::Esc.into());
+        assert_eq!(
+            (d.mode.clone(), d.take_outgoing()),
+            (Mode::Normal, vec![mark(1, MarkOp::Clear)])
+        );
+    }
+
+    #[test]
+    fn a_search_opens_from_scroll_mode_and_leaves_with_the_pane() {
+        let mut d = searching();
+        d.command(KeyCode::Char('['));
+        d.on_key(key('/'));
+        let open = Mode::Search {
+            pane: 1,
+            input: String::new(),
+        };
+        assert_eq!(d.mode, open);
+        // An empty search is none, and a paste is typed into the line.
+        d.on_key(KeyCode::Enter.into());
+        assert_eq!(
+            (d.mode.clone(), d.take_outgoing()),
+            (Mode::Normal, vec![mark(1, MarkOp::Clear)])
+        );
+        d.command(KeyCode::Char('/'));
+        d.on_paste("a\r\nb");
+        d.on_key(KeyCode::Enter.into());
+        assert_eq!(d.take_outgoing(), [find(1, "ab", true)]);
+        // A chord leaves the search and does its work.
+        d.on_key(alt(KeyCode::Down));
+        assert_eq!((d.mode.clone(), d.focus), (Mode::Normal, 1));
+        assert_eq!(d.take_outgoing(), [mark(1, MarkOp::Clear)]);
+        // So does a click on the other pane, and the pane going.
+        d.command(KeyCode::Char('/'));
+        d.click(0);
+        assert_eq!(
+            (d.mode.clone(), d.take_outgoing()),
+            (Mode::Normal, vec![mark(2, MarkOp::Clear)])
+        );
+        d.command(KeyCode::Char('/'));
+        d.list(&[2]);
+        assert_eq!(d.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn an_older_daemon_is_not_asked_to_search() {
+        let mut d = deck_with(&[1]);
+        d.remote.minor = MARK_MINOR - 1;
+        d.command(KeyCode::Char('/'));
+        assert_eq!((d.mode.clone(), d.take_outgoing()), (Mode::Normal, vec![]));
+        assert!(d.current_flash().is_some_and(|said| said.contains("too old to search")));
     }
 
     #[test]

@@ -585,6 +585,7 @@ Client → daemon (after the handshake):
 | `Req { id: u32, req: Request }` | commands: new pane, close, restart, resume, rename, save layout, load layout, the leftovers of a daemon that died (list them, end some of them), search, git, worktree, workspace, usage, palette items, kill-server… A new pane carries its `name`, the `args` of its program, the client's `env` (§4.3) and its first `size` |
 | `Detach` | polite goodbye |
 | `Looking(bool)` | since 2.3: the client's window has or has lost the focus (§3.4) |
+| `Mark { pane, op }` | since 2.4: what this client does with its marks in a pane, a search so far (§8.2) |
 
 Daemon → client:
 
@@ -602,6 +603,7 @@ Daemon → client:
 | `Reply { id, result: Result<ReplyBody, String> }` | answer to a `Req` |
 | `Bye { reason }` | daemon going away |
 | `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does or has finished unseen (§3.4), the whole list; a reported state also stands in the linked session of `Stats`, which is all that an older client sees of it |
+| `Found { pane, at, of }` | since 2.4: which match a search is at, counted from the newest, of how many (§8.2) |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds
@@ -1655,14 +1657,18 @@ is `Quota` at 100 %. The free limit is per model, which the dock does not tell.
 
 ### 8.2 Search
 
-- `Ctrl-] /` opens a search line; Enter sends `Req::Search { pattern, regex: bool, panes: All }`.
-  The daemon runs `RegexSearch` pane by pane, holding each pane's emulator lock for at most
-  ~1 000 lines at a time (`search_next` takes a `max_lines` bound **[src]**) so readers are not
-  starved, up to 500 hits, and returns `(pane, line, column, snippet)`.
-- Results dialog: newest first per pane, `↑↓` to move, Enter focuses the pane and asks the daemon to
-  move this client's view (§4.4) so the hit is on screen, highlighted; `n`/`N` step through hits in
-  that pane.
-- Plain text is escaped into a regex; an invalid regex is shown as the error under the line.
+Built for the focused pane (2.4). Search over all panes, with a dialog of hits, is not.
+
+- `Ctrl-] /`, or `/` in scroll mode, opens a search line in the footer; `Enter` sends
+  `Mark { pane, op: Find { pattern, older } }` and the answer is `Found { pane, at, of }`. `n` or `↑` asks for the
+  older match and `N` or `↓` for the newer one, round at the ends; `/` searches anew; `Esc`, `q` or `Enter` sends
+  `Clear` and the view goes back to the live screen. A new pattern starts from the bottom of what the view shows.
+- The daemon runs `RegexSearch` over the history and the screen with every special character escaped, so the text
+  is looked for as typed, also across a wrapped line; case counts once a capital is typed. At most 10,000 matches,
+  the newest, and 1 KiB of pattern. The emulator is held for one whole search (5,000 lines by default).
+- The match is marked by inverting its cells in that client's frames: no client has to know of marks, and the
+  others see none. While there is one the view is pinned to its line and does not move with new output; a match
+  outside the view comes to its middle. A resize, or the program changing screens, drops the marks.
 
 ## 9. Workspaces and command palette
 
@@ -1896,7 +1902,7 @@ checks what.
 | Pane colours by depth | §3.2 | not built; of the mouse, the wheel is forwarded |
 | Configuration file, workspaces | §9.1 | not built; layouts are |
 | Git per pane, worktrees | §7 | not built |
-| Broadcast and search | §8 | not built |
+| Broadcast and search | §8 | search in the focused pane built (2.4); broadcast and search over all panes not |
 | Phone notifications, prompt queue, end-of-day summary | §10.1 to §10.3 | not built |
 | macOS | §4.6 | compiles; not finished |
 | Windows | §4.6 | not built |

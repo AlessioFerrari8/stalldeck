@@ -58,6 +58,7 @@ it is not compared: it chooses which daemon is meant.
 | `screen.rs` | an emulator as its reader and everybody else share it, with what is published beside it |
 | `wake.rs` | how a thread waits for something to change |
 | `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, builds `Frame`s |
+| `marks.rs` | what one client has marked in a pane's text (a search), and the painting of it into that client's frames |
 | `frame.rs` | a screen as rows of styled runs |
 | `osc.rs` | finds, beside the parser, the escape sequences that the daemon acts on itself |
 | `reported.rs` | what a program says of itself (`OSC 7501`): parsing, the records, the one state shown |
@@ -181,6 +182,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Req { id, request }` | new pane, close, restart, rename, save layout, load layout, kill-server, leftovers, end leftovers |
 | `Detach` | goodbye |
 | `Looking` | since 2.3: whether the client's window has the focus |
+| `Mark { pane, op }` | since 2.4: a search in the pane's text, or its end; the daemon keeps the marks of each client and paints them into its frames |
 | `Wheel { pane, up, row, col }` | since 2.1: a notch of the wheel at a cell of the pane's screen; the daemon types it to a program that asked for the mouse or is on the alternate screen, and moves the client's view otherwise |
 
 | Daemon → client | |
@@ -192,6 +194,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Clipboard` | a program's request to set the clipboard, at most 64 KiB and one a second per pane; a client acts on it under `--osc52` |
 | `Bye { reason }` | the daemon is going away |
 | `Reports` | since 2.3: what the panes' programs say of themselves and which have finished unseen, the whole list |
+| `Found { pane, at, of }` | since 2.4: which match a search is at, of how many |
 
 **Frames.** For each client and each pane it shows, the daemon keeps a hash of every row it
 sent. When the pane changes, that client's sender builds the screen at that client's offset and
@@ -648,6 +651,11 @@ meant for the new pane never lands in the old one. After 2 s the footer says tha
 the request fails, what was held is dropped with a message. A pane clicked before anything is
 typed takes the focus and the typing. While the connection is lost only `r` and `q` do
 anything.
+
+`/` after the prefix, or in scroll mode, opens `Search` for the focused pane, and `Enter` there goes to `Found`.
+The daemon does the searching and keeps where each client is (`marks.rs`): a `Spot` is a line, numbered by the rows
+ever pushed into the history plus its row on the screen, so it stays the same line while the program prints. A view
+with marks is pinned to such a line, and the marked cells are inverted in the frame before its rows are compared.
 
 `K` asks the daemon which programs a dead daemon left running and opens `Leftovers`; `y` ends
 the ones listed on screen, any other key closes.

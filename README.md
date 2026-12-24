@@ -118,6 +118,7 @@ Less common commands take a prefix: press `Ctrl-]`, then the key.
 | After `Ctrl-]` | Action |
 |---|---|
 | `[` | scroll through the pane's history |
+| `/` | search it: `n` goes to the older match, `N` to the newer one |
 | `!` | alert log |
 | `$` | cost of every session |
 | `i` | details of the focused pane: tokens, tools, files written |

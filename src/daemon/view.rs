@@ -10,7 +10,8 @@
 
 use crate::emu::Emulator;
 use crate::frame::{Frame, Row};
-use crate::proto::{FrameMsg, PaneId};
+use crate::marks::Marks;
+use crate::proto::{DaemonMsg, FrameMsg, MarkOp, PaneId};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -55,6 +56,10 @@ struct PaneView {
     last: Option<LastLook>,
     /// A whole picture was too large for the wire: no earlier than this is another one tried.
     retry_full: Option<Instant>,
+    /// What the client has marked in the pane. While there is something, it says where the view is.
+    marks: Option<Marks>,
+    /// The marks have changed since the last look.
+    marked: bool,
 }
 
 /// The last look at a pane. The client has exactly this picture: either it was sent, or it was
@@ -88,6 +93,11 @@ impl ClientView {
     /// from that row.
     pub fn scroll(&mut self, pane: PaneId, by: i32) {
         let view = self.panes.entry(pane).or_default();
+        if let Some(marks) = &mut view.marks {
+            marks.scroll(by);
+            view.marked = true;
+            return;
+        }
         let from = match &view.last {
             Some(last) if by < 0 => view.offset.min(last.rest.history),
             _ => view.offset,
@@ -100,6 +110,34 @@ impl ClientView {
     pub fn to_live(&mut self, pane: PaneId) {
         if let Some(view) = self.panes.get_mut(&pane) {
             view.offset = 0;
+            view.marked |= view.marks.take().is_some();
+        }
+    }
+
+    /// Does what the client asks of its marks in a pane (see [`crate::marks`]), and returns what is to be
+    /// told of it.
+    pub fn mark(&mut self, pane: PaneId, op: MarkOp, emu: &Emulator) -> Option<DaemonMsg> {
+        if op == MarkOp::Clear {
+            self.to_live(pane);
+            return None;
+        }
+        let view = self.panes.entry(pane).or_default();
+        // The marks begin where the client's picture is.
+        let top = match &view.last {
+            Some(last) => last.pushed as i64 - i64::from(last.rest.offset),
+            None => emu.pushed() as i64 - i64::from(view.offset),
+        };
+        if view.marks.as_ref().is_some_and(|marks| marks.stale(emu)) {
+            view.marks = None;
+        }
+        let marks = view.marks.get_or_insert_with(|| Marks::new(emu, top));
+        view.marked = true;
+        match op {
+            MarkOp::Find { pattern, older } => {
+                let (at, of) = marks.find(emu, &pattern, older);
+                Some(DaemonMsg::Found { pane, at, of })
+            }
+            MarkOp::Clear => None,
         }
     }
 
@@ -146,6 +184,7 @@ impl ClientView {
         // The size compared is the emulator's, so a pane whose emulator is still to be resized
         // stays due until it is.
         let moved = last.rows.is_empty()
+            || view.marked
             || (last.rev, last.rest.size, last.rest.others_size) != (glance.rev, glance.size, glance.others_size)
             || last.rest.offset != view.offset;
         let earliest = match view.retry_full {
@@ -164,15 +203,23 @@ impl ClientView {
         let view = self.panes.entry(pane).or_default();
         let pushed = emu.pushed();
         let history = u32::try_from(emu.history()).unwrap_or(u32::MAX);
-        let offset = match &view.last {
-            Some(last) if view.offset > 0 => {
+        if view.marks.as_ref().is_some_and(|marks| marks.stale(emu)) {
+            view.marks = None;
+            view.offset = 0;
+        }
+        let offset = match (&mut view.marks, &view.last) {
+            (Some(marks), _) => u32::try_from(marks.offset(emu)).unwrap_or(u32::MAX),
+            (None, Some(last)) if view.offset > 0 => {
                 let since = u32::try_from(pushed.saturating_sub(last.pushed)).unwrap_or(u32::MAX);
                 view.offset.saturating_add(since)
             }
-            _ => view.offset,
+            (None, _) => view.offset,
         }
         .min(history);
-        let frame = emu.frame(offset as usize);
+        let mut frame = emu.frame(offset as usize);
+        if let Some(marks) = &view.marks {
+            marks.paint(&mut frame);
+        }
         Look {
             pane,
             rev: glance.rev,
@@ -238,6 +285,7 @@ impl Look<'_> {
         let same = lines.is_empty() && had.as_ref().is_some_and(|had| had.rest == rest);
         view.offset = rest.offset;
         view.retry_full = None;
+        view.marked = false;
         view.last = Some(LastLook {
             at: now,
             rev,

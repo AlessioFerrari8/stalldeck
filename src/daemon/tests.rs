@@ -16,7 +16,7 @@ use crate::limits::tap::{parse_payload, write_state};
 use crate::model::{Session, Status};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
-    ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView,
+    ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView, MarkOp,
     PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, REPORT_MINOR, ReplyBody, Request, TermCaps, UiState,
     WireKind, decode, read_frame, write_frame,
 };
@@ -2442,6 +2442,71 @@ fn the_wheel_moves_through_the_history_of_any_other_program() {
     client.picture_until(pane, "back", |p| p.offset == 0);
     client.sync();
     assert_eq!(client.picture(pane).last(), "ready", "nothing was typed");
+}
+
+/// The rows of a picture with what is marked in brackets.
+fn marked(picture: &Picture) -> Vec<String> {
+    let row = |row: &crate::frame::Row| {
+        let text: String = row
+            .runs
+            .iter()
+            .map(|run| match run.attrs.inverse {
+                true => format!("[{}]", run.text),
+                false => run.text.clone(),
+            })
+            .collect();
+        text.trim_end().to_string()
+    };
+    picture.frame.lines.iter().map(row).collect()
+}
+
+#[test]
+fn a_search_marks_the_match_for_that_client_alone_and_holds_its_view_there() {
+    let daemon = daemon();
+    let [mut first, mut second] = [(); 2].map(|()| TestClient::attach(&daemon));
+    let Some(pane) = first.run("seq 1000 1200; printf 'ready '; exec cat") else {
+        return;
+    };
+    daemon.prints(pane, "ready");
+    shows(&mut first, pane, (20, 60));
+    shows(&mut second, pane, (20, 60));
+    let find = |client: &mut TestClient, older| {
+        let pattern = "110".into();
+        client.send(&ClientMsg::Mark {
+            pane,
+            op: MarkOp::Find { pattern, older },
+        });
+        client.recv_until("the answer", |msg| match msg {
+            DaemonMsg::Found { at, of, .. } => Some((at, of)),
+            _ => None,
+        })
+    };
+    // 1100 to 1109, and 1110.
+    assert_eq!(find(&mut first, true), (1, 11));
+    let found = first.picture_until(pane, "the match", |p| marked(p).iter().any(|r| r == "1[110]"));
+    assert_eq!(find(&mut first, true), (2, 11));
+    assert_eq!(find(&mut first, false), (1, 11));
+    second.picture_until(pane, "no marks", |p| p.offset == 0 && !marked(p).concat().contains('['));
+
+    // What comes now does not move the first one's view.
+    for line in ["1", "2", "3"] {
+        second.type_line(pane, line);
+    }
+    second.picture_until(pane, "what was typed", |p| p.has("3"));
+    let held = first.picture_until(pane, "the same text", |p| p.offset > found.offset);
+    assert_eq!(marked(&held), marked(&found));
+    // A step moves it, and the marks stay on their text.
+    first.scroll(pane, 1);
+    let stepped = first.picture_until(pane, "one row up", |p| p.offset == held.offset + 1);
+    assert_eq!(marked(&stepped)[1..], marked(&held)[..19]);
+
+    first.send(&ClientMsg::Mark {
+        pane,
+        op: MarkOp::Clear,
+    });
+    first.picture_until(pane, "the live screen", |p| {
+        p.offset == 0 && !marked(p).concat().contains('[')
+    });
 }
 
 #[test]

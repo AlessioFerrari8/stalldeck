@@ -74,6 +74,7 @@ The rest need the prefix. Press `Ctrl-]`, then one key:
 | Key after the prefix | Action |
 |---|---|
 | `[` or `PgUp` | scroll mode |
+| `/` | search the focused pane |
 | `!` | alert log, newest first; `Enter` goes to the pane |
 | `$` | cost of every session since the daemon started |
 | `i` | inspector: session, tokens by kind, tools, files written, recent events |
@@ -93,6 +94,23 @@ The last row is for programs that use one of these keys themselves, such as nano
 
 In scroll mode, `↑` `↓` or `k` `j` move by a line, `PgUp` `PgDn` by a page, `g` and `G` go to the top and the bottom,
 and `Esc` returns to the live screen. So does typing in the pane.
+
+## Searching a pane
+
+`Ctrl-] /`, or `/` in scroll mode, opens a search line in the footer. Type what you look for and press `Enter`: the
+pane goes to the newest match above the bottom of what you see, and marks it. The footer says which match it is,
+counted from the newest.
+
+| | |
+|---|---|
+| `n` or `↑` | the older match |
+| `N` or `↓` | the newer one |
+| `/` | another search |
+| `Esc`, `q` or `Enter` | back to the live screen |
+
+The text is looked for as you type it, with no special characters, also across a line that wraps. Case counts only
+when you type a capital. While you are at a match the pane stands still for you, whatever its program prints, and no
+key reaches the program. Other clients see no difference.
 
 `--prefix` changes the prefix. It accepts forms such as `ctrl-b`, `C-a` and `^a`.
 

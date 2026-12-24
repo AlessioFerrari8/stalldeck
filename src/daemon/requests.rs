@@ -12,12 +12,13 @@ use crate::kept::{self, Known, LeftoverEnd};
 use crate::keys;
 use crate::layout::{self, SavedPane};
 use crate::platform;
-use crate::proto::{ClientMsg, Leftover, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
+use crate::proto::{ClientMsg, Leftover, MarkOp, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
 use crate::pty::{ClientEnv, Kind, Pane, Resize};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 
 /// The most arguments a client can give a program, and the most bytes in all of them: more than a
@@ -119,6 +120,7 @@ impl Shared {
                 audience.looking(client.id, looking);
                 audience.look(hub);
             }),
+            ClientMsg::Mark { pane, op } => self.mark(client, pane, op),
             // A broadcast reaches no pane, and `Detach` ends the reading before it gets here.
             ClientMsg::Broadcast { .. } | ClientMsg::Detach => {}
         }
@@ -170,6 +172,21 @@ impl Shared {
             client.view().scroll(pane, by);
             carry_out_resizes(resize.into_iter().collect(), || client.look_again());
         }
+    }
+
+    /// Does what `client` asks of its marks in `pane`. The emulator is waited for without the Hub.
+    fn mark(&self, client: &Client, pane: PaneId, op: MarkOp) {
+        let Some(screen) = self.with_hub(|hub, _| hub.pane(pane).map(|p| p.screen().clone())) else {
+            return;
+        };
+        let said = {
+            let mut view = client.view();
+            screen.read(|emu| view.mark(pane, op, emu))
+        };
+        if let Some(said) = said.flatten() {
+            client.send(Arc::new(said));
+        }
+        client.look_again();
     }
 
     /// Does `typed` with the Hub, and when there was a program to type to takes the client's own view

@@ -7,6 +7,8 @@ All notable changes to this project are written down here. The format follows
 
 ### Added
 
+- Search in a pane's history: `Ctrl-] /`, or `/` in scroll mode, then `n` and `N` for the older and the newer
+  match. In the terminal and in the window. A daemon from before this version has to be restarted for it.
 - `Shift+Enter` starts a new line in the agents: in the window, and in terminals with the kitty keyboard
   protocol, which the deck now asks them for. Programs in a pane that ask for that protocol get it. GNOME's
   terminals send a plain `Enter` for `Shift+Enter`: `Alt+Enter` and `Ctrl+J` do the same there.

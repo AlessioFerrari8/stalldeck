@@ -102,6 +102,23 @@ impl Row {
         total == u64::from(cols) && self.runs.iter().all(Run::is_well_formed)
     }
 
+    /// Swaps the colours of the cells from column `from` to column `to`, both included, to mark them. A wide
+    /// character is swapped whole.
+    pub(crate) fn invert(&mut self, from: u16, to: u16) {
+        let mut row = RowBuilder::new();
+        for (x, symbol, run) in self.cells() {
+            let width = if run.wide { 2 } else { 1 };
+            let mut attrs = run.attrs;
+            attrs.inverse ^= x <= to && x + width > from;
+            let mut chars = symbol.chars();
+            let base = chars.next().unwrap_or(' ');
+            let marks: Vec<char> = chars.collect();
+            row.push(base, &marks, run.wide, run.fg, run.bg, attrs);
+        }
+        let cols = row.width;
+        *self = row.finish(cols);
+    }
+
     /// Each drawn cell as (column, symbol, its run). A wide character is one cell at its first
     /// column; the column after it is covered and not listed.
     pub fn cells(&self) -> impl Iterator<Item = (u16, &str, &Run)> {

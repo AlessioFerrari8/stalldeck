@@ -210,7 +210,7 @@ pub fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
                 deck.click(i);
             } else if frames.new.is_some_and(|new| new.contains(at)) {
                 // A dialog keeps the keys, and without a daemon there is nothing to start one.
-                if matches!(deck.mode, Mode::Normal | Mode::Scroll) && deck.lost.is_none() {
+                if matches!(deck.mode, Mode::Normal | Mode::Scroll | Mode::Found { .. }) && deck.lost.is_none() {
                     return deck.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
                 }
             } else if frames.footer.contains(at) && ui::is_alert_count(deck, frames.footer.width, column) {

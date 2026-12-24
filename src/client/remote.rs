@@ -28,6 +28,8 @@ pub enum Effect {
     Bell,
     /// The program of `pane` asked to have `text` put on the clipboard.
     Clipboard { pane: PaneId, text: String },
+    /// Where a search in `pane` is: the match counted from the newest, of how many.
+    Found { pane: PaneId, at: u32, of: u32 },
     /// The answer to a request made with [`Remote::request`], which comes once. The error is for the
     /// user to read.
     Reply { id: u32, result: Result<ReplyBody, String> },
@@ -164,6 +166,7 @@ impl Remote {
                 self.reports = all.into_iter().map(|view| (view.pane, view.into())).collect();
             }
             DaemonMsg::Clipboard { pane, text } => return Some(Effect::Clipboard { pane, text }),
+            DaemonMsg::Found { pane, at, of } => return Some(Effect::Found { pane, at, of }),
             DaemonMsg::Reply { id, result } => {
                 // The error is read on a terminal, as the reasons of a refusal and a goodbye are.
                 let result = result.map_err(|e| plain(&e, PRE_WELCOME_MAX));

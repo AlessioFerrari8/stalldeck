@@ -126,7 +126,11 @@ pub fn new_agent_places(area: Rect, deck: &Deck) -> (Rect, Vec<(KeyCode, Rect)>)
 /// Draws the open dialog, if any, over `area`, fading what is under it except `keep` (the
 /// footer, which lists the dialog's keys; a dialog that needs its row still covers it).
 pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>) {
-    if !matches!(deck.mode, Mode::Normal | Mode::Prefix | Mode::Scroll) {
+    let under_nothing = matches!(
+        deck.mode,
+        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. }
+    );
+    if !under_nothing {
         dim_backdrop(f.buffer_mut(), area, keep);
     }
     match &deck.mode {
@@ -731,6 +735,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
             ("⏎", "zoom the focused tile", true),
             (",", "rename the pane", true),
             ("[", "scroll the pane's history", true),
+            ("/", "search it: n older, N newer", true),
             ("↑↓ PgUp PgDn", "then move through it", false),
             ("g G", "top / bottom", false),
             ("Esc", "back to the live screen", false),

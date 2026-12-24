@@ -4,14 +4,16 @@
 //! plain bytes, strings and numbers, so the emulator can change again without touching it.
 
 use crate::frame::{Attrs, Frame, Rgbish, RowBuilder, Underline};
+use crate::marks::Spot;
 use crate::notices::{Note, Notices};
 use crate::osc::{Found, Scanner};
 use crate::reported::{self, Records, Told};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT as COLOUR_COUNT, Colors};
+use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
@@ -42,6 +44,10 @@ pub const TITLE_MAX: usize = 256;
 /// Entries kept of a screen's stack of kitty keyboard flags, more than programs inside one another
 /// push. A push onto a full one drops the oldest.
 const KEY_STACK_MAX: usize = 16;
+
+/// The longest text that is searched for, in bytes, and the most matches of it that are kept.
+pub const SEARCH_MAX: usize = 1024;
+const MATCHES_MAX: usize = 10_000;
 
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xe6,
@@ -786,6 +792,48 @@ impl Emulator {
             lines,
             cursor,
         }
+    }
+
+    /// The size of the screen on display, and whether it is the alternate one: what a mark in its text
+    /// holds for.
+    pub fn shape(&self) -> (usize, usize, bool) {
+        let grid = self.term.grid();
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        (grid.screen_lines(), grid.columns(), alt)
+    }
+
+    /// Where `text` stands in the history and on the screen, the oldest first: its first and its last cell.
+    /// It is looked for as it is written, also across a wrapped line, and without regard to case unless it
+    /// has a capital. Of very many the newest are kept.
+    pub fn find(&self, text: &str) -> Vec<(Spot, Spot)> {
+        if text.is_empty() || text.len() > SEARCH_MAX {
+            return Vec::new();
+        }
+        let mut literal = String::new();
+        for c in text.chars() {
+            if "\\.+*?()|[]{}^$#&-~".contains(c) {
+                literal.push('\\');
+            }
+            literal.push(c);
+        }
+        let Ok(mut regex) = RegexSearch::new(&literal) else {
+            return Vec::new();
+        };
+        let grid = self.term.grid();
+        let first = Point::new(Line(-(grid.history_size() as i32)), Column(0));
+        let last = Point::new(Line(grid.screen_lines() as i32 - 1), Column(grid.columns() - 1));
+        let spot = |point: Point| Spot {
+            line: self.pushed as i64 + i64::from(point.line.0),
+            col: point.column.0 as u16,
+        };
+        let mut found = VecDeque::new();
+        for one in RegexIter::new(first, last, Direction::Right, &self.term, &mut regex) {
+            if found.len() == MATCHES_MAX {
+                found.pop_front();
+            }
+            found.push_back((spot(*one.start()), spot(*one.end())));
+        }
+        found.into()
     }
 
     /// The text of the last `history_rows` rows of history and the screen, for a scan. Rows

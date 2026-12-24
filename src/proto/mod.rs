@@ -30,8 +30,8 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR, TermCaps, WHEEL_MINOR,
-    check_hello, decode_hello_prefix,
+    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR, TermCaps,
+    WHEEL_MINOR, check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -90,6 +90,19 @@ pub enum ClientMsg {
     /// Whether the client is before its user: `false` once its window has lost the focus. Until it says so it is
     /// taken to be. Since [`REPORT_MINOR`].
     Looking(bool),
+    /// What this client does with its marks in a pane: a search in its text. The daemon keeps them, alone having
+    /// the text of the history, and paints them into this client's frames. Since [`MARK_MINOR`].
+    Mark { pane: PaneId, op: MarkOp },
+}
+
+/// What [`ClientMsg::Mark`] asks for. New ones go at the end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkOp {
+    /// Goes to the next match of `pattern` that is older than the one before, or newer. Answered with
+    /// [`DaemonMsg::Found`].
+    Find { pattern: String, older: bool },
+    /// Takes the marks away, and the view back to the live screen.
+    Clear,
 }
 
 /// The part of a client's view that is saved with a layout and that the next client to attach
@@ -243,6 +256,13 @@ pub enum DaemonMsg {
     /// Every pane whose program says itself what it does (spec §3.4): the whole list, which replaces the one
     /// before. A status here beats the one of the pane's session. Since [`REPORT_MINOR`].
     Reports(Vec<PaneReportView>),
+    /// The answer to a [`MarkOp::Find`]: the match the view is at, counted from the newest (1), of how many.
+    /// Both 0 when there is none. Since [`MARK_MINOR`].
+    Found {
+        pane: PaneId,
+        at: u32,
+        of: u32,
+    },
 }
 
 /// What a pane's program says of itself, see [`crate::model::PaneReport`].
@@ -963,6 +983,20 @@ pub(crate) mod tests {
                 col: u16::MAX,
             },
             ClientMsg::Looking(false),
+            ClientMsg::Mark {
+                pane: 7,
+                op: MarkOp::Clear,
+            },
+        ]
+    }
+
+    fn mark_ops() -> Vec<MarkOp> {
+        vec![
+            MarkOp::Find {
+                pattern: "erròr .*".into(),
+                older: true,
+            },
+            MarkOp::Clear,
         ]
     }
 
@@ -1027,6 +1061,11 @@ pub(crate) mod tests {
                 failed: false,
                 finished: true,
             }]),
+            DaemonMsg::Found {
+                pane: 7,
+                at: 1,
+                of: u32::MAX,
+            },
         ]
     }
 
@@ -1086,6 +1125,7 @@ pub(crate) mod tests {
         every_variant_roundtrips(daemon_messages());
         every_variant_roundtrips(replies());
         every_variant_roundtrips(statuses());
+        every_variant_roundtrips(mark_ops());
     }
 
     #[test]

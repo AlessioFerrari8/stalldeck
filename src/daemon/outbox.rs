@@ -38,7 +38,8 @@ fn waits(msg: &DaemonMsg) -> Waits {
         | DaemonMsg::Alert(_)
         | DaemonMsg::Bye { .. }
         | DaemonMsg::Frame(_)
-        | DaemonMsg::Clipboard { .. } => Waits::InLine,
+        | DaemonMsg::Clipboard { .. }
+        | DaemonMsg::Found { .. } => Waits::InLine,
     }
 }
 

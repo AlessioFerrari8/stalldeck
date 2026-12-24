@@ -512,6 +512,7 @@ const HINTS_PREFIX: &[Hint] = &[
     ("⏎", "zoom", 4),
     ("s", "sidebar", 3),
     ("[", "scroll", 4),
+    ("/", "search", 4),
     ("x", "close", 5),
     ("r", "restart", 3),
     (",", "rename", 2),
@@ -555,6 +556,14 @@ const HINTS_SCROLL: &[Hint] = &[
     ("PgUp PgDn", "page", 7),
     ("g", "top", 5),
     ("G", "bottom", 5),
+    ("/", "search", 8),
+    ("Esc", "back", 9),
+];
+const HINTS_SEARCH: &[Hint] = &[("⏎", "find", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_FOUND: &[Hint] = &[
+    ("n", "older", 9),
+    ("N", "newer", 8),
+    ("/", "search", 7),
     ("Esc", "back", 9),
 ];
 
@@ -578,7 +587,7 @@ const HINTS_LEFTOVERS: &[Hint] = &[("y", "end them", 9), ("Esc", "leave them", 9
 /// own keys, without the prefix. None outside a dialog.
 fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
     Some(match mode {
-        Mode::Normal | Mode::Prefix | Mode::Scroll => return None,
+        Mode::Normal | Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. } => return None,
         Mode::NewKind => ("New agent", HINTS_NEW_KIND),
         Mode::NewDir { .. } => ("New agent", HINTS_NEW_DIR),
         Mode::Rename { .. } => ("Rename", HINTS_TYPE_NAME),
@@ -683,6 +692,8 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         if chip.is_some() {
             spans.extend(hint_spans(&[&JUMP]));
         }
+    } else if let Some(row) = search_row(&deck.mode, width) {
+        spans.extend(row);
     } else if let Some((label, hints)) = dialog_row(&deck.mode, area.width.into()) {
         spans.extend(label_spans(Some(label)));
         spans.extend(hint_spans(&hints));
@@ -703,6 +714,40 @@ fn footer(f: &mut Frame, area: Rect, deck: &Deck) {
         }
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The footer of `width` cells of a search: what is being typed, or which match the view is at, and the keys.
+fn search_row(mode: &Mode, width: usize) -> Option<Vec<Span<'static>>> {
+    let (label, text, hints) = match mode {
+        Mode::Search { input, .. } => ("Search".to_string(), format!("{input}▏"), HINTS_SEARCH),
+        Mode::Found { pattern, found, .. } => {
+            let label = match found {
+                None => "Searching".to_string(),
+                Some((_, 0)) => "No match".to_string(),
+                Some((at, of)) => format!("Found {at}/{of}"),
+            };
+            (label, pattern.clone(), HINTS_FOUND)
+        }
+        _ => return None,
+    };
+    let room = width.saturating_sub(cells(&label) + 2 * APART);
+    let keys = fit_hints(hints, room.saturating_sub(cells(&text).min(room / 2)));
+    let room = room.saturating_sub(keys.iter().map(|hint| hint_width(hint)).sum());
+    // Of a text that is too long the end is kept: that is where it is typed.
+    let cut = cells(&text) > room;
+    let mut tail = text;
+    while cells(&tail) > room.saturating_sub(usize::from(cut)) {
+        tail.remove(0);
+    }
+    let text = if cut { format!("…{tail}") } else { tail };
+    let mut spans = vec![
+        Span::styled(label, theme::loud(theme::t().accent)),
+        Span::raw(" ".repeat(APART)),
+        Span::raw(text),
+        Span::raw(" ".repeat(APART)),
+    ];
+    spans.extend(hint_spans(&keys));
+    Some(spans)
 }
 
 /// How many alerts nobody has looked at, at the right end of a footer of `width` cells, and the column where that
@@ -745,9 +790,13 @@ fn copy_question(deck: &Deck) -> Option<String> {
 
 /// The alert that has the footer of `width` cells, as it is written there, and the column where the hint to
 /// jump starts: there is one while some pane waits and the chord is taken, which a dialog does not do. None
-/// while no alert has the row: the keys of the prefix and scroll modes win over it.
+/// while no alert has the row: the keys of the prefix and scroll modes and of a search win over it.
 fn alert_bar(deck: &Deck, width: usize) -> Option<(String, Option<usize>)> {
-    if deck.lost.is_some() || matches!(deck.mode, Mode::Prefix | Mode::Scroll) {
+    let keys_first = matches!(
+        deck.mode,
+        Mode::Prefix | Mode::Scroll | Mode::Search { .. } | Mode::Found { .. }
+    );
+    if deck.lost.is_some() || keys_first {
         return None;
     }
     let text = deck.current_flash()?;
