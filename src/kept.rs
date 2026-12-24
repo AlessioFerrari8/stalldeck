@@ -391,7 +391,14 @@ mod tests {
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::write(state.join(PANES), &list).unwrap();
-        let start_of = |asked| platform::process_start(asked).or(Some(7));
+        // Only the daemon is a real process: the number of its program may be anybody's on this machine.
+        let start_of = |asked| {
+            if asked == pid {
+                platform::process_start(asked)
+            } else {
+                Some(7)
+            }
+        };
         assert_eq!(leftovers(&state, &start_of), [], "its programs are not left over");
         assert!(files.put(kept(1, Some(deck("/one")), &[1])));
         files.write().unwrap();
