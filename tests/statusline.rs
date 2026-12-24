@@ -106,7 +106,9 @@ fn agys_payload_becomes_its_quota_file() {
         cmd.args(["__statusline", "--agy"]).arg(&dir);
     });
     silent(&out);
-    let text = std::fs::read_to_string(dir.join("agy/quota.json")).unwrap();
+    let written: Vec<_> = std::fs::read_dir(dir.join("agy")).unwrap().flatten().collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    let text = std::fs::read_to_string(written[0].path()).unwrap();
     assert!(text.contains("\"used_pct\":60.0"), "{text}");
     assert!(!text.contains("example"), "{text}");
     assert!(files(&dir).is_empty(), "nothing of Claude's");

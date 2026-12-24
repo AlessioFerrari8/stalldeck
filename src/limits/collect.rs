@@ -177,11 +177,19 @@ mod tests {
         let now = Utc::now();
         let limits = dir.path().join("limits");
         crate::runtime::ensure_dir(&limits).unwrap();
+        let weekly = Some(agy::Win {
+            used_pct: 7.0,
+            resets_at: None,
+        });
         let quota = agy::Quota {
-            weekly: Some(agy::Win {
-                used_pct: 7.0,
-                resets_at: None,
-            }),
+            in_use: Some(0),
+            groups: [
+                agy::Figures {
+                    weekly,
+                    ..agy::Figures::default()
+                },
+                agy::Figures::default(),
+            ],
             ..agy::Quota::default()
         };
         agy::write_quota(&limits, &quota, now).unwrap();

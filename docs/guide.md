@@ -204,7 +204,7 @@ means that the agent has said nothing that StallDeck can read, not that nothing 
 | Claude Code | the figures it gives to its status line, and limit messages on the screen | 5-hour and weekly, with reset times. Only Pro, Max and Ultra accounts have them, after the first answer of a session |
 | Codex | its session log, of the last 8 days, and limit messages on the screen | 5-hour and weekly, with reset times, as old as the last turn. The shape of the log has not been checked against a real turn |
 | Gemini CLI | the `quota` item of its footer, and the limit message on the screen | the day's percentage, with no reset time. The weakest: it needs the footer on screen with its `quota` item, in a pane wide enough for it, and goes away after 30 minutes without new output |
-| agy | the figures it gives to its status line | 5-hour and weekly of the model group in use (Gemini, or Claude and GPT). Not yet tried with a real agy |
+| agy | the figures it gives to its status line | 5-hour and weekly of the model group in use (Gemini, or Claude and GPT); with panes on both, the more used one. As old as the last time a pane's figures changed. Not yet tried with a real agy |
 | opencode | the "free messages" message on the screen | only the hit, of its free tier, with about the time it ends. It concerns the model in use: another one may still answer |
 
 A figure read off a screen is only as good as the agent's wording: after an update that changes it, the row says
@@ -215,8 +215,9 @@ A figure read off a screen is only as good as the agent's wording: after an upda
 Claude Code and agy give their limits to a status-line command. So StallDeck starts them in its panes with
 `--settings <file>`, where the file names `stalldeck __statusline` as the status line for that run; your own settings
 files are not changed. For Claude the command stores the session id and the two limits, and prints nothing. For agy
-it stores the two limits of the model in use and nothing else of what agy tells it (which includes your account's
-address), and asks agy to go on showing its own line with it.
+it stores the limits of the two model groups, which group the pane is using and a hash of the conversation's id,
+and nothing else of what agy tells it (which includes your account's address), and asks agy to go on showing its
+own line with it.
 
 If you have a status line of your own (for Claude in your settings or the project's, for agy in
 `~/.gemini/antigravity-cli/settings.json`), StallDeck leaves it alone. The alert log then says that the tap was

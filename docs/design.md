@@ -1492,13 +1492,22 @@ file is `{"statusLine":{"type":"command","command":"'<exe>' __statusline --agy '
 "stack_with_default":true}}`: the last key keeps agy's own line on screen, and the command prints
 nothing.
 
-The command takes `quota` and `model` from the payload and nothing else (it also names the account's
-address, the conversation and paths). Buckets are named after the model group that counts them: `3p`
-for Claude and GPT, `gemini` for Gemini. Only the group of the model in use is taken, the most used
-bucket of each window; a disabled bucket, one without `remaining_fraction` in 0 to 1 or with an
-unreadable `reset_time` gives no figure. A payload with no quota leaves the file as it was; one whose
-model is of neither group empties it. `<limits dir>/agy/quota.json` holds
-`{"v":1,"observed_at":…,"five_hour":…,"weekly":…}` and is replaced atomically, mode 0600.
+The command takes `quota`, `model` and `session_id` from the payload and nothing else (it also names the
+account's address, the conversation and paths). Buckets are named after the model group that counts them:
+`3p` for Claude and GPT, `gemini` for Gemini. Of each group the most used bucket of each window is taken;
+a disabled bucket, one without `remaining_fraction` in 0 to 1 or with an unreadable `reset_time` gives no
+figure. A payload with no quota leaves everything as it was.
+
+agy runs the command on any change of a pane and may send the quota it had cached, and use can go down,
+so neither the last writer nor the higher figure is right. Each conversation has its own file,
+`<limits dir>/agy/c<hash of its id>.json`, replaced atomically, mode 0600:
+`{"v":1,"in_use":…,"groups":[{"observed_at":…,"figures":…},…]}`, where `in_use` is the group of the
+pane's model (null when that cannot be told). A group's `observed_at` moves only when that
+conversation's figures or reset times for it change. A conversation seen for the first time takes the time
+at which the same figures were already told, and before its first conversation (an empty `session_id`) a
+file is named by its figures. Reading takes, of each group that some file has in use, the figure that
+changed last, and of the two groups the more used one; the row does not say which group it is. A file not
+written for 8 days is removed.
 
 #### 6.5.15 Gemini's footer
 

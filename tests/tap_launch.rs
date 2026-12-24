@@ -102,7 +102,9 @@ fn agy_gets_the_tap_and_the_tap_writes_its_quota() {
     let payload = br#"{"model":{"id":"claude-sonnet-4-6"},"quota":{"3p-weekly":{"remaining_fraction":0.9}}}"#;
     tap.stdin.take().unwrap().write_all(payload).unwrap();
     assert!(tap.wait().unwrap().success());
-    let text = std::fs::read_to_string(limits.join("agy/quota.json")).unwrap();
+    let written: Vec<_> = std::fs::read_dir(limits.join("agy")).unwrap().flatten().collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    let text = std::fs::read_to_string(written[0].path()).unwrap();
     assert!(text.contains("\"weekly\":{\"used_pct\""), "{text}");
 }
 
