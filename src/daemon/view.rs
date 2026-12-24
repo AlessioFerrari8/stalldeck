@@ -51,6 +51,9 @@ struct PaneView {
     /// Rows scrolled back from the live screen (0 = live), counted from the screen of the last
     /// look. Steps taken since then may have put it past the oldest row; the next look cuts it.
     offset: u32,
+    /// What `offset` is counted from when that is not the screen of the last look: the emulator's
+    /// [`Emulator::pushed`] when a selection with the mouse let the view go.
+    counted: Option<u64>,
     /// The `seq` of the last frame sent.
     seq: u64,
     last: Option<LastLook>,
@@ -109,7 +112,7 @@ impl ClientView {
     /// Takes the client's view of a pane back to the live screen, as input to the pane does.
     pub fn to_live(&mut self, pane: PaneId) {
         if let Some(view) = self.panes.get_mut(&pane) {
-            view.offset = 0;
+            (view.offset, view.counted) = (0, None);
             view.marked |= view.marks.take().is_some();
         }
     }
@@ -131,12 +134,13 @@ impl ClientView {
         let view = self.panes.entry(pane).or_default();
         // New marks begin where the client's picture is. Ones that do not hold the view are over: what
         // is asked now is about what the client sees now.
-        let top = match &view.last {
-            Some(last) => last.pushed as i64 - i64::from(last.rest.offset),
-            None => emu.pushed() as i64 - i64::from(view.offset),
+        // Whether that is the live screen is also what the client has seen, however much was printed since.
+        let (top, live) = match &view.last {
+            Some(last) => (last.pushed as i64 - i64::from(last.rest.offset), last.rest.offset == 0),
+            None => (emu.pushed() as i64 - i64::from(view.offset), view.offset == 0),
         };
         view.marks.take_if(|marks| !marks.held() || marks.stale(emu));
-        let marks = view.marks.get_or_insert_with(|| Marks::new(emu, top));
+        let marks = view.marks.get_or_insert_with(|| Marks::new(emu, top, live));
         view.marked = true;
         match op {
             MarkOp::Find { pattern, older } => {
@@ -153,6 +157,7 @@ impl ClientView {
                 let (text, cut) = marks.copy(emu);
                 if let Some(offset) = marks.release(emu) {
                     view.offset = u32::try_from(offset).unwrap_or(u32::MAX);
+                    view.counted = Some(emu.pushed());
                 }
                 return Some(DaemonMsg::Copied { pane, text, cut });
             }
@@ -231,7 +236,8 @@ impl ClientView {
         let offset = match (holding, &view.last) {
             (Some(marks), _) => u32::try_from(marks.offset(emu)).unwrap_or(u32::MAX),
             (None, Some(last)) if view.offset > 0 => {
-                let since = u32::try_from(pushed.saturating_sub(last.pushed)).unwrap_or(u32::MAX);
+                let from = view.counted.unwrap_or(last.pushed);
+                let since = u32::try_from(pushed.saturating_sub(from)).unwrap_or(u32::MAX);
                 view.offset.saturating_add(since)
             }
             (None, _) => view.offset,
@@ -305,6 +311,7 @@ impl Look<'_> {
             .collect();
         let same = lines.is_empty() && had.as_ref().is_some_and(|had| had.rest == rest);
         view.offset = rest.offset;
+        view.counted = None;
         view.retry_full = None;
         view.marked = false;
         view.last = Some(LastLook {
@@ -346,6 +353,7 @@ fn row_hash(row: &Row) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::PickUnit;
     use crate::screen::Screen;
 
     const PANE: PaneId = 7;
@@ -878,5 +886,37 @@ mod tests {
         screen.change(|emu| emu.feed(b"later"));
         let msg = look.diff(client.now).unwrap();
         assert_eq!(rows(&msg)[3], (3, String::new()));
+    }
+
+    /// A drag over the first row of what the client sees, and the copy of it.
+    fn drag_and_copy(client: &mut Client, emu: &Emulator) {
+        let unit = PickUnit::Cell;
+        client.view.mark(PANE, MarkOp::Press { row: 0, col: 0, unit }, emu);
+        client.view.mark(PANE, MarkOp::Drag { row: 0, col: 3 }, emu);
+        let said = client.view.mark(PANE, MarkOp::Copy, emu);
+        assert!(matches!(said, Some(DaemonMsg::Copied { .. })), "{said:?}");
+    }
+
+    #[test]
+    fn a_copy_with_the_mouse_leaves_the_view_where_the_client_had_it() {
+        let mut emu = numbered(30, 100);
+        let mut client = Client::new();
+        client.diff(&emu).unwrap();
+        // Printed after the last frame and before the press arrives.
+        print(&mut emu, 31..=31);
+        drag_and_copy(&mut client, &emu);
+        client.view.mark(PANE, MarkOp::Clear, &emu);
+        print(&mut emu, 32..=36);
+        assert_eq!(client.diff(&emu).unwrap().offset, 0, "it was on the live screen");
+
+        // Scrolled back, it stays on the text that was selected, and no further up.
+        client.view.scroll(PANE, 5);
+        assert_eq!(client.diff(&emu).unwrap().offset, 5);
+        print(&mut emu, 37..=38);
+        drag_and_copy(&mut client, &emu);
+        assert_eq!(client.diff(&emu).unwrap().offset, 7);
+        client.view.mark(PANE, MarkOp::Clear, &emu);
+        print(&mut emu, 39..=41);
+        assert_eq!(client.diff(&emu).unwrap().offset, 10);
     }
 }

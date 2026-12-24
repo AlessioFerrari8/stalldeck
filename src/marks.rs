@@ -46,13 +46,14 @@ struct Picked {
 }
 
 impl Marks {
-    /// No mark yet, in a view whose top line is `top`.
-    pub fn new(emu: &Emulator, top: i64) -> Marks {
+    /// No mark yet, in a view whose top line is `top`. `live` is whether the client has it as the live screen,
+    /// which more printed since would not tell.
+    pub fn new(emu: &Emulator, top: i64, live: bool) -> Marks {
         Marks {
             top,
             shape: emu.shape(),
             held: false,
-            live: top == emu.pushed() as i64,
+            live,
             search: None,
             picked: None,
         }
@@ -297,7 +298,8 @@ impl Marks {
     }
 
     /// Lets the view go after a selection with the mouse, and returns how many rows it is to stay scrolled
-    /// back. `None` while the keys select, which hold the view until they are done.
+    /// back, counted from the screen as it is now. `None` while the keys select, which hold the view until they
+    /// are done.
     pub fn release(&mut self, emu: &Emulator) -> Option<usize> {
         if self.keys().is_some() || !self.held {
             return None;
@@ -472,7 +474,7 @@ mod tests {
     }
 
     fn live(emu: &Emulator) -> Marks {
-        Marks::new(emu, emu.pushed() as i64)
+        Marks::new(emu, emu.pushed() as i64, true)
     }
 
     #[test]
@@ -697,7 +699,7 @@ mod tests {
         assert_eq!(marks.release(&emu), Some(0), "and back to the live screen");
         assert!(!marks.held());
         // Scrolled back, it stays where it is.
-        let mut marks = Marks::new(&emu, emu.pushed() as i64 - 5);
+        let mut marks = Marks::new(&emu, emu.pushed() as i64 - 5, false);
         marks.press(&emu, 0, 0, PickUnit::Line);
         assert_eq!(marks.release(&emu), Some(5));
         marks.cursor(&emu);
