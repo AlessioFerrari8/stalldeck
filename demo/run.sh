@@ -3,7 +3,7 @@
 # never shows real sessions, paths or money. Extra arguments are passed to stalldeck.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d /tmp/stalldeck-demo.XXXXXX)"
 # The daemon of these stand-ins must never be the one you use. It is ended before its folder goes.
 export STALLDECK_SOCKET="$tmp/run/sock"
 finish() {

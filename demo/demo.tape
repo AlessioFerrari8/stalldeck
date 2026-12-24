@@ -13,18 +13,21 @@ Set TypingSpeed 60ms
 
 Hide
 Type "./demo/run.sh" Enter
-Sleep 3s
+Wait+Screen@180s /New agent/
+Sleep 1s
 Show
 
 # Three agents at work: the list shows what each one is doing.
 Sleep 4s
 
 # Look at "web" while "api" stops to ask for a permission: its entry turns amber.
-Alt+2
+# (vhs cannot press Alt with a digit, so the prefix picks the second agent.)
+Ctrl+]
+Type "2"
 Sleep 8.5s
 
 # Jump to it and approve.
-Alt+1
+Alt+j
 Sleep 2s
 Enter
 Sleep 3s
