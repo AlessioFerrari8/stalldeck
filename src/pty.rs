@@ -2,6 +2,7 @@
 //! program ends is in [`crate::program`].
 
 use crate::claims::Claims;
+use crate::command::CommandLine;
 use crate::emu::{Emulator, Modes, News};
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
@@ -86,9 +87,12 @@ pub enum Kind {
     Agy,
     Opencode,
     Shell,
+    /// Any other command, a custom agent included: what it runs is the pane's [`CommandLine`].
+    Command,
 }
 
 impl Kind {
+    /// The kinds that are built in, which have a key of their own and are started by their name alone.
     pub const ALL: [Kind; 6] = [
         Kind::Claude,
         Kind::Gemini,
@@ -106,6 +110,7 @@ impl Kind {
             Kind::Agy => "agy",
             Kind::Opencode => "opencode",
             Kind::Shell => "shell",
+            Kind::Command => "command",
         }
     }
 
@@ -115,7 +120,7 @@ impl Kind {
             Kind::Claude => Some(Agent::Claude),
             Kind::Gemini => Some(Agent::Gemini),
             Kind::Codex => Some(Agent::Codex),
-            Kind::Agy | Kind::Opencode | Kind::Shell => None,
+            Kind::Agy | Kind::Opencode | Kind::Shell | Kind::Command => None,
         }
     }
 
@@ -133,6 +138,7 @@ impl Kind {
     }
 
     /// Program to start. A shell honours $SHELL.
+    /// A [`Kind::Command`] has none of its own.
     pub fn program(self) -> String {
         match self {
             Kind::Shell => platform::default_shell(&platform::process_env),
@@ -151,7 +157,7 @@ impl Kind {
             (Kind::Codex, None) => vec!["resume", "--last"],
             (Kind::Gemini, _) => vec!["--resume", "latest"],
             (Kind::Agy | Kind::Opencode, _) => vec!["--continue"],
-            (Kind::Shell, _) => vec![],
+            (Kind::Shell | Kind::Command, _) => vec![],
         };
         args.into_iter().map(String::from).collect()
     }
@@ -414,6 +420,8 @@ pub struct Pane {
     program: Arc<Program>,
     /// How the program was started, for people to read.
     pub command: String,
+    /// What a pane of [`Kind::Command`] runs, and `None` for all others: a restart and a layout need it.
+    pub runs: Option<CommandLine>,
     /// What sees to it that the program ends once it is told to. The panes of a Hub have one together.
     pub endings: Arc<Endings>,
     /// What the drop of the pane does to its program. `None`, for a pane that nobody has closed, kills it at
@@ -506,6 +514,7 @@ impl Pane {
             claims: Claims::default(),
             program: running.clone(),
             command: program,
+            runs: None,
             endings: Arc::default(),
             closing: None,
             exited: exited.clone(),
@@ -530,6 +539,14 @@ impl Pane {
             .context("cannot start the pty writer thread")?;
 
         Ok(pane)
+    }
+
+    /// What names it where a kind is named: its kind, or for a command the program or the custom agent.
+    pub fn label(&self) -> String {
+        match &self.runs {
+            Some(runs) => runs.label(),
+            None => self.kind.label().into(),
+        }
     }
 
     /// Sends bytes to the program, as if typed. Returns at once: the bytes are queued
@@ -632,10 +649,32 @@ impl Pane {
             spawned_at: self.spawned_at,
             workspace: None,
             busy: self
-                .kind
                 .working_while_printing()
                 .then(|| self.busy_until().is_some_and(|until| until > Instant::now())),
         }
+    }
+
+    /// Whether it runs an agent: a built-in one, or one the user's configuration names.
+    pub fn is_agent(&self) -> bool {
+        match self.kind {
+            Kind::Shell => false,
+            Kind::Command => self.custom_agent(),
+            _ => true,
+        }
+    }
+
+    fn custom_agent(&self) -> bool {
+        self.runs.as_ref().is_some_and(|runs| runs.agent.is_some())
+    }
+
+    /// As [`Kind::judged_by_output`], which of a command holds for a custom agent: nothing is read of one.
+    pub fn judged_by_output(&self) -> bool {
+        self.kind.judged_by_output() || self.custom_agent()
+    }
+
+    /// As [`Kind::working_while_printing`].
+    pub fn working_while_printing(&self) -> bool {
+        self.kind.working_while_printing() || self.custom_agent()
     }
 
     /// Until when the pane counts as working if it prints nothing more; `None` for one that has printed nothing

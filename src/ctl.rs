@@ -112,7 +112,10 @@ fn list(panes: &[PaneMeta], remote: &Remote) -> String {
         };
         [
             (i + 1).to_string(),
-            Kind::from(pane.kind).label().into(),
+            match remote.command(pane.id) {
+                Some(command) => command.label(),
+                None => Kind::from(pane.kind).label().into(),
+            },
             plain(&pane.name.clone().unwrap_or_else(project), usize::MAX),
             plain(&pane.cwd, usize::MAX),
             state,

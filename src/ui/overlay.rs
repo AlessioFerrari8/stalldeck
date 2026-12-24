@@ -4,10 +4,11 @@
 use super::sidebar::clip_start;
 use super::{Info, clip, theme};
 use crate::app::{self, Deck, Ending, Mode};
+use crate::command::{self, CommandLine};
 use crate::hub::LogLevel;
 use crate::model::{self as fmt, EventKind, Session};
 use crate::platform;
-use crate::proto::{Leftover, PaneId, WireLeftoverEnd};
+use crate::proto::{LayoutCommandView, Leftover, PaneId, WireLeftoverEnd};
 use crate::pty::Kind;
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::KeyCode;
@@ -17,6 +18,7 @@ use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use unicode_width::UnicodeWidthChar;
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
@@ -43,6 +45,7 @@ fn kind_key(kind: Kind) -> &'static str {
         Kind::Agy => "a",
         Kind::Opencode => "o",
         Kind::Shell => "s",
+        Kind::Command => "r",
     }
 }
 
@@ -111,7 +114,9 @@ fn kind_lines(deck: &Deck) -> Vec<Line<'static>> {
         line
     });
     let cancel = Line::from(Span::styled("Press a key or click. Esc cancels.", theme::muted()));
-    kinds.chain([Line::raw(""), cancel]).collect()
+    kinds
+        .chain([kind_line(Kind::Command, true), Line::raw(""), cancel])
+        .collect()
 }
 
 const KINDS_WIDTH: u16 = 34;
@@ -119,7 +124,8 @@ const KINDS_WIDTH: u16 = 34;
 /// Where the new pane dialog is on a screen of `area`, and in it the row of each kind with its key.
 pub fn new_agent_places(area: Rect, deck: &Deck) -> (Rect, Vec<(KeyCode, Rect)>) {
     let (dialog, inner) = dialog_place(area, KINDS_WIDTH, kind_lines(deck).len() as u16);
-    let keys = Kind::ALL.into_iter().flat_map(|kind| kind_key(kind).chars());
+    let kinds = Kind::ALL.into_iter().chain([Kind::Command]);
+    let keys = kinds.flat_map(|kind| kind_key(kind).chars());
     (dialog, keys.map(KeyCode::Char).zip(inner.rows()).collect())
 }
 
@@ -141,6 +147,7 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         }
         Mode::NewDir {
             kind,
+            runs,
             input,
             cands,
             sel,
@@ -148,6 +155,12 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         } => {
             let w = 60.min(area.width.saturating_sub(8)).max(26);
             let mut lines = vec![input_line("start in  ", input, w)];
+            if let Some(runs) = runs {
+                lines.push(Line::from(Span::styled(
+                    clip(&runs.shown(), w as usize),
+                    theme::muted(),
+                )));
+            }
             let home = platform::home_dir(&platform::process_env);
             // What Tab or ↑↓ offered; before either, the recent directories ↑↓ would give.
             let (heading, shown, sel) = if cands.is_empty() {
@@ -178,7 +191,8 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
                 key("Esc"),
                 Span::styled(" cancel", theme::muted()),
             ]));
-            let inner = dialog(f, area, w, lines.len() as u16, &format!("New {}", kind.label()));
+            let what = runs.as_ref().map_or(kind.label().into(), CommandLine::label);
+            let inner = dialog(f, area, w, lines.len() as u16, &format!("New {what}"));
             f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Rename { input } => {
@@ -234,6 +248,8 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
             let inner = dialog(f, area, w, lines.len() as u16, "Save layout");
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Mode::NewCommand { input } => new_command(f, area, input),
+        Mode::Confirm { name, commands, .. } => confirm(f, area, name, commands, deck),
         Mode::Costs => costs(f, area, deck),
         Mode::Log { sel } => log(f, area, deck, *sel),
         Mode::Inspect => {
@@ -246,6 +262,115 @@ pub fn render(f: &mut Frame, area: Rect, keep: Rect, deck: &Deck, infos: &[Info]
         Mode::Close { pane, .. } => close(f, area, infos, deck, *pane),
         _ => {}
     }
+}
+
+/// The command of a new pane as it is typed.
+fn new_command(f: &mut Frame, area: Rect, input: &str) {
+    let w = 60.min(area.width.saturating_sub(8)).max(26);
+    let about = |text| Line::from(Span::styled(clip(text, w as usize), theme::muted()));
+    let lines = vec![
+        input_line("run  ", input, w),
+        about("A program and its arguments, quoted as for a shell."),
+        about("Nothing is expanded: for pipes, sh -c '…'."),
+        Line::raw(""),
+        Line::from(vec![
+            key("Enter"),
+            Span::styled(" goes on   ", theme::muted()),
+            key("Esc"),
+            Span::styled(" cancels", theme::muted()),
+        ]),
+    ];
+    let inner = dialog(f, area, w, lines.len() as u16, "New command");
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// What a layout would run, as it is listed: of each command where it runs and every character of it, on as many
+/// lines of `width` cells as that takes, so that none of it is out of sight.
+fn command_lines(commands: &[LayoutCommandView], width: usize) -> Vec<Line<'static>> {
+    let home = platform::home_dir(&platform::process_env);
+    let mut lines = Vec::new();
+    for c in commands {
+        let folder = super::tilde(std::path::Path::new(&c.cwd), home.as_deref());
+        let mut about = format!("in {}", command::printable(&folder));
+        for (what, said) in [("agent", &c.agent), ("pane", &c.name)] {
+            if let Some(said) = said {
+                about += &format!(" · {what} {}", command::printable(said));
+            }
+        }
+        lines.extend(wrapped(&about, width).map(|row| Line::from(Span::styled(row, theme::muted()))));
+        let run = command::shown(&c.argv);
+        let rows = wrapped(&run, width.saturating_sub(2));
+        lines.extend(rows.map(|row| Line::from(vec![Span::raw("  "), Span::styled(row, theme::bold())])));
+    }
+    lines
+}
+
+/// `text` in rows of at most `width` cells, cut wherever one is full.
+fn wrapped(text: &str, width: usize) -> impl Iterator<Item = String> {
+    let mut rows = vec![String::new()];
+    let mut taken = 0;
+    for c in text.chars() {
+        let cells = c.width().unwrap_or(0);
+        if taken + cells > width && taken > 0 {
+            rows.push(String::new());
+            taken = 0;
+        }
+        rows.last_mut().into_iter().for_each(|row| row.push(c));
+        taken += cells;
+    }
+    rows.into_iter()
+}
+
+/// The rows of the question about the commands of a layout that are not the list: the heading, a blank line on
+/// either side of the list, the keys and the borders.
+const AROUND_COMMANDS: u16 = 6;
+/// The narrowest list of commands that is read.
+const COMMANDS_MIN: u16 = 16;
+
+/// The list of `commands` for a screen of `area`: all its lines, their width, and how many of them are on the
+/// screen at once, which is none when it is too small for the question.
+fn command_list(area: Rect, commands: &[LayoutCommandView]) -> (Vec<Line<'static>>, u16, usize) {
+    let width = area.width.saturating_sub(2 * (1 + PAD)).min(76);
+    let lines = command_lines(commands, width.into());
+    let room = usize::from(area.height.saturating_sub(AROUND_COMMANDS));
+    let shown = if width < COMMANDS_MIN { 0 } else { room.min(lines.len()) };
+    (lines, width, shown)
+}
+
+/// Keeps the view of the list of `commands` within it, and notes when its end is on the screen of `area`: from
+/// then on the question can be answered with yes.
+pub(super) fn see_commands(area: Rect, commands: &[LayoutCommandView], first: &mut usize, read: &mut bool) {
+    let (lines, _, shown) = command_list(area, commands);
+    *first = (*first).min(lines.len().saturating_sub(shown));
+    *read |= shown > 0 && *first + shown >= lines.len();
+}
+
+/// Asks before the layout `name` runs `commands`.
+fn confirm(f: &mut Frame, area: Rect, name: &str, commands: &[LayoutCommandView], deck: &Deck) {
+    let Mode::Confirm { first, read, .. } = deck.mode else {
+        return;
+    };
+    let (lines, width, shown) = command_list(area, commands);
+    let below = lines.len().saturating_sub(first + shown);
+    let heading = format!("Layout {} runs commands of its own:", command::printable(name));
+    let mut all = vec![
+        Line::from(Span::styled(clip(&heading, width.into()), theme::loud(theme::t().warn))),
+        Line::raw(""),
+    ];
+    all.extend(lines.into_iter().skip(first).take(shown));
+    all.push(Line::from(match below {
+        0 => Span::raw(""),
+        n => Span::styled(format!("↓ {n} more lines"), theme::muted()),
+    }));
+    let yes = if read { "y" } else { "↓" };
+    let does = if read {
+        " runs them   any other key does not"
+    } else {
+        " read to the end first   Esc does not run them"
+    };
+    all.push(Line::from(vec![key(yes), Span::styled(does, theme::muted())]));
+    let inner = dialog(f, area, width, all.len() as u16, "Run commands");
+    f.render_widget(Paragraph::new(all), inner);
 }
 
 /// Asks before `pane`'s program is ended.
@@ -720,7 +845,7 @@ fn help(f: &mut Frame, area: Rect, deck: &Deck) {
     // the footer shows them while scrolling. The help row can go too.
     let sections: [&[HelpRow]; 2] = [
         &[
-            ("Alt+N", "new agent (c g x a o) or shell (s)", true),
+            ("Alt+N", "new agent (c g x a o), shell (s), command (r)", true),
             ("Alt+↑ / Alt+↓", "previous / next pane", true),
             ("Alt+1..9", "go to that place of the list", true),
             ("Alt+J", "jump to whoever waits", true),
@@ -883,8 +1008,9 @@ mod tests {
         deck.mode = Mode::NewKind;
         let rows = rows(&deck, 80, 24);
         let (dialog, places) = new_agent_places(Rect::new(0, 0, 80, 24), &deck);
-        assert_eq!(places.len(), Kind::ALL.len());
-        for (kind, (key, row)) in Kind::ALL.into_iter().zip(places) {
+        let kinds = Kind::ALL.into_iter().chain([Kind::Command]);
+        assert_eq!(places.len(), kinds.clone().count());
+        for (kind, (key, row)) in kinds.zip(places) {
             assert!(rows[usize::from(row.y)].contains(kind.label()), "{kind:?}");
             assert_eq!(key, KeyCode::Char(kind_key(kind).chars().next().unwrap()));
             assert_eq!(dialog.intersection(row), row);
@@ -976,6 +1102,8 @@ mod tests {
             cwd: "/tmp".into(),
             name: None,
             session: None,
+            command: Vec::new(),
+            agent: None,
         };
         let last = crate::layout::Layout {
             version: crate::layout::VERSION,

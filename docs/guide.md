@@ -51,13 +51,33 @@ If a daemon is already running, the panes are added to its deck.
 When a program ends, its pane stays with its last screen and exit code until you close it (`Alt+W`) or start it
 again (`Alt+R`).
 
+### Any command
+
+A pane can run any program: a dev server, a test watcher, an agent that StallDeck has no kind for. On the
+command line it goes after `--`, and runs in the current folder:
+
+```sh
+stalldeck -- npm run dev
+stalldeck claude shell -- cargo watch -x test
+```
+
+Inside, press `Alt+N` then `r`, type the program and its arguments, and choose the folder. The line is split into
+words as a shell would split it, with quotes and `\`, and nothing else is done with it: no variables, `~`, `*`,
+pipes or `;`. StallDeck starts the program with exactly those words. For what only a shell can do, say so
+yourself: `sh -c 'npm run build && npm start'`.
+
+The pane is named after the program, shows its exit code when it ends and runs the same words again with
+`Alt+R`. It has no session to resume and no state to read: it says running or exited, and what the program
+reports of itself (`OSC 7501`, notifications, the bell). A daemon from an older version cannot run a command:
+end it with `stalldeck kill-server`.
+
 ## Keys
 
 These work at any time, except while a dialog is open:
 
 | Key | Action |
 |---|---|
-| `Alt+N` | new pane: `c` Claude, `g` Gemini, `x` Codex, `a` agy, `o` opencode, `s` shell |
+| `Alt+N` | new pane: `c` Claude, `g` Gemini, `x` Codex, `a` agy, `o` opencode, `s` shell, `r` a command |
 | `Alt+↑` `Alt+↓` | previous, next pane |
 | `Alt+1` to `Alt+9` | go to that pane |
 | `Alt+J` | go to the pane that has needed you longest, then to the next one, then to those at a limit |
@@ -364,7 +384,8 @@ What happens at logout depends on your system. One that ends your processes then
 
 ## Layouts and resuming
 
-A layout is the set of open panes: kind, folder, name and session of each, and how you were looking at them.
+A layout is the set of open panes: kind, folder, name and session of each (of a command, its words), and how you
+were looking at them.
 `Ctrl-]` `w` saves one under a name. The daemon keeps two by itself:
 
 - `last` always holds the panes that are open now, or were open last.
@@ -382,6 +403,12 @@ On an empty deck the welcome screen offers the last panes too: `r` reopens them 
 
 A layout opens only while the deck is empty. With panes open, close them or run `stalldeck kill-server` first. A pane
 whose folder is gone or whose program cannot start is skipped, and the alert log says so.
+
+A layout with commands runs programs that somebody chose when it was saved, and a layout is a file that anyone
+who can write to your home folder can change. So StallDeck lists each command, with its folder, and runs none
+until you press `y`; it takes the `y` once the end of the list has been on the screen. Any other key opens
+nothing of that layout. If the file changes between the question and your answer, you are asked to load it again.
+This holds for `last` too, so `r` on the empty deck asks the same.
 
 How each agent resumes:
 

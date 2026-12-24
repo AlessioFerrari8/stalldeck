@@ -92,7 +92,7 @@ fn entry_lines(info: &Info, width: usize, short: bool, now: DateTime<Utc>, zone:
     let (mark, style) = info.mark();
     let (context, how_full) = info.context().unwrap_or_default();
     let context = Span::styled(context, how_full);
-    let kind = Span::styled(info.kind.label(), theme::muted());
+    let kind = Span::styled(info.label(), theme::muted());
     // The bar, the mark and the blank after it; the blank before what is on the right, and the one after it.
     let room = |right: &Span| width.saturating_sub(INDENT + 2 + right.width() + 2);
     let name_style = if info.focused { theme::bold() } else { Style::new() };
@@ -225,6 +225,7 @@ mod tests {
             session: None,
             ctx_level: 0,
             busy: None,
+            command: None,
             reported: None,
             failed: false,
             finished: false,

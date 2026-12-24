@@ -7,6 +7,7 @@ pub mod sidebar;
 pub mod theme;
 
 use crate::app::{Deck, Ending, Mode};
+use crate::command::CommandLine;
 use crate::model::{self as fmt, Session, Status};
 use crate::platform;
 use crate::pty::Kind;
@@ -290,6 +291,8 @@ pub struct Info {
     pub ctx_level: u8,
     /// `PaneState::busy`.
     pub busy: Option<bool>,
+    /// What it runs, when it is a command.
+    pub command: Option<CommandLine>,
     /// What its program says it does (spec §3.4).
     pub reported: Option<Status>,
     /// Its program says that it failed.
@@ -311,6 +314,19 @@ impl Info {
             1..=9 => format!("{} ", self.number),
             _ => String::new(),
         }
+    }
+
+    /// What names it where a kind is named: its kind, or for a command the program or the custom agent.
+    pub fn label(&self) -> String {
+        match &self.command {
+            Some(command) => command.label(),
+            None => self.kind.label().into(),
+        }
+    }
+
+    /// Whether a restart has no session to go on with.
+    pub fn resumes_nothing(&self) -> bool {
+        matches!(self.kind, Kind::Shell | Kind::Command)
     }
 
     /// The project, when a name stands in for it and says something else.
@@ -393,6 +409,7 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
             let session = deck.remote.session(p.id);
             let report = deck.remote.report(p.id);
             Info {
+                command: deck.remote.command(p.id).cloned(),
                 reported: report.and_then(|r| r.status.clone()),
                 failed: report.is_some_and(|r| r.failed),
                 finished: report.is_some_and(|r| r.finished),
@@ -451,6 +468,13 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     } = &mut deck.mode
     {
         *listed = overlay::leftovers_listed(f.area(), left.len());
+    }
+    // And so are the commands of a layout, which `y` runs once their end has been drawn.
+    if let Mode::Confirm {
+        commands, first, read, ..
+    } = &mut deck.mode
+    {
+        overlay::see_commands(f.area(), commands, first, read);
     }
     // The footer of this frame asks about the clipboard: the next key can answer.
     if deck.lost.is_none() {
@@ -582,7 +606,8 @@ const HINTS_FOUND: &[Hint] = &[
     ("Esc", "back", 9),
 ];
 
-const HINTS_NEW_KIND: &[Hint] = &[("c g x a o s", "start", 9), ("Esc", "cancel", 9)];
+const HINTS_NEW_KIND: &[Hint] = &[("c g x a o s r", "start", 9), ("Esc", "cancel", 9)];
+const HINTS_CONFIRM: &[Hint] = &[("↑↓", "read", 8), ("y", "run them", 9), ("Esc", "do not", 9)];
 const HINTS_NEW_DIR: &[Hint] = &[
     ("⏎", "open", 9),
     ("tab", "complete", 8),
@@ -591,6 +616,7 @@ const HINTS_NEW_DIR: &[Hint] = &[
     ("Esc", "cancel", 9),
 ];
 const HINTS_TYPE_NAME: &[Hint] = &[("⏎", "save", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
+const HINTS_TYPE_COMMAND: &[Hint] = &[("⏎", "go on", 9), ("^U", "clear", 5), ("Esc", "cancel", 9)];
 const HINTS_LOG: &[Hint] = &[("↑↓", "move", 9), ("⏎", "go to pane", 8), ("Esc", "close", 9)];
 /// The same without a daemon.
 const HINTS_LOST: &[Hint] = &[("r", "reconnect", 9), ("q", "quit", 9)];
@@ -608,6 +634,8 @@ fn dialog_footer(mode: &Mode) -> Option<(&'static str, &'static [Hint])> {
         Mode::NewKind => ("New agent", HINTS_NEW_KIND),
         Mode::NewDir { .. } => ("New agent", HINTS_NEW_DIR),
         Mode::Rename { .. } => ("Rename", HINTS_TYPE_NAME),
+        Mode::NewCommand { .. } => ("New command", HINTS_TYPE_COMMAND),
+        Mode::Confirm { .. } => ("Layout", HINTS_CONFIRM),
         Mode::SaveLayout { .. } => ("Save", HINTS_TYPE_NAME),
         Mode::Log { .. } => ("Alerts", HINTS_LOG),
         Mode::Costs => ("Costs", HINTS_ANY_KEY),
@@ -863,7 +891,7 @@ fn chord_row(deck: &Deck, width: usize) -> Option<(Option<Label>, Vec<&'static H
     let (label, hints) = if deck.zoom && deck.grid {
         (Some(("Zoomed", theme::loud(t.accent))), HINTS_NORMAL)
     } else if let Some(pane) = deck.focused_pane().filter(|p| p.exited) {
-        let hints = if pane.kind == Kind::Shell {
+        let hints = if matches!(pane.kind, Kind::Shell | Kind::Command) {
             HINTS_EXITED_SHELL
         } else {
             HINTS_EXITED
@@ -976,6 +1004,7 @@ mod tests {
             session: session.cloned(),
             ctx_level: 0,
             busy,
+            command: None,
             reported: None,
             failed: false,
             finished: false,
@@ -1014,6 +1043,7 @@ mod tests {
             session: None,
             ctx_level: 0,
             busy: None,
+            command: None,
             reported: Some(reported),
             failed,
             finished: false,
@@ -1044,6 +1074,7 @@ mod tests {
             session: None,
             ctx_level: 0,
             busy: None,
+            command: None,
             reported: Some(Status::Idle),
             failed,
             finished,

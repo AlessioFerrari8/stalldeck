@@ -16,9 +16,9 @@ use crate::limits::tap::{parse_payload, write_state};
 use crate::model::{Session, Status};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
-    ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView, MarkOp,
-    Motion, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, PickUnit, REPORT_MINOR, ReplyBody, Request,
-    TermCaps, UiState, WireKind, decode, read_frame, write_frame,
+    COMMAND_MINOR, ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView,
+    MarkOp, Motion, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, PickUnit, REPORT_MINOR, ReplyBody,
+    Request, TermCaps, UiState, WireKind, decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
 use crate::screen::TURN_WITHIN;
@@ -1682,6 +1682,8 @@ fn save(dir: &TempDir, name: &str, folders: &[&str], focus: usize) {
         cwd: folder.into(),
         name: None,
         session: None,
+        command: Vec::new(),
+        agent: None,
     };
     save_panes(dir, name, folders.iter().map(pane).collect(), focus);
 }
@@ -1968,6 +1970,8 @@ fn a_layout_of_endless_texts_harms_no_client() {
         cwd: temp().into(),
         name: None,
         session: None,
+        command: Vec::new(),
+        agent: None,
     };
     let kind = SavedPane {
         kind: huge.clone(),
@@ -4350,4 +4354,196 @@ fn what_a_program_copies_is_sent_to_the_clients() {
         _ => None,
     });
     assert_eq!(text, "hi");
+}
+
+// Commands of their own.
+
+/// The words of a command that runs `script`, which finds `words` as its `$1` and on.
+fn words_of(script: &str, words: &[&str]) -> Option<Vec<String>> {
+    let (program, mut args) = testing::script(script, None)?;
+    args.extend(["_"].iter().chain(words).map(|w| w.to_string()));
+    Some([program].into_iter().chain(args).collect())
+}
+
+fn new_command(argv: &[String], agent: Option<&str>) -> Request {
+    Request::NewCommand {
+        cwd: temp(),
+        argv: argv.to_vec(),
+        agent: agent.map(String::from),
+        name: None,
+        env: vec![],
+        size: SIZE,
+    }
+}
+
+/// A client of protocol 2.`minor`.
+fn client_of(daemon: &Running, minor: u16) -> TestClient {
+    let conn = connect(daemon);
+    write_frame(&conn, &hello(PROTO_MAJOR, minor)).unwrap();
+    next_frame(&conn).unwrap();
+    TestClient::over(conn)
+}
+
+/// What the screen of `pane` shows, read until it has `needle`.
+fn prints(client: &mut TestClient, pane: PaneId, needle: &str) {
+    client.show(&[pane], SIZE);
+    client.picture_until(pane, needle, |p| p.rows().iter().any(|row| row.contains(needle)));
+}
+
+#[test]
+fn any_command_runs_in_a_pane_with_its_words_and_its_exit_code() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    // Each word arrives as it was given: no shell of stalldeck's has been at it.
+    let Some(argv) = words_of("printf '<%s>' \"$@\"; exit 3", &["a b", "$HOME;*"]) else {
+        return;
+    };
+    let asked = client.request(new_command(&argv, None));
+    let (mut commands, mut answer) = (None, None);
+    while commands.is_none() || answer.is_none() {
+        match client.recv().expect("still there") {
+            DaemonMsg::Commands(all) if !all.is_empty() => commands = Some(all),
+            DaemonMsg::Reply { id, result } if id == asked => answer = Some(result),
+            _ => {}
+        }
+    }
+    let pane = pane_of(answer.unwrap());
+    let commands = commands.unwrap();
+    assert_eq!((commands.len(), commands[0].pane, &commands[0].argv), (1, pane, &argv));
+    prints(&mut client, pane, "<a b><$HOME;*>");
+    client.panes_until("its exit code", |panes| {
+        panes
+            .iter()
+            .any(|p| p.id == pane && p.exit_code == Some(3) && p.kind == WireKind::Command)
+    });
+
+    // A restart runs the same words again, in a pane that is told of as well.
+    let again = pane_of(client.ask(restart(pane)));
+    client.panes_until("the new pane", |panes| ids(panes) == [again]);
+    prints(&mut client, again, "<a b><$HOME;*>");
+    assert_eq!(
+        daemon.with_hub(|hub, _| hub.commands().map(|(id, r)| (id, r.argv.clone())).collect::<Vec<_>>()),
+        [(again, argv)]
+    );
+}
+
+#[test]
+fn a_command_that_cannot_be_one_is_refused() {
+    let daemon = daemon();
+    let mut client = TestClient::attach(&daemon);
+    for argv in [vec![], vec![String::new()], vec!["a".to_string(); 101]] {
+        assert!(client.ask(new_command(&argv, None)).is_err(), "{}", argv.len());
+    }
+    let no_such = vec!["/nonexistent/program".to_string()];
+    let refused = client.ask(new_command(&no_such, None)).unwrap_err();
+    assert!(refused.contains("/nonexistent/program"), "{refused}");
+    // Nor is the kind one that a plain new pane can have.
+    let refused = client.ask(new_pane(WireKind::Command, vec![])).unwrap_err();
+    assert!(refused.contains("needs its command"), "{refused}");
+    assert!(daemon.with_hub(|hub, _| hub.panes.is_empty()));
+}
+
+#[test]
+fn a_layout_with_commands_runs_them_only_once_they_are_confirmed() {
+    let dir = TempDir::new("confirm");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut client = TestClient::attach(&daemon);
+    let Some(argv) = words_of("echo ran-\"$1\"; exec cat", &["it"]) else {
+        return;
+    };
+    let command = SavedPane {
+        kind: "command".into(),
+        cwd: temp().into(),
+        name: Some("dev".into()),
+        session: None,
+        command: argv.clone(),
+        agent: None,
+    };
+    save_panes(&dir, "work", vec![command.clone()], 0);
+
+    let Ok(ReplyBody::Confirm(commands)) = client.ask(load("work")) else {
+        panic!("it asks first");
+    };
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        (&commands[0].argv, &commands[0].cwd, commands[0].name.as_deref()),
+        (&argv, &temp(), Some("dev"))
+    );
+    assert!(daemon.with_hub(|hub, _| hub.panes.is_empty()), "nothing has run");
+
+    let confirmed = |commands| Request::LoadConfirmed {
+        name: "work".into(),
+        resume: false,
+        env: vec![],
+        size: SIZE,
+        commands,
+    };
+    // What was read is not what the file has any more.
+    let mut other = command.clone();
+    other.command.push("more".into());
+    save_panes(&dir, "work", vec![other], 0);
+    let refused = client.ask(confirmed(commands.clone())).unwrap_err();
+    assert!(refused.contains("has changed"), "{refused}");
+    assert!(daemon.with_hub(|hub, _| hub.panes.is_empty()));
+
+    save_panes(&dir, "work", vec![command], 0);
+    assert!(matches!(client.ask(confirmed(commands)), Ok(ReplyBody::Loaded { .. })));
+    let pane = daemon.with_hub(|hub, _| hub.panes[0].id);
+    prints(&mut client, pane, "ran-it");
+
+    // And the layout that is saved of it has the words, not a line.
+    let saved = client.ask(Request::SaveLayout { name: "again".into() });
+    assert!(matches!(saved, Ok(ReplyBody::Saved(_))), "{saved:?}");
+    let again = layout::load(dir.path(), "again").unwrap();
+    assert_eq!(
+        (again.panes[0].kind.as_str(), &again.panes[0].command),
+        ("command", &argv)
+    );
+}
+
+#[test]
+fn an_older_client_is_shown_a_shell_and_is_refused_a_layout_with_commands() {
+    let dir = TempDir::new("confirm-old");
+    let daemon = start(quiet(), SOON, |hub| hub.layouts_dir = Some(dir.path().into()));
+    let mut old = client_of(&daemon, COMMAND_MINOR - 1);
+    let Some(argv) = words_of("exec cat", &[]) else {
+        return;
+    };
+    let command = SavedPane {
+        kind: "command".into(),
+        cwd: temp().into(),
+        name: None,
+        session: None,
+        command: argv.clone(),
+        agent: None,
+    };
+    save_panes(&dir, "work", vec![command], 0);
+    let refused = old.ask(load("work")).unwrap_err();
+    assert!(refused.contains("cannot show"), "{refused}");
+    assert!(daemon.with_hub(|hub, _| hub.panes.is_empty()));
+
+    // What a newer client starts it is told of as a shell, and it hears nothing it cannot read.
+    let mut new = TestClient::attach(&daemon);
+    pane_of(new.ask(new_command(&argv, None)));
+    let mut kinds = Vec::new();
+    old.recv_until("the pane", |msg| {
+        assert!(!matches!(msg, DaemonMsg::Commands(_)), "{msg:?}");
+        match msg {
+            DaemonMsg::Panes(panes) if !panes.is_empty() => {
+                kinds = panes.iter().map(|p| p.kind).collect();
+                Some(())
+            }
+            _ => None,
+        }
+    });
+    assert_eq!(kinds, [WireKind::Shell]);
+
+    // One that attaches now is told what runs before it is told of the panes.
+    let mut late = client_of(&daemon, COMMAND_MINOR);
+    let first = late.recv_until("the panes", |msg| match msg {
+        DaemonMsg::Commands(_) => Some(true),
+        DaemonMsg::Panes(_) => Some(false),
+        _ => None,
+    });
+    assert!(first, "the commands come first");
 }

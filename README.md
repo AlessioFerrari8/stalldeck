@@ -31,6 +31,8 @@ Rust and runs on Linux.
   warning at 85 % and 95 % of the context window.
 - **Shows usage limits.** What each agent says of its own limits, at the bottom of the list: a percentage where
   the agent gives one, a hit where it only says that, and `no data` otherwise. You are warned at 80 % and 95 %.
+- **Runs your other programs too.** A dev server, a test watcher or an agent StallDeck does not know gets a
+  pane of its own, with its exit code and a restart: `stalldeck -- npm run dev`, or `r` in the new pane dialog.
 - **Brings your panes back.** After a reboot, press `r` on the empty deck to reopen the last panes, with their
   sessions resumed. You can also save layouts by name.
 - **Runs real terminals.** Colours, scrollback, paste and full-screen programs work. Look at one pane at a time
@@ -84,6 +86,7 @@ stalldeck                                  # an empty deck; Alt+N opens a pane
 stalldeck claude codex                     # two panes in the current folder
 stalldeck claude:~/api claude:~/web shell  # a folder for each pane
 stalldeck claude:~/api=review              # and a name
+stalldeck -- npm run dev                   # any program, in a pane of its own
 ```
 
 1. Press `Alt+N`, choose an agent, confirm the folder with `Enter`.

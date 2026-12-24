@@ -1,6 +1,7 @@
 //! Deck state and key handling. The terminal and the event loop live in main.rs.
 
 use crate::client::{self, AHEAD, Effect, End, Incoming, Link, Remote};
+use crate::command::{self, CommandLine};
 use crate::emu::PICK_MAX;
 use crate::hub::{self, LogEntry, LogLevel, View, plain};
 use crate::kept::COMMAND_MAX;
@@ -9,8 +10,8 @@ use crate::layout;
 use crate::model::PaneState;
 use crate::platform;
 use crate::proto::{
-    ClientMsg, DaemonMsg, Leftover, MARK_MINOR, MarkOp, Motion, PaneId, PickUnit, REPORT_MINOR, ReplyBody, Request,
-    UiState, WHEEL_MINOR, WireLeftoverEnd,
+    COMMAND_MINOR, ClientMsg, DaemonMsg, LayoutCommandView, Leftover, MARK_MINOR, MarkOp, Motion, PaneId, PickUnit,
+    REPORT_MINOR, ReplyBody, Request, UiState, WHEEL_MINOR, WireLeftoverEnd,
 };
 use crate::pty::Kind;
 use anyhow::{Context, Result, bail};
@@ -64,6 +65,8 @@ pub enum Mode {
     /// of the input, or whole recent directories.
     NewDir {
         kind: Kind,
+        /// What it is to run, for a [`Kind::Command`].
+        runs: Option<CommandLine>,
         input: String,
         cands: Vec<String>,
         sel: Option<usize>,
@@ -72,6 +75,19 @@ pub enum Mode {
     /// Typing a new name for the focused pane.
     Rename {
         input: String,
+    },
+    /// Typing the command a new pane is to run.
+    NewCommand {
+        input: String,
+    },
+    /// Asking before a layout runs `commands` of its own. `first` is the first line of the list that is shown,
+    /// and `read` once its last one has been on the screen: only then does `y` count.
+    Confirm {
+        name: String,
+        resume: bool,
+        commands: Vec<LayoutCommandView>,
+        first: usize,
+        read: bool,
     },
     /// Typing the name to save the deck's layout under.
     SaveLayout {
@@ -205,7 +221,10 @@ enum Asked {
         focus: bool,
     },
     /// A layout, whose view this deck takes on.
-    Load,
+    Load {
+        name: String,
+        resume: bool,
+    },
     /// Another change of the panes.
     Panes,
     Rename,
@@ -225,7 +244,7 @@ impl Asked {
     fn holds_input(&self) -> bool {
         matches!(
             self,
-            Asked::NewPane { .. } | Asked::Load | Asked::Panes | Asked::Leftovers
+            Asked::NewPane { .. } | Asked::Load { .. } | Asked::Panes | Asked::Leftovers
         )
     }
 }
@@ -273,6 +292,12 @@ enum Typed {
     Key(KeyEvent),
     Paste(String),
 }
+
+/// The key of the new pane dialog that asks for a command to run.
+pub const COMMAND_KEY: char = 'r';
+
+/// How many lines of the commands of a layout a page is.
+const CONFIRM_PAGE: usize = 8;
 
 /// The longest reason for a lost connection, in characters.
 const LOST_MAX: usize = 300;
@@ -355,8 +380,21 @@ pub struct Deck {
     held: Vec<Typed>,
     /// A pane to be focused as soon as it is in the list.
     awaited: Option<PaneId>,
+    /// The panes asked for together with a layout that waits to be confirmed: a layout opens only where there
+    /// are none, so they come after it.
+    after_load: Vec<Opening>,
     /// The pane the rename dialog was opened for: another client can close it meanwhile.
     renaming: Option<PaneId>,
+}
+
+/// A pane that is to be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opening {
+    pub kind: Kind,
+    /// What it runs, for a [`Kind::Command`].
+    pub runs: Option<CommandLine>,
+    pub cwd: PathBuf,
+    pub name: Option<String>,
 }
 
 /// A program's request to set the clipboard that waits for the user's word.
@@ -474,6 +512,7 @@ impl Deck {
             refusal: None,
             held: Vec::new(),
             awaited: None,
+            after_load: Vec::new(),
             renaming: None,
         }
     }
@@ -487,6 +526,7 @@ impl Deck {
         (self.mode, self.unread) = (Mode::Normal, 0);
         (self.lost, self.flash, self.refusal) = (None, None, None);
         (self.awaited, self.renaming) = (None, None);
+        self.after_load.clear();
         (self.wish, self.pending_copy) = (None, None);
         (self.grip, self.highlight, self.copied) = (None, None, None);
         self.copy_asked.clear();
@@ -810,7 +850,24 @@ impl Deck {
                     self.drop_held("the new pane is closed");
                 }
             }
-            (Asked::Load, Ok(ReplyBody::Loaded { ui })) => self.start_from(ui.into()),
+            (Asked::Load { .. }, Ok(ReplyBody::Loaded { ui })) => {
+                self.start_from(ui.into());
+                self.open_after_load(false);
+            }
+            (Asked::Load { name, resume }, Ok(ReplyBody::Confirm(commands))) => {
+                // Typed before the commands could be read: none of it is an answer, and no pane is to get it.
+                if !self.held.is_empty() {
+                    self.held.clear();
+                    self.flash("what you typed is dropped: it was before the commands");
+                }
+                self.mode = Mode::Confirm {
+                    name,
+                    resume,
+                    commands,
+                    first: 0,
+                    read: false,
+                };
+            }
             (Asked::Save { name, replaces: false }, Ok(_)) => self.flash(format!("layout saved as {name}")),
             (Asked::Save { name, replaces: true }, Ok(_)) => {
                 self.flash(format!("layout {name} saved over the one of that name"))
@@ -824,6 +881,9 @@ impl Deck {
                     false => self.flash(why.clone()),
                 }
                 self.refusal = Some(why);
+                if matches!(asked, Asked::Load { .. }) {
+                    self.open_after_load(true);
+                }
             }
         }
     }
@@ -967,19 +1027,78 @@ impl Deck {
         FLASH_FOR.checked_sub(at.elapsed())
     }
 
-    /// Has `kind` started in `cwd`, in a pane called `name` which, with `focus`, is focused when it is there.
-    /// A relative `cwd` is taken from the folder the deck was started in and sent absolute: the daemon has
-    /// another one, and a saved layout opens the same folders wherever it is restored from.
-    pub fn open_pane(&mut self, kind: Kind, cwd: &Path, name: Option<String>, focus: bool) -> Result<()> {
+    /// Has `opening` done at once, or after the layout that waits to be confirmed.
+    pub fn open_when_loaded(&mut self, opening: Opening) {
+        self.after_load.push(opening);
+    }
+
+    /// Whether a layout waits for the user to say that its commands may run.
+    pub fn asks_to_run(&self) -> bool {
+        matches!(self.mode, Mode::Confirm { .. })
+    }
+
+    /// Opens the panes that were asked for beside a layout, now that it is loaded or is not going to be.
+    /// With `focus` the first of them gets it.
+    fn open_after_load(&mut self, mut focus: bool) {
+        for opening in std::mem::take(&mut self.after_load) {
+            match self.open(opening, focus) {
+                Ok(()) => focus = false,
+                Err(e) => self.flash(format!("{e:#}")),
+            }
+        }
+    }
+
+    /// Has `opening` done, in a pane that is focused when it is there, with `focus`.
+    pub fn open(&mut self, opening: Opening, focus: bool) -> Result<()> {
+        let Opening { kind, runs, cwd, name } = opening;
+        match runs {
+            Some(runs) => self.open_command(runs, &cwd, name, focus),
+            None => self.open_pane(kind, &cwd, name, focus),
+        }
+    }
+
+    /// The folder `cwd` as the daemon is sent it. A relative one is taken from the folder the deck was started in.
+    fn folder_to_send(&self, cwd: &Path) -> Result<String> {
         let joined = self.launch_cwd.join(cwd);
         let cwd = std::path::absolute(&joined).unwrap_or(joined);
         let Some(cwd) = cwd.to_str() else {
             let shown = plain(&cwd.to_string_lossy(), usize::MAX);
             bail!("{shown} cannot be sent to the daemon: its name is not UTF-8");
         };
+        Ok(cwd.into())
+    }
+
+    /// Has `runs` started in `cwd`, as `open_pane` does with a kind.
+    pub fn open_command(&mut self, runs: CommandLine, cwd: &Path, name: Option<String>, focus: bool) -> Result<()> {
+        self.runs_commands()?;
+        runs.check()?;
+        let req = Request::NewCommand {
+            cwd: self.folder_to_send(cwd)?,
+            argv: runs.argv,
+            agent: runs.agent,
+            name,
+            env: self.env.clone(),
+            size: self.pane_size,
+        };
+        self.ask(Asked::NewPane { focus }, req);
+        Ok(())
+    }
+
+    /// That the daemon can start a command of its own.
+    fn runs_commands(&self) -> Result<()> {
+        if self.remote.minor < COMMAND_MINOR {
+            bail!("the running daemon is too old to run commands: end it with stalldeck kill-server");
+        }
+        Ok(())
+    }
+
+    /// Has `kind` started in `cwd`, in a pane called `name` which, with `focus`, is focused when it is there.
+    /// A relative `cwd` is taken from the folder the deck was started in and sent absolute: the daemon has
+    /// another one, and a saved layout opens the same folders wherever it is restored from.
+    pub fn open_pane(&mut self, kind: Kind, cwd: &Path, name: Option<String>, focus: bool) -> Result<()> {
         let req = Request::NewPane {
             kind: kind.into(),
-            cwd: cwd.into(),
+            cwd: self.folder_to_send(cwd)?,
             name,
             args: Vec::new(),
             env: self.env.clone(),
@@ -997,7 +1116,52 @@ impl Deck {
             env: self.env.clone(),
             size: self.pane_size,
         };
-        self.ask(Asked::Load, req);
+        let name = name.into();
+        self.ask(Asked::Load { name, resume }, req);
+    }
+
+    /// The keys of the question whether the commands of a layout may run: ↑↓ and the pages move through them,
+    /// `y` says yes once the last line has been seen, and any other key says no.
+    fn on_confirm_key(&mut self, key: KeyEvent) {
+        let yes = is_yes(&key);
+        let Mode::Confirm {
+            name,
+            resume,
+            commands,
+            first,
+            read,
+        } = &mut self.mode
+        else {
+            return;
+        };
+        match key.code {
+            // The drawing keeps it from going past the last line.
+            KeyCode::Down => *first = first.saturating_add(1),
+            KeyCode::Up => *first = first.saturating_sub(1),
+            KeyCode::PageDown => *first = first.saturating_add(CONFIRM_PAGE),
+            KeyCode::PageUp => *first = first.saturating_sub(CONFIRM_PAGE),
+            _ if yes && !*read => {}
+            _ if yes => {
+                let req = Request::LoadConfirmed {
+                    name: name.clone(),
+                    resume: *resume,
+                    env: self.env.clone(),
+                    size: self.pane_size,
+                    commands: std::mem::take(commands),
+                };
+                let asked = Asked::Load {
+                    name: std::mem::take(name),
+                    resume: *resume,
+                };
+                self.mode = Mode::Normal;
+                self.ask(asked, req);
+            }
+            _ => {
+                self.mode = Mode::Normal;
+                self.flash("the layout was not opened");
+                self.open_after_load(true);
+            }
+        }
     }
 
     pub fn close_focused(&mut self) {
@@ -1166,25 +1330,53 @@ impl Deck {
             }
             Mode::NewKind => {
                 self.mode = Mode::Normal;
-                if let KeyCode::Char(c) = key.code
+                if key.code == KeyCode::Char(COMMAND_KEY) {
+                    match self.runs_commands() {
+                        Ok(()) => self.mode = Mode::NewCommand { input: String::new() },
+                        Err(e) => self.flash(format!("{e:#}")),
+                    }
+                } else if let KeyCode::Char(c) = key.code
                     && let Some(kind) = Kind::parse(&c.to_string())
                 {
                     if !self.available(kind) {
                         self.flash(format!("{} is not on PATH", kind.label()));
                         return Action::None;
                     }
-                    let dir = self
-                        .focused_pane()
-                        .map(|p| p.cwd.clone())
-                        .unwrap_or_else(|| self.launch_cwd.clone());
-                    self.mode = Mode::NewDir {
-                        kind,
-                        input: dir.display().to_string(),
-                        cands: Vec::new(),
-                        sel: None,
-                        recent: false,
-                    };
+                    self.ask_folder(kind, None);
                 }
+                Action::None
+            }
+            Mode::NewCommand { mut input } => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Enter => match command::split(&input) {
+                        Ok(argv) => {
+                            let runs = CommandLine { argv, agent: None };
+                            match runs.check() {
+                                Ok(()) => self.ask_folder(Kind::Command, Some(runs)),
+                                // The dialog stays open, so the line can be fixed.
+                                Err(e) => self.flash(format!("{e:#}")),
+                            }
+                        }
+                        Err(e) => self.flash(format!("{e:#}")),
+                    },
+                    KeyCode::Backspace => {
+                        input.pop();
+                        self.mode = Mode::NewCommand { input };
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.mode = Mode::NewCommand { input: String::new() };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+                        input.push(c);
+                        self.mode = Mode::NewCommand { input };
+                    }
+                    _ => {}
+                }
+                Action::None
+            }
+            Mode::Confirm { .. } => {
+                self.on_confirm_key(key);
                 Action::None
             }
             Mode::NewDir { .. } => {
@@ -1290,6 +1482,22 @@ impl Deck {
         }
     }
 
+    /// Opens the dialog that asks in which folder the new pane starts, that of the focused pane to begin with.
+    fn ask_folder(&mut self, kind: Kind, runs: Option<CommandLine>) {
+        let dir = self
+            .focused_pane()
+            .map(|p| p.cwd.clone())
+            .unwrap_or_else(|| self.launch_cwd.clone());
+        self.mode = Mode::NewDir {
+            kind,
+            runs,
+            input: dir.display().to_string(),
+            cands: Vec::new(),
+            sel: None,
+            recent: false,
+        };
+    }
+
     /// The dialog of the programs left running: `y` ends those on the screen, once, and any other key
     /// closes it.
     fn on_leftovers_key(&mut self, key: KeyEvent) {
@@ -1320,6 +1528,7 @@ impl Deck {
     fn on_new_dir_key(&mut self, key: KeyEvent) {
         let Mode::NewDir {
             kind,
+            runs,
             mut input,
             mut cands,
             mut sel,
@@ -1338,8 +1547,14 @@ impl Deck {
             }
             KeyCode::Enter => {
                 self.mode = Mode::Normal;
-                let dir = expand_home(input.trim());
-                if let Err(e) = self.open_pane(kind, &dir, None, true) {
+                let cwd = expand_home(input.trim());
+                let opening = Opening {
+                    kind,
+                    runs,
+                    cwd,
+                    name: None,
+                };
+                if let Err(e) = self.open(opening, true) {
                     self.flash(format!("{e:#}"));
                 }
                 return;
@@ -1391,6 +1606,7 @@ impl Deck {
         }
         self.mode = Mode::NewDir {
             kind,
+            runs,
             input,
             cands,
             sel,
@@ -2028,6 +2244,10 @@ impl Deck {
                 (*cands, *sel, *recent) = (Vec::new(), None, false);
             }
             Mode::SaveLayout { input } => input.extend(text.trim().chars().filter(|c| !c.is_control())),
+            // A command of several lines is one line with blanks, which part words the same.
+            Mode::NewCommand { input } => {
+                input.extend(text.trim().chars().map(|c| if c.is_control() { ' ' } else { c }))
+            }
             Mode::Rename { input } => input.extend(text.chars().filter(|c| !c.is_control())),
             Mode::Search { input, .. } => {
                 let room = SEARCH_CHARS.saturating_sub(input.chars().count());
@@ -2134,6 +2354,7 @@ mod tests {
     use crate::hub::LOG_CAP;
     use crate::layout::{Layout, SavedPane};
     use crate::platform::testing::{self, TempDir, in_thread};
+    use crate::proto::PaneCommandView;
     use crate::proto::{
         FRAME_MAX, FrameMsg, HandshakeAnswer, LimitsView, LogEntryView, PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR,
         PaneMeta, StatsView, WireKind, WireLevel, read_frame, write_frame,
@@ -3534,6 +3755,7 @@ mod tests {
         let mut deck = deck();
         deck.mode = Mode::NewDir {
             kind: Kind::Shell,
+            runs: None,
             input: format!("{t}/a"),
             cands: vec![],
             sel: None,
@@ -3567,6 +3789,7 @@ mod tests {
     fn new_dir(input: &str) -> Mode {
         Mode::NewDir {
             kind: Kind::Shell,
+            runs: None,
             input: input.into(),
             cands: vec![],
             sel: None,
@@ -3631,6 +3854,8 @@ mod tests {
             cwd: std::env::temp_dir(),
             name: None,
             session: None,
+            command: Vec::new(),
+            agent: None,
         };
         let last = Layout {
             version: layout::VERSION,
@@ -4559,5 +4784,214 @@ mod tests {
         d.hears(DaemonMsg::Reply { id, result });
         assert_eq!(d.current_flash(), Some("4242 had ended already"));
         assert_eq!(d.mode, Mode::Normal);
+    }
+
+    /// A deck whose daemon runs commands.
+    fn newer(panes: &[PaneId]) -> Deck {
+        let mut d = deck_with(panes);
+        d.remote.minor = COMMAND_MINOR;
+        d
+    }
+
+    fn enter(d: &mut Deck) {
+        d.on_key(KeyCode::Enter.into());
+    }
+
+    #[test]
+    fn the_new_pane_dialog_asks_for_a_command_and_then_for_its_folder() {
+        let mut d = newer(&[1]);
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('r'));
+        assert_eq!(d.mode, Mode::NewCommand { input: String::new() });
+        types(&mut d, "npm run 'a b");
+        enter(&mut d);
+        assert!(
+            matches!(&d.mode, Mode::NewCommand { input } if input == "npm run 'a b"),
+            "it stays to be fixed"
+        );
+        assert_eq!(d.current_flash(), Some("a ' is not closed"));
+        d.on_key(key('\''));
+        enter(&mut d);
+        let Mode::NewDir { kind, runs, input, .. } = d.mode.clone() else {
+            panic!("{:?}", d.mode);
+        };
+        assert_eq!((kind, input.as_str()), (Kind::Command, "/tmp"));
+        assert_eq!(
+            runs.map(|r| r.argv),
+            Some(["npm", "run", "a b"].map(String::from).into())
+        );
+        let shown = d.draw(80, 24);
+        assert!(shown.contains("New npm") && shown.contains("npm run 'a b'"), "{shown}");
+        enter(&mut d);
+        let (_, req) = d.request();
+        let Request::NewCommand {
+            cwd, argv, agent, name, ..
+        } = req
+        else {
+            panic!("{req:?}");
+        };
+        assert_eq!((cwd.as_str(), agent, name), ("/tmp", None, None));
+        assert_eq!(argv, ["npm", "run", "a b"]);
+        assert!(d.holds_input(), "what is typed next is for the new pane");
+    }
+
+    #[test]
+    fn a_daemon_that_is_too_old_is_asked_to_run_no_command() {
+        let mut d = deck_with(&[1]);
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('r'));
+        assert_eq!(d.mode, Mode::Normal);
+        assert!(
+            d.current_flash().unwrap().contains("too old"),
+            "{:?}",
+            d.current_flash()
+        );
+        let runs = CommandLine {
+            argv: vec!["true".into()],
+            agent: None,
+        };
+        assert!(d.open_command(runs, Path::new("/tmp"), None, true).is_err());
+        assert!(d.take_outgoing().is_empty());
+    }
+
+    /// The commands a layout would run, `n` of them.
+    fn commands(n: usize) -> Vec<LayoutCommandView> {
+        let one = |i| LayoutCommandView {
+            cwd: "/work".into(),
+            argv: vec!["sh".into(), "-c".into(), format!("step {i}")],
+            agent: None,
+            name: None,
+        };
+        (0..n).map(one).collect()
+    }
+
+    /// A deck that has been asked whether `n` commands of the layout `work` may run.
+    fn asked_to_run(n: usize) -> Deck {
+        let mut d = newer(&[]);
+        d.load_layout("work", false);
+        d.open_when_loaded(Opening {
+            kind: Kind::Shell,
+            runs: None,
+            cwd: "/tmp".into(),
+            name: None,
+        });
+        d.answer(Ok(ReplyBody::Confirm(commands(n))));
+        d
+    }
+
+    #[test]
+    fn the_commands_of_a_layout_run_only_after_a_yes_to_what_was_seen() {
+        let mut d = asked_to_run(2);
+        assert!(d.asks_to_run());
+        // Typed before they were on the screen: it answers nothing.
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty() && d.asks_to_run());
+        let shown = d.draw(80, 24);
+        for said in [
+            "Layout work runs commands",
+            "in /work",
+            "sh -c 'step 0'",
+            "sh -c 'step 1'",
+            "y runs them",
+        ] {
+            assert!(shown.contains(said), "{said}: {shown}");
+        }
+        d.on_key(key('y'));
+        let (_, req) = d.request();
+        let Request::LoadConfirmed {
+            name, commands: sent, ..
+        } = &req
+        else {
+            panic!("{req:?}");
+        };
+        assert_eq!((name.as_str(), sent), ("work", &commands(2)));
+        assert_eq!(d.mode, Mode::Normal);
+
+        // The panes that were asked for beside it come after it.
+        let mut d = asked_to_run(1);
+        d.draw(80, 24);
+        d.on_key(key('y'));
+        let ui = UiState {
+            focus: None,
+            grid: true,
+            sidebar: true,
+        };
+        d.answer(Ok(ReplyBody::Loaded { ui }));
+        assert!(matches!(d.request().1, Request::NewPane { .. }));
+    }
+
+    #[test]
+    fn any_other_key_runs_no_command_of_a_layout() {
+        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('n')] {
+            let mut d = asked_to_run(1);
+            d.draw(80, 24);
+            d.on_key(code.into());
+            assert_eq!(d.mode, Mode::Normal, "{code:?}");
+            // Only the pane that was asked for beside the layout is opened.
+            assert!(matches!(d.request().1, Request::NewPane { .. }), "{code:?}");
+            assert_eq!(d.current_flash(), Some("the layout was not opened"));
+        }
+    }
+
+    #[test]
+    fn a_list_of_commands_is_read_to_its_end_before_a_yes_counts() {
+        let mut d = asked_to_run(30);
+        let shown = d.draw(80, 20);
+        assert!(shown.contains("step 0") && shown.contains("more lines"), "{shown}");
+        assert!(!shown.contains("step 29"), "{shown}");
+        d.on_key(key('y'));
+        assert!(
+            d.take_outgoing().is_empty() && d.asks_to_run(),
+            "not all of it has been seen"
+        );
+        for _ in 0..30 {
+            d.on_key(KeyCode::PageDown.into());
+            d.draw(80, 20);
+        }
+        let shown = d.draw(80, 20);
+        assert!(shown.contains("step 29") && !shown.contains("more lines"), "{shown}");
+        d.on_key(key('y'));
+        assert!(matches!(d.request().1, Request::LoadConfirmed { .. }));
+    }
+
+    #[test]
+    fn a_screen_too_small_to_show_a_command_takes_no_yes() {
+        let mut d = asked_to_run(1);
+        d.draw(80, 6);
+        d.on_key(key('y'));
+        assert!(d.take_outgoing().is_empty() && d.asks_to_run());
+    }
+
+    #[test]
+    fn what_is_typed_before_the_commands_are_listed_answers_nothing() {
+        let mut d = newer(&[]);
+        d.load_layout("work", false);
+        types(&mut d, "y");
+        d.answer(Ok(ReplyBody::Confirm(commands(1))));
+        assert!(d.asks_to_run());
+        assert!(d.take_outgoing().is_empty());
+        assert!(!d.holds_typing());
+    }
+
+    #[test]
+    fn a_pane_that_runs_a_command_is_named_after_it() {
+        let mut d = newer(&[]);
+        let command = PaneMeta {
+            kind: WireKind::Command,
+            exited: true,
+            exit_code: Some(2),
+            ..meta(1)
+        };
+        d.hears(DaemonMsg::Commands(vec![PaneCommandView {
+            pane: 1,
+            argv: vec!["/usr/bin/cargo".into(), "test".into()],
+            agent: None,
+        }]));
+        d.hears(DaemonMsg::Panes(vec![command]));
+        let shown = d.draw(100, 24);
+        for said in ["cargo", "exited (2)", "Alt+R restart"] {
+            assert!(shown.contains(said), "{said}: {shown}");
+        }
+        assert!(!shown.contains("resume"), "a command has no session: {shown}");
     }
 }

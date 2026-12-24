@@ -258,6 +258,8 @@ mod tests {
                 cwd: folder.into(),
                 name: None,
                 session: None,
+                command: Vec::new(),
+                agent: None,
             }],
             focus: 0,
             grid: false,

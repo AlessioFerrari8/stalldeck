@@ -4,6 +4,7 @@ pub mod app;
 pub mod claims;
 pub mod client;
 pub mod clip;
+pub mod command;
 pub mod context;
 pub mod ctl;
 pub mod daemon;

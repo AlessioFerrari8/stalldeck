@@ -4,8 +4,8 @@ use super::client::Client;
 use crate::hub::{Hub, HubEvent, View};
 use crate::model::pane_status;
 use crate::proto::{
-    DaemonMsg, DaemonOpts, LIMITS_MINOR, LogEntryView, PaneId, PaneMeta, PaneReportView, REPORT_MINOR, SessionView,
-    StatsView, UiState,
+    COMMAND_MINOR, DaemonMsg, DaemonOpts, LIMITS_MINOR, LogEntryView, PaneCommandView, PaneId, PaneMeta,
+    PaneReportView, REPORT_MINOR, SessionView, StatsView, UiState, WireKind,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -32,6 +32,7 @@ pub struct Audience {
     stats: Option<Arc<DaemonMsg>>,
     limits: Arc<DaemonMsg>,
     reports: Arc<DaemonMsg>,
+    commands: Arc<DaemonMsg>,
     /// Alive while a client loads a layout.
     load: Weak<LoadUnderWay>,
 }
@@ -66,6 +67,7 @@ impl Audience {
             stats: stats(hub).map(Arc::new),
             limits: Arc::new(limits(hub)),
             reports: Arc::new(reports(hub)),
+            commands: Arc::new(commands(hub)),
             load: Weak::new(),
         }
     }
@@ -85,7 +87,15 @@ impl Audience {
         // The limits come last: whoever only lists the panes reads up to them. That no program says anything is
         // what a client takes for granted.
         let reports = Some(&self.reports).filter(|r| !matches!(&***r, DaemonMsg::Reports(all) if all.is_empty()));
-        let states = [Some(&self.panes), self.stats.as_ref(), reports, Some(&self.limits)];
+        // Before the panes, so that none of them is ever drawn without the name of what it runs.
+        let commands = Some(&self.commands).filter(|c| !matches!(&***c, DaemonMsg::Commands(all) if all.is_empty()));
+        let states = [
+            commands,
+            Some(&self.panes),
+            self.stats.as_ref(),
+            reports,
+            Some(&self.limits),
+        ];
         for msg in first.into_iter().chain(states.into_iter().flatten().cloned()) {
             if let Some(msg) = fitted(&msg, minor) {
                 client.send(msg);
@@ -168,6 +178,13 @@ impl Audience {
     /// Sends the panes, the reports and the limits if they are not what was last sent. This is also how a change
     /// that is no event is noticed: a title, an exit, a limit that is over.
     pub fn refresh(&mut self, hub: &mut Hub) {
+        // Before the panes, as for one that attaches.
+        let commands = commands(hub);
+        if !same(&self.commands, &commands) {
+            let commands = Arc::new(commands);
+            self.send(&commands);
+            self.commands = commands;
+        }
         let panes = panes(hub);
         if !same(&self.panes, &panes) {
             self.move_focus(&panes);
@@ -255,6 +272,12 @@ impl Audience {
         member.and_then(|m| m.ui).unwrap_or(self.ui)
     }
 
+    /// The minor of the protocol that `client` speaks; 0 for one that is not a member.
+    pub fn minor_of(&self, client: u64) -> u16 {
+        let member = self.members.iter().find(|m| m.client.id == client);
+        member.map_or(0, |m| m.minor)
+    }
+
     /// Lets a layout be loaded while the answer is alive, or `None` while another one is.
     pub fn begin_load(&mut self) -> Option<Arc<LoadUnderWay>> {
         if self.load.strong_count() > 0 {
@@ -289,6 +312,18 @@ fn fitted(msg: &Arc<DaemonMsg>, minor: u16) -> Option<Arc<DaemonMsg>> {
     match &**msg {
         DaemonMsg::Limits(view) if minor < LIMITS_MINOR => Some(Arc::new(DaemonMsg::Limits(view.for_minor(minor)))),
         DaemonMsg::Reports(_) if minor < REPORT_MINOR => None,
+        DaemonMsg::Commands(_) if minor < COMMAND_MINOR => None,
+        // A kind it cannot read would cost it the whole list.
+        DaemonMsg::Panes(panes) if minor < COMMAND_MINOR => {
+            let known = |p: &PaneMeta| match p.kind {
+                WireKind::Command => PaneMeta {
+                    kind: WireKind::Shell,
+                    ..p.clone()
+                },
+                _ => p.clone(),
+            };
+            Some(Arc::new(DaemonMsg::Panes(panes.iter().map(known).collect())))
+        }
         _ => Some(msg.clone()),
     }
 }
@@ -325,6 +360,15 @@ fn panes(hub: &mut Hub) -> DaemonMsg {
 
 fn limits(hub: &Hub) -> DaemonMsg {
     DaemonMsg::Limits((&hub.limits_view(Utc::now())).into())
+}
+
+fn commands(hub: &Hub) -> DaemonMsg {
+    let all = hub.commands().map(|(pane, runs)| PaneCommandView {
+        pane,
+        argv: runs.argv.clone(),
+        agent: runs.agent.clone(),
+    });
+    DaemonMsg::Commands(all.collect())
 }
 
 fn reports(hub: &Hub) -> DaemonMsg {

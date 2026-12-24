@@ -7,6 +7,9 @@ All notable changes to this project are written down here. The format follows
 
 ### Added
 
+- Any command as a pane: `r` in the new pane dialog, or `stalldeck -- program args`, with its exit code and a
+  restart. It is kept in layouts as a list of words, and a layout that would run commands lists them and asks
+  first. A daemon from before this version has to be restarted for it.
 - Copy from a pane: drag with the mouse, without `Shift` (double click for a word, triple for a line), or
   `Ctrl-] v` for a copy mode with the keys. Wrapped lines are joined. In a terminal the text goes to the terminal
   (`OSC 52`) and, on a Wayland session, to `wl-copy`, which GNOME's terminals need.

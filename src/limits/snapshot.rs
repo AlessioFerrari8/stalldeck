@@ -32,7 +32,7 @@ impl LimitAgent {
             Kind::Gemini => Some(LimitAgent::Gemini),
             Kind::Agy => Some(LimitAgent::Agy),
             Kind::Opencode => Some(LimitAgent::Opencode),
-            Kind::Shell => None,
+            Kind::Shell | Kind::Command => None,
         }
     }
 

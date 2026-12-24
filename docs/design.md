@@ -609,6 +609,7 @@ Daemon → client:
 | `Found { pane, at, of }` | since 2.4: which match a search is at, counted from the newest, of how many (§8.2) |
 | `Copied { pane, text, cut }` | since 2.4: the text of a selection, at most 1 MiB, to the client that asked for it (§8.3) |
 | `Unmarked { pane }` | since 2.5: the marks that held this client's view went with the screen they were made on (§8.2) |
+| `Commands(Vec<PaneCommand>)` | since 2.6: the words of each pane that runs a command of its own (§4.7), the whole list, sent before the `Panes` it belongs to |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds
@@ -1035,6 +1036,30 @@ Full support on macOS needs a process table that stalltop does not have there.
 
 M1 to M4 and W0 to W4 have not been run. On Linux alone, `--no-default-features` builds the stalltop-less
 configuration that Windows would use (§4.6.8).
+
+### 4.7 Commands of one's own
+
+A pane can run any program, given as a list of words (`command::CommandLine`: the words, and for a pane of an
+agent from the configuration that agent's name). The words go to the system as they are: StallDeck builds no shell
+line, and the daemon takes none. The dialog splits what is typed (`command::split`, the quoting of a shell and
+nothing more) before it is sent, and the command line has its words already (`stalldeck -- program args`).
+A list is at most 100 words and 16 KiB.
+
+- The pane's kind is `Kind::Command`, which no spec names. It has no session, so nothing is read for it and there
+  is nothing to resume. A pane of a configured agent is judged busy by its output, like agy's, and its bell is an
+  alert; another command is neither.
+- **Wire (2.6).** `Request::NewCommand { cwd, argv, agent, name, env, size }`, `DaemonMsg::Commands` and
+  `WireKind::Command`. A client of an older minor is sent no `Commands` and sees the pane as a shell, which is
+  what the protocol's rule for unknown messages allows: it can watch and type, not restart it into anything else.
+- **Layouts.** A saved pane has `command: [..]` and `agent`, both left out when empty, so a layout without commands
+  is byte for byte what it was, and the file stays version 1. An older StallDeck skips a pane of the kind
+  `command` as unknown.
+- **A layout asks first.** Its file says which programs run, and anything that runs as the user can write it. So
+  `LoadLayout` of a layout with commands opens nothing and answers `Confirm(commands)`. The client shows every word
+  of every command, and `LoadConfirmed { .., commands }` opens the layout only if the file still asks for exactly
+  those: what runs is what was read. A client too old to show them is refused. `y` counts only once the last
+  line of the list has been drawn, and what was typed while the question was on its way is dropped.
+  A command opened by name (`Alt+N r`, `stalldeck --`) is not asked about: the user has just typed it.
 
 ## 5. Migration of v2 modules
 

@@ -2,6 +2,7 @@
 //! deck can be opened again as it was. Plain files, no terminal: `<name>.json` in the
 //! `layouts` folder of the configuration directory.
 
+use crate::command::CommandLine;
 use crate::platform;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,23 @@ pub struct SavedPane {
     pub name: Option<String>,
     /// The id of the last session the pane's agent ran, for `--resume`.
     pub session: Option<String>,
+    /// The program and arguments of a pane that runs a command; its `kind` is then `command`. A layout that
+    /// has one is not opened before the user has read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The custom agent that command is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl SavedPane {
+    /// The command it runs, when it runs one.
+    pub fn runs(&self) -> Option<CommandLine> {
+        (!self.command.is_empty()).then(|| CommandLine {
+            argv: self.command.clone(),
+            agent: self.agent.clone(),
+        })
+    }
 }
 
 /// A whole deck as saved.
@@ -157,12 +175,16 @@ mod tests {
                     cwd: "/work/api".into(),
                     name: Some("review".into()),
                     session: Some("abc".into()),
+                    command: Vec::new(),
+                    agent: None,
                 },
                 SavedPane {
                     kind: "shell".into(),
                     cwd: "/tmp".into(),
                     name: None,
                     session: None,
+                    command: Vec::new(),
+                    agent: None,
                 },
             ],
             focus: 1,
@@ -176,6 +198,39 @@ mod tests {
         let l = sample();
         let json = serde_json::to_string(&l).unwrap();
         assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
+    }
+
+    #[test]
+    fn a_command_is_kept_as_its_words() {
+        let mut l = sample();
+        l.panes[1] = SavedPane {
+            kind: "command".into(),
+            command: ["sh", "-c", "npm run dev && true"].map(String::from).into(),
+            agent: Some("web".into()),
+            ..l.panes[1].clone()
+        };
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(
+            json.contains(r#""command":["sh","-c","npm run dev && true"]"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
+        let runs = l.panes[1].runs().unwrap();
+        assert_eq!((runs.argv.len(), runs.agent.as_deref()), (3, Some("web")));
+        assert_eq!(l.panes[0].runs(), None);
+    }
+
+    #[test]
+    fn a_layout_of_an_older_stalldeck_still_loads() {
+        // As 2.5 wrote it, without what was added since.
+        let old = r#"{"version":1,"panes":[{"kind":"claude","cwd":"/work/api","name":null,"session":"abc"}],
+            "focus":0,"grid":true,"sidebar":true}"#;
+        let l: Layout = serde_json::from_str(old).unwrap();
+        assert_eq!(l.panes[0].runs(), None);
+        assert!(l.grid);
+        // And one without commands is written as before, which an older one reads.
+        let json = serde_json::to_string(&sample()).unwrap();
+        assert!(!json.contains("command") && !json.contains("agent"), "{json}");
     }
 
     #[test]

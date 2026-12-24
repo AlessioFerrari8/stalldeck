@@ -5,7 +5,7 @@ mod common;
 
 #[cfg(unix)]
 use common::OnTerminal;
-use common::{Client, Daemon, Scene, TERM, script, wait_for};
+use common::{Client, Daemon, Scene, TERM, script, shell, wait_for};
 use stalldeck::client::{Incoming, Link, Opened};
 use stalldeck::layout::{self, Layout};
 use stalldeck::platform::{kill_left_over, process_start};
@@ -1380,6 +1380,19 @@ fn specs_open_panes_in_the_running_daemon() {
     assert_eq!(client.pid, daemon, "the same daemon");
     let names: Vec<_> = panes_of(&mut client).into_iter().map(|p| p.name).collect();
     assert_eq!(names, [Some("alpha".into()), Some("bravo".into())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_after_the_dashes_runs_in_a_pane_that_ls_tells_of() {
+    let scene = Scene::new("d-command");
+    let script = "printf 'ran-%s' \"$1\"; exit 7";
+    let deck = scene.on_a_terminal(scene.deck(&["--", shell(), "-c", script, "_", "a b"]));
+    wait_for("what it prints", || deck.on_screen("ran-a b"));
+    wait_for("its exit code", || {
+        let ran = scene.run(&["ls"]);
+        ran.out.contains("exited (7)") && ran.out.contains(" sh ")
+    });
 }
 
 #[cfg(unix)]

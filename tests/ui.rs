@@ -759,6 +759,7 @@ fn the_log_lists_alerts_newest_first() {
 fn the_new_pane_dialog_lists_the_completions() {
     let mut d = deck();
     d.mode = Mode::NewDir {
+        runs: None,
         kind: Kind::Shell,
         input: "/work/al".into(),
         cands: vec!["alpha".into(), "alps".into()],
@@ -776,6 +777,7 @@ fn the_new_pane_dialog_offers_recent_directories() {
     let mut d = deck();
     d.add_pane(Kind::Shell, Path::new("/")).unwrap();
     d.mode = Mode::NewDir {
+        runs: None,
         kind: Kind::Shell,
         input: "/x".into(),
         cands: vec![],

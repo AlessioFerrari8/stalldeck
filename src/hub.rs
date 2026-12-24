@@ -19,6 +19,7 @@
 //! `drop(lock_hub(&hub).close(id))` still drops the pane under the lock. Take the pane out with a
 //! `let` and drop it in the next statement.
 
+use crate::command::CommandLine;
 use crate::context;
 use crate::kept::{COMMAND_MAX, Kept, Known};
 use crate::keys;
@@ -216,6 +217,8 @@ pub struct Launch {
     program: String,
     cwd: PathBuf,
     args: Vec<String>,
+    /// What the pane runs, when it is a command.
+    runs: Option<CommandLine>,
     size: (u16, u16),
     history: usize,
     tap: TapSetup,
@@ -287,6 +290,7 @@ impl Launch {
             pane.last_session = self.last_session;
             pane.resumed = self.start.resumes.clone();
             pane.command = plain(&command, COMMAND_MAX);
+            pane.runs = self.runs;
             pane.endings = self.endings;
             pane.closing = Some(Box::new(self.start.clone()));
             pane
@@ -550,6 +554,9 @@ impl Hub {
     /// has to be absolute: a relative one would be taken from the daemon's own, which means nothing
     /// to a client. A session named in `args` is not looked at (see `check_resume`).
     pub fn prepare(&mut self, kind: Kind, cwd: &Path, args: &[String], size: (u16, u16)) -> Result<Launch> {
+        if kind == Kind::Command {
+            bail!("a command pane needs its command");
+        }
         let start = Start {
             kind,
             resumes: None,
@@ -557,6 +564,27 @@ impl Hub {
             ends: None,
         };
         self.launch(start, cwd, args.to_vec(), size)
+    }
+
+    /// As `prepare`, for a pane that runs a command.
+    pub fn prepare_command(&mut self, runs: CommandLine, cwd: &Path, size: (u16, u16)) -> Result<Launch> {
+        let start = Start {
+            kind: Kind::Command,
+            resumes: None,
+            replaces: None,
+            ends: None,
+        };
+        self.launch_command(start, cwd, runs, size)
+    }
+
+    fn launch_command(&mut self, start: Start, cwd: &Path, runs: CommandLine, size: (u16, u16)) -> Result<Launch> {
+        runs.check()?;
+        let (program, args) = runs.argv.split_first().context("there is no program to run")?;
+        Ok(Launch {
+            program: program.clone(),
+            runs: Some(runs.clone()),
+            ..self.launch(start, cwd, args.to_vec(), size)?
+        })
     }
 
     /// The first step of starting the program of pane `id` again in the same slot, kind and
@@ -572,7 +600,7 @@ impl Hub {
         if self.under_way().any(|s| s.replaces == Some(id)) {
             bail!("that pane is starting already");
         }
-        let (kind, cwd) = (old.kind, old.cwd.clone());
+        let (kind, cwd, runs) = (old.kind, old.cwd.clone(), old.runs.clone());
         let resumes = old.last_session.clone().filter(|s| resume && is_session_id(s));
         if let Some(session) = &resumes {
             self.check_resume(kind, session)?;
@@ -588,7 +616,10 @@ impl Hub {
             replaces: Some(id),
             ends: None,
         };
-        self.launch(start, &cwd, args, size)
+        match runs {
+            Some(runs) => self.launch_command(start, &cwd, runs, size),
+            None => self.launch(start, &cwd, args, size),
+        }
     }
 
     /// The first step of opening a pane of the layout named `layout` again. With `resume` an agent
@@ -600,6 +631,12 @@ impl Hub {
     /// panes: a name is cleaned as a typed one is, a session id that does not look like one is left
     /// out (see [`is_session_id`]), and a folder that is longer than it can be is refused.
     pub fn prepare_saved(&mut self, layout: &str, saved: &SavedPane, resume: bool, size: (u16, u16)) -> Result<Launch> {
+        let name = saved.name.as_deref().and_then(clean_name);
+        if let Some(mut runs) = saved.runs() {
+            runs.agent = runs.agent.as_deref().and_then(clean_name);
+            let launch = self.prepare_command(runs, &saved.cwd, size)?;
+            return Ok(Launch { name, ..launch });
+        }
         let kind = Kind::parse(&saved.kind).with_context(|| format!("unknown kind `{}`", quoted(&saved.kind)))?;
         // What does not look like an id is dropped here, for good: it is not kept for a later resume.
         let session = saved.session.clone().filter(|s| is_session_id(s));
@@ -626,7 +663,7 @@ impl Hub {
             ends: None,
         };
         Ok(Launch {
-            name: saved.name.as_deref().and_then(clean_name),
+            name,
             // Kept even when it starts fresh, so that `R` can still continue it later.
             last_session: session,
             alert,
@@ -660,6 +697,7 @@ impl Hub {
             start,
             cwd: cwd.to_path_buf(),
             args,
+            runs: None,
             size,
             history: self.history,
             tap: self.tap.clone(),
@@ -819,7 +857,7 @@ impl Hub {
     /// Types `key` in pane `id`, as the modes its program has set want it (spec §4.4 `Key`). Returns
     /// whether there is a running program to type to.
     pub fn key(&mut self, id: u64, key: KeyEvent) -> bool {
-        self.input(id, |pane| keys::to_program(key, pane.modes(), pane.kind != Kind::Shell))
+        self.input(id, |pane| keys::to_program(key, pane.modes(), pane.is_agent()))
     }
 
     /// Pastes `text` in pane `id`, in brackets when its program asked for them (spec §4.4 `Paste`).
@@ -1011,12 +1049,12 @@ impl Hub {
             .iter()
             .enumerate()
             // The ring is taken also when it is too soon, or it would be an alert later.
-            .filter(|(_, p)| p.kind.judged_by_output() && p.take_ring() && !self.rung.contains_key(&p.id))
+            .filter(|(_, p)| p.judged_by_output() && p.take_ring() && !self.rung.contains_key(&p.id))
             // One that says what it does has a better way to ask than its bell.
             .filter(|(_, p)| !self.watches.get(&p.id).is_some_and(Watch::reports))
             .map(|(i, p)| {
                 let name = p.name.clone().unwrap_or_else(|| project_name(&p.cwd));
-                (p.id, format!("{} {} · {name}", i + 1, p.kind.label()))
+                (p.id, format!("{} {} · {name}", i + 1, p.label()))
             })
             .collect();
         for (pane, title) in rang {
@@ -1159,7 +1197,7 @@ impl Hub {
     /// When the next pane that counts as working for what it prints stops doing so, at `now`, for who does not
     /// look all the time: no output says that there is none.
     pub fn quiet_due(&self, now: Instant) -> Option<Instant> {
-        let judged = self.panes.iter().filter(|p| p.kind.working_while_printing());
+        let judged = self.panes.iter().filter(|p| p.working_while_printing());
         judged.filter_map(Pane::busy_until).filter(|&until| until > now).min()
     }
 
@@ -1470,6 +1508,8 @@ impl Hub {
                     cwd: p.cwd.clone(),
                     name: p.name.clone(),
                     session: p.last_session.clone(),
+                    command: p.runs.as_ref().map(|r| r.argv.clone()).unwrap_or_default(),
+                    agent: p.runs.as_ref().and_then(|r| r.agent.clone()),
                 })
                 .collect(),
             focus: view.focus.and_then(|id| self.position(id)).unwrap_or(0),
@@ -1495,6 +1535,11 @@ impl Hub {
     #[cfg(test)]
     pub fn summary(&self) -> Vec<String> {
         summary(&self.ledger)
+    }
+
+    /// The command of every pane that runs one, in the order of the panes.
+    pub fn commands(&self) -> impl Iterator<Item = (u64, &CommandLine)> {
+        self.panes.iter().filter_map(|p| Some((p.id, p.runs.as_ref()?)))
     }
 
     pub fn session(&self, pane: &Pane) -> Option<&Session> {
@@ -1974,6 +2019,8 @@ mod tests {
             cwd: std::env::temp_dir(),
             name: Some("n".into()),
             session: session.map(String::from),
+            command: Vec::new(),
+            agent: None,
         }
     }
 

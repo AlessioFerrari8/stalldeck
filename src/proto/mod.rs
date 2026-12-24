@@ -30,8 +30,8 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR, TermCaps,
-    UNMARKED_MINOR, WHEEL_MINOR, check_hello, decode_hello_prefix,
+    COMMAND_MINOR, Depth, HandshakeAnswer, Hello, LIMITS_MINOR, MARK_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR,
+    TermCaps, UNMARKED_MINOR, WHEEL_MINOR, check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -216,6 +216,44 @@ pub enum Request {
     EndLeftovers {
         pids: Vec<u32>,
     },
+    /// Starts a pane that runs `argv`, a program and its arguments. Answered with [`ReplyBody::Pane`].
+    /// Since [`COMMAND_MINOR`], like the next.
+    NewCommand {
+        cwd: String,
+        argv: Vec<String>,
+        /// The custom agent it is, for one of the client's configuration.
+        agent: Option<String>,
+        name: Option<String>,
+        /// As in `NewPane`.
+        env: Vec<(String, String)>,
+        size: (u16, u16),
+    },
+    /// As `LoadLayout`, after its [`ReplyBody::Confirm`]: the user has read `commands` and wants them run. A
+    /// layout that has other ones by now is refused.
+    LoadConfirmed {
+        name: String,
+        resume: bool,
+        env: Vec<(String, String)>,
+        size: (u16, u16),
+        commands: Vec<LayoutCommandView>,
+    },
+}
+
+/// A command that a saved layout would run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutCommandView {
+    pub cwd: String,
+    pub argv: Vec<String>,
+    pub agent: Option<String>,
+    pub name: Option<String>,
+}
+
+/// The command a pane runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneCommandView {
+    pub pane: PaneId,
+    pub argv: Vec<String>,
+    pub agent: Option<String>,
 }
 
 /// What a request that went well answers. New ones go at the end.
@@ -234,6 +272,9 @@ pub enum ReplyBody {
     Leftovers(Vec<Leftover>),
     /// What came of each pid that was asked for, in that order.
     LeftoversEnded(Vec<(u32, WireLeftoverEnd)>),
+    /// The layout runs these commands of its own, and nothing of it is opened until a
+    /// [`Request::LoadConfirmed`] says that the user has read them. Only to a client of [`COMMAND_MINOR`].
+    Confirm(Vec<LayoutCommandView>),
 }
 
 /// A program that a daemon which died has left running.
@@ -318,6 +359,8 @@ pub enum DaemonMsg {
     Unmarked {
         pane: PaneId,
     },
+    /// Every pane that runs a command: the whole list, which replaces the one before. Since [`COMMAND_MINOR`].
+    Commands(Vec<PaneCommandView>),
 }
 
 /// What a pane's program says of itself, see [`crate::model::PaneReport`].
@@ -618,6 +661,9 @@ pub enum WireKind {
     Agy,
     Opencode,
     Shell,
+    /// A command that is none of the others, or a custom agent; see [`DaemonMsg::Commands`]. Since
+    /// [`COMMAND_MINOR`]: an older client is told of a shell.
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1000,6 +1046,21 @@ pub(crate) mod tests {
             Request::EndLeftovers {
                 pids: vec![4242, u32::MAX],
             },
+            Request::NewCommand {
+                cwd: "/work".into(),
+                argv: vec!["npm".into(), "run".into(), "dev".into()],
+                agent: Some("aider".into()),
+                name: None,
+                env: vec![],
+                size: (30, 100),
+            },
+            Request::LoadConfirmed {
+                name: "work".into(),
+                resume: false,
+                env: vec![],
+                size: (30, 100),
+                commands: vec![layout_command()],
+            },
         ]
     }
 
@@ -1066,6 +1127,15 @@ pub(crate) mod tests {
         ]
     }
 
+    fn layout_command() -> LayoutCommandView {
+        LayoutCommandView {
+            cwd: "/work".into(),
+            argv: vec!["sh".into(), "-c".into(), "make".into()],
+            agent: None,
+            name: Some("build".into()),
+        }
+    }
+
     fn replies() -> Vec<ReplyBody> {
         vec![
             ReplyBody::Done,
@@ -1077,6 +1147,7 @@ pub(crate) mod tests {
                 command: "claude --resume abc".into(),
             }]),
             ReplyBody::LeftoversEnded(vec![(4242, WireLeftoverEnd::Ended), (4243, WireLeftoverEnd::Recycled)]),
+            ReplyBody::Confirm(vec![layout_command()]),
         ]
     }
 
@@ -1138,6 +1209,11 @@ pub(crate) mod tests {
                 cut: true,
             },
             DaemonMsg::Unmarked { pane: 7 },
+            DaemonMsg::Commands(vec![PaneCommandView {
+                pane: 7,
+                argv: vec!["npm".into()],
+                agent: None,
+            }]),
         ]
     }
 

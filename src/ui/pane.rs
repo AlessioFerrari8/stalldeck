@@ -5,7 +5,6 @@ use super::{Info, clip, spans_width, theme};
 use crate::client::RemotePane;
 use crate::frame::{self as screen, Rgbish, Run, Underline};
 use crate::model::{self as fmt, Status};
-use crate::pty::Kind;
 use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
@@ -120,7 +119,7 @@ impl Title {
                 Span::styled(info.display_name().to_string(), name_style),
             ],
         );
-        title.left(70, muted(info.kind.label().into()));
+        title.left(70, muted(info.label()));
         let session = info.session.as_ref();
         if let Some(model) = session.and_then(|s| s.model.as_deref()) {
             title.left(50, muted(fmt::model(Some(model))));
@@ -139,7 +138,7 @@ impl Title {
             title.right(NOTE, vec![Span::styled(up, Style::new().fg(t.accent))]);
             title.short_note = Some(Span::styled(format!("↑{offset}"), Style::new().fg(t.accent)));
         } else if info.exited && info.focused {
-            title.right(80, exit_keys(info.kind == Kind::Shell));
+            title.right(80, exit_keys(info.resumes_nothing()));
         }
         if !place.beside_list && place.waiting > 0 && !place.tiled {
             title.right(85, vec![Span::styled(waits(place.waiting), theme::loud(t.warn))]);
@@ -323,6 +322,7 @@ mod tests {
     use crate::frame::{Attrs, Row, Run, Underline};
     use crate::model::{Agent, Session};
     use crate::proto::{DaemonMsg, FrameMsg, PaneMeta, WireKind};
+    use crate::pty::Kind;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::Path;
@@ -466,6 +466,7 @@ mod tests {
             session: Some(session),
             ctx_level: 0,
             busy: None,
+            command: None,
             reported: None,
             failed: false,
             finished: false,

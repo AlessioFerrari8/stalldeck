@@ -5,6 +5,7 @@
 //! nothing of how the deck shows all this (focus, modes, dialogs): that is the deck's.
 
 use super::{End, Incoming};
+use crate::command::CommandLine;
 use crate::frame::{Frame, Row};
 use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View, plain};
 use crate::limits::{AgentLimits, LimitAgent, LimitsView, Shown};
@@ -59,6 +60,8 @@ pub struct Remote {
     pub limits: LimitsView,
     /// What the panes' own programs say of themselves, by pane.
     reports: HashMap<PaneId, PaneReport>,
+    /// What the panes that run a command run, by pane.
+    commands: HashMap<PaneId, CommandLine>,
     /// The alerts so far, oldest first, at most `LOG_CAP`.
     pub log: VecDeque<LogEntry>,
     /// What the daemon was started with; `None` until it has said so, as the first thing.
@@ -115,6 +118,7 @@ impl Remote {
             ctx_levels: HashMap::new(),
             limits: LimitsView::default(),
             reports: HashMap::new(),
+            commands: HashMap::new(),
             log: VecDeque::new(),
             options: None,
             minor: 0,
@@ -170,6 +174,16 @@ impl Remote {
             DaemonMsg::Reports(all) => {
                 self.reports = all.into_iter().map(|view| (view.pane, view.into())).collect();
             }
+            DaemonMsg::Commands(all) => {
+                let runs = |view: crate::proto::PaneCommandView| {
+                    let line = CommandLine {
+                        argv: view.argv,
+                        agent: view.agent,
+                    };
+                    (view.pane, line)
+                };
+                self.commands = all.into_iter().map(runs).collect();
+            }
             DaemonMsg::Clipboard { pane, text } => return Some(Effect::Clipboard { pane, text }),
             DaemonMsg::Found { pane, at, of } => return Some(Effect::Found { pane, at, of }),
             DaemonMsg::Copied { pane, text, cut } => return Some(Effect::Copied { pane, text, cut }),
@@ -190,6 +204,11 @@ impl Remote {
         let id = self.last_asked;
         self.asked.insert(id);
         (id, ClientMsg::Req { id, req })
+    }
+
+    /// What pane `id` runs, when it is a command.
+    pub fn command(&self, id: PaneId) -> Option<&CommandLine> {
+        self.commands.get(&id)
     }
 
     pub fn pane(&self, id: PaneId) -> Option<&RemotePane> {

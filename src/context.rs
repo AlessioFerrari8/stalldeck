@@ -24,7 +24,7 @@ pub fn context_window(kind: Kind, model: Option<&str>) -> u64 {
         Kind::Claude if runs_with_200k(&m) => 200_000,
         Kind::Claude | Kind::Gemini => 1_000_000,
         Kind::Codex => 272_000,
-        Kind::Agy | Kind::Opencode | Kind::Shell => 0,
+        Kind::Agy | Kind::Opencode | Kind::Shell | Kind::Command => 0,
     }
 }
 

@@ -10,9 +10,10 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use ratatui::layout::Rect;
-use stalldeck::app::{Action, Deck, Osc52, Prefix};
+use stalldeck::app::{Action, Deck, Opening, Osc52, Prefix};
 use stalldeck::client::Link;
 use stalldeck::clip;
+use stalldeck::command::CommandLine;
 use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
 use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
@@ -46,6 +47,10 @@ struct Args {
     /// followed by `=name` (`claude:~/api=review`). The directory defaults to the current one.
     /// With a layout, these open after its panes.
     specs: Vec<String>,
+    /// A command to run in a pane of its own, in the current directory, like `stalldeck -- npm run dev`. The
+    /// words are passed to the program as they are, with no shell.
+    #[arg(last = true, value_name = "COMMAND")]
+    run: Vec<String>,
     /// Open the panes of a saved layout (saved with the prefix and `w`).
     #[arg(long, short = 'l', value_name = "NAME", conflicts_with = "last")]
     layout: Option<String>,
@@ -102,7 +107,7 @@ enum Command {
 }
 
 /// The arguments of the deck that `attach` does not take: they open panes.
-const OPENS_PANES: [&str; 4] = ["specs", "layout", "last", "resume"];
+const OPENS_PANES: [&str; 5] = ["specs", "run", "layout", "last", "resume"];
 
 /// The deck's arguments that `attach` takes: all that open no panes.
 fn attach_takes(command: &clap::Command) -> impl Iterator<Item = &clap::Arg> {
@@ -244,6 +249,34 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
     Ok((kind, dir, name))
 }
 
+/// The panes that the command line asks for, in the order they are typed, and last the command after `--`.
+fn openings(specs: &[String], run: &[String], cwd: &std::path::Path) -> Result<Vec<Opening>> {
+    let mut openings = Vec::new();
+    for spec in specs {
+        let (kind, cwd, name) = parse_spec(spec, cwd)?;
+        openings.push(Opening {
+            kind,
+            runs: None,
+            cwd,
+            name,
+        });
+    }
+    if !run.is_empty() {
+        let runs = CommandLine {
+            argv: run.to_vec(),
+            agent: None,
+        };
+        runs.check()?;
+        openings.push(Opening {
+            kind: Kind::Command,
+            runs: Some(runs),
+            cwd: cwd.to_path_buf(),
+            name: None,
+        });
+    }
+    Ok(openings)
+}
+
 /// What the daemon is told of this terminal: how many colours it shows. Its two colours are not known here, and
 /// the daemon does not use them.
 fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
@@ -263,7 +296,7 @@ fn open_panes(
     deck: &mut Deck,
     link: &mut Link,
     saved: Option<(&str, bool)>,
-    specs: Vec<(Kind, PathBuf, Option<String>)>,
+    specs: Vec<Opening>,
     limit: Duration,
 ) -> Result<()> {
     if let Some((name, resume)) = saved {
@@ -274,8 +307,13 @@ fn open_panes(
     }
     // The first that opens, unless a layout has a focus of its own.
     let mut focus = saved.is_none();
-    for (kind, dir, name) in specs {
-        let refused = match deck.open_pane(kind, &dir, name, focus) {
+    for opening in specs {
+        // A layout that asks before it runs commands opens where no pane is: these come after it.
+        if deck.asks_to_run() {
+            deck.open_when_loaded(opening);
+            continue;
+        }
+        let refused = match deck.open(opening, focus) {
             Ok(()) => deck.wait_for_answers(link, limit)?,
             Err(e) => Some(format!("{e:#}")),
         };
@@ -374,7 +412,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
-    let specs: Vec<_> = args.specs.iter().map(|s| parse_spec(s, &cwd)).collect::<Result<_>>()?;
+    let openings = openings(&args.specs, &args.run, &cwd)?;
     let saved = args.layout.as_deref().or(args.last.then_some(layout::LAST));
     if let Some(name) = saved {
         layout::check_name(name)?;
@@ -425,7 +463,13 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     if let Some(said) = unheeded {
         eprintln!("stalldeck: {said}");
     }
-    if let Err(e) = open_panes(&mut deck, &mut link, saved.map(|name| (name, args.resume)), specs, END) {
+    if let Err(e) = open_panes(
+        &mut deck,
+        &mut link,
+        saved.map(|name| (name, args.resume)),
+        openings,
+        END,
+    ) {
         link.detach(GOODBYE);
         return Err(e);
     }
@@ -763,6 +807,27 @@ mod tests {
             (Kind::Opencode, PathBuf::from("/x"), Some("name".into()))
         );
         assert!(parse_spec("vim=x", cwd).is_err());
+    }
+
+    #[test]
+    fn a_command_after_the_dashes_is_a_pane_of_its_words() {
+        let args = parse(&["shell", "--", "sh", "-c", "npm run dev", "--port=80"]).unwrap();
+        assert_eq!(args.run, ["sh", "-c", "npm run dev", "--port=80"]);
+        assert_eq!(args.specs, ["shell"]);
+        let openings = openings(&args.specs, &args.run, Path::new("/work")).unwrap();
+        assert_eq!(openings.len(), 2);
+        assert_eq!(
+            (openings[1].kind, openings[1].cwd.as_path()),
+            (Kind::Command, Path::new("/work"))
+        );
+        assert_eq!(
+            openings[1].runs.as_ref().map(|r| r.argv.clone()),
+            Some(args.run.clone())
+        );
+        // A word after the dashes is never a subcommand or a flag of the deck.
+        let args = parse(&["--", "ls", "--last"]).unwrap();
+        assert_eq!((args.command, args.last, args.run.len()), (None, false, 2));
+        assert_eq!(parse(&["attach", "--", "ls"]).err(), Some(ErrorKind::UnknownArgument));
     }
 
     #[test]

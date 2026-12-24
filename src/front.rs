@@ -257,6 +257,7 @@ mod tests {
     use super::*;
     use crate::app::Prefix;
     use crate::client::Incoming;
+    use crate::proto::COMMAND_MINOR;
     use crate::proto::{ClientMsg, DaemonMsg, PaneMeta, WHEEL_MINOR, WireKind};
     use crate::pty::Kind;
     use chrono::Utc;
@@ -307,7 +308,12 @@ mod tests {
         let (dialog, kinds) = ui::overlay::new_agent_places(area, &deck);
         click(&mut deck, area, dialog.x, dialog.y);
         assert_eq!(deck.mode, Mode::NewKind, "its border is no kind");
-        let (_, shell) = kinds.last().unwrap();
+        let (_, command) = kinds.last().unwrap();
+        deck.remote.minor = COMMAND_MINOR;
+        click(&mut deck, area, command.x, command.y);
+        assert!(matches!(deck.mode, Mode::NewCommand { .. }), "{:?}", deck.mode);
+        deck.mode = Mode::NewKind;
+        let (_, shell) = &kinds[kinds.len() - 2];
         click(&mut deck, area, shell.x, shell.y);
         assert!(
             matches!(deck.mode, Mode::NewDir { kind: Kind::Shell, .. }),
@@ -394,8 +400,8 @@ mod tests {
                     deck.mode == Mode::Normal
                 })
                 .collect();
-            // ` New agent   c g x a o s start   Esc cancel`
-            assert_eq!(cancels, (33..43).collect::<Vec<_>>(), "{exited:?}");
+            // ` New agent   c g x a o s r start   Esc cancel`
+            assert_eq!(cancels, (35..45).collect::<Vec<_>>(), "{exited:?}");
             assert_eq!(deck.unread, 3);
         }
     }

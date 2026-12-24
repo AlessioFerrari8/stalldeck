@@ -41,7 +41,7 @@ macro_rules! same_cases {
     };
 }
 
-same_cases!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
+same_cases!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell, Command]);
 same_cases!(WireAgent, LimitAgent, [Claude, Codex, Gemini, Agy, Opencode]);
 same_cases!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
 same_cases!(WireLevel, LogLevel, [Info, Warn, Bad]);
@@ -644,7 +644,7 @@ mod tests {
                 every_variant_roundtrips(vec![$($wire::$case),+]);
             };
         }
-        check!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell]);
+        check!(WireKind, Kind, [Claude, Gemini, Codex, Agy, Opencode, Shell, Command]);
         check!(WireAgent, LimitAgent, [Claude, Codex, Gemini, Agy, Opencode]);
         check!(WireEventKind, EventKind, [Prompt, Tool, Reply, Error]);
         check!(WireLevel, LogLevel, [Info, Warn, Bad]);

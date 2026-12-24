@@ -7,12 +7,16 @@ use super::Shared;
 use super::audience::Audience;
 use super::client::Client;
 use super::sender::BUSY_PAUSE;
+use crate::command::CommandLine;
 use crate::hub::{GONE, Hub, Launch, LogLevel, clean_name, plain};
 use crate::kept::{self, Known, LeftoverEnd};
 use crate::keys;
 use crate::layout::{self, SavedPane};
 use crate::platform;
-use crate::proto::{ClientMsg, Leftover, MarkOp, PaneId, ReplyBody, Request, UiState, WireKind, WireLeftoverEnd};
+use crate::proto::{
+    COMMAND_MINOR, ClientMsg, LayoutCommandView, Leftover, MarkOp, PaneId, ReplyBody, Request, UiState, WireKind,
+    WireLeftoverEnd,
+};
 use crate::pty::{ClientEnv, Kind, Pane, Resize};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyEventKind};
@@ -78,6 +82,17 @@ fn no_panes(hub: &Hub) -> Result<()> {
 
 fn lossy(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// What the user is to read of a pane of a layout before it is run.
+fn command_of(saved: &SavedPane) -> Option<LayoutCommandView> {
+    let runs = saved.runs()?;
+    Some(LayoutCommandView {
+        cwd: lossy(&saved.cwd),
+        argv: runs.argv,
+        agent: runs.agent,
+        name: saved.name.clone(),
+    })
 }
 
 impl Shared {
@@ -249,7 +264,38 @@ impl Shared {
                 resume,
                 env,
                 size,
-            } => self.load_layout(client, &name, resume, &ClientEnv::new(env), clamp(size)),
+            } => self.load_layout(client, &name, resume, &ClientEnv::new(env), clamp(size), None),
+            Request::LoadConfirmed {
+                name,
+                resume,
+                env,
+                size,
+                commands,
+            } => self.load_layout(
+                client,
+                &name,
+                resume,
+                &ClientEnv::new(env),
+                clamp(size),
+                Some(&commands),
+            ),
+            Request::NewCommand {
+                cwd,
+                argv,
+                agent,
+                name,
+                env,
+                size,
+            } => {
+                let runs = CommandLine {
+                    argv,
+                    agent: agent.as_deref().and_then(clean_name),
+                };
+                let launch = self.with_hub(|hub, _| hub.prepare_command(runs, Path::new(&cwd), clamp(size)));
+                let mut launch = launch?;
+                launch.name = name.as_deref().and_then(clean_name);
+                self.start(client, launch, ClientEnv::new(env)).map(ReplyBody::Pane)
+            }
             Request::KillServer => Ok(ReplyBody::Done),
             Request::Leftovers => {
                 let left = self.with_hub(|hub, _| hub.leftovers().to_vec());
@@ -346,7 +392,8 @@ impl Shared {
     }
 
     /// Opens the panes of a layout one after the other. One that cannot start is an alert, and the
-    /// others still open.
+    /// others still open. A layout that runs commands of its own is only opened when `confirmed` has exactly
+    /// those, which its user has read; without it the client is answered with them.
     fn load_layout(
         &self,
         client: &Client,
@@ -354,6 +401,7 @@ impl Shared {
         resume: bool,
         env: &ClientEnv,
         size: (u16, u16),
+        confirmed: Option<&[LayoutCommandView]>,
     ) -> Result<ReplyBody> {
         let dir = self.layouts_dir(name)?;
         // One step: of two clients that find no panes only one goes on. And before the file is looked for:
@@ -367,17 +415,33 @@ impl Shared {
         if let Some(on_load) = self.with_hub(|hub, _| hub.on_load.clone()) {
             on_load();
         }
+        // What another client opened meanwhile was not written, for the hold.
+        let let_go = |hold| {
+            self.with_hub(|hub, _| {
+                drop(hold);
+                hub.save_again();
+            })
+        };
         let layout = match layout::load(&dir, name) {
             Ok(layout) => layout,
             Err(e) => {
-                // What another client opened meanwhile was not written, for the hold.
-                self.with_hub(|hub, _| {
-                    drop(hold);
-                    hub.save_again();
-                });
+                let_go(hold);
                 return Err(e);
             }
         };
+        let commands: Vec<LayoutCommandView> = layout.panes.iter().filter_map(command_of).collect();
+        if confirmed.unwrap_or_default() != commands {
+            let_go(hold);
+            ensure!(
+                confirmed.is_none(),
+                "the layout has changed since it was shown: load it again"
+            );
+            ensure!(
+                self.with_hub(|_, audience| audience.minor_of(client.id)) >= COMMAND_MINOR,
+                "this layout runs commands of its own, which this stalldeck cannot show: use a newer one"
+            );
+            return Ok(ReplyBody::Confirm(commands));
+        }
         // The saved focus, or the nearest pane before it that did open.
         let mut focus = None;
         let mut skipped = false;
