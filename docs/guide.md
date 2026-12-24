@@ -540,12 +540,14 @@ as a file that says just that. It ends with status 1 if the file is wrong.
 The names are `new`, `next`, `previous`, `move-up`, `move-down`, `pane1` to `pane9`, `waiting`, `close`, `restart`, `resume`, `grid`,
 `zoom`, `sidebar`, `layout`, `mark`, `marked`, `scroll`, `search`, `copy`, `rename`, `save`, `costs`, `log`,
 `inspect`, `leftovers`, `help` and `detach`, in both tables. A value is a key, a list of keys, or `false`; it replaces the usual keys of that name. A
-key you give to one name is taken from whatever had it by default; giving one key to two names is an error.
+key you give to one name is taken from whatever had it by default; giving one key to two names is an error. So is a
+file that takes the last key of `detach` this way: `detach = false` says that no key is meant to leave.
 
 A key is a character (`n`, `R`, `?`) or `up`, `down`, `left`, `right`, `enter`, `tab`, `backtab`, `space`, `pageup`,
 `pagedown`, `home`, `end`, `insert`, `delete`, `backspace`, `f1` to `f12`, with `alt+`, `ctrl+` and `shift+` before
 it (`alt+shift+r` is `alt+R`). A chord needs `alt` or `ctrl`, or is a function key: anything else is typed to the
-pane. The terminal, or the desktop, may keep some keys for itself.
+pane. After the prefix a chord is typed to the pane, and so is the prefix: a key in `[commands]` can be neither. The
+terminal, or the desktop, may keep some keys for itself.
 
 The footer and the help show the keys as you have them. The keys inside dialogs, scroll mode, search and copy mode
 are fixed.

@@ -332,6 +332,11 @@ impl Table {
         self.keys(act).next()
     }
 
+    /// The act whose key `key` is, with just what is held down there.
+    pub fn chord_of(&self, key: &KeyEvent) -> Option<Act> {
+        self.0.iter().find(|b| b.key.is(key)).map(|b| b.act)
+    }
+
     /// The act whose shown key is `label`.
     pub fn shown_as(&self, label: &str) -> Option<Act> {
         self.0.iter().find(|b| b.label == label).map(|b| b.act)
@@ -437,7 +442,7 @@ impl Default for Keymap {
 impl Keymap {
     /// What the chord `key` does. These are all the deck takes from the pane's program.
     pub fn chord(&self, key: &KeyEvent) -> Option<Act> {
-        self.chords.0.iter().find(|b| b.key.is(key)).map(|b| b.act)
+        self.chords.chord_of(key)
     }
 
     /// What `key` does after the prefix. A command that names no modifier is its key whatever is held.

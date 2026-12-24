@@ -208,8 +208,29 @@ pub fn parse(text: &str) -> Result<Config, Wrong> {
         }
         Ok(())
     };
-    choose(&mut config.keys.chords, file.chords, chord, &wrong)?;
-    choose(&mut config.keys.commands, file.commands, |_| Ok(()), &wrong)?;
+    let lost_chord = choose(&mut config.keys.chords, file.chords, chord, &wrong)?;
+    let Keymap { chords, commands } = &mut config.keys;
+    let command = |key: Key| {
+        if prefix.is_some_and(|prefix| prefix.matches(&key.event())) {
+            return Err("that is the prefix, which after the prefix is typed to the pane".to_string());
+        }
+        match chords.chord_of(&key.event()) {
+            Some(act) => Err(format!(
+                "that is the chord of `{}`, which after the prefix is typed to the pane",
+                act.name()
+            )),
+            None => Ok(()),
+        }
+    };
+    let lost_command = choose(commands, file.commands, command, &wrong)?;
+    // Nobody is to find out only in the deck that there is no way out of it.
+    if chords.key(Act::Detach).is_none()
+        && commands.key(Act::Detach).is_none()
+        && let Some(span) = lost_chord.into_iter().chain(lost_command).max_by_key(|span| span.start)
+    {
+        let why = "this takes the last key that leaves the deck: give `detach` one, or set it to false";
+        return Err(wrong(span, why.into()));
+    }
     for entry in file.agents {
         let span = entry.span();
         let agent = own_agent(entry.into_inner(), &config.agents).map_err(|why| wrong(span, why))?;
@@ -245,13 +266,14 @@ fn own_agent(entry: Agent, before: &[CommandLine]) -> Result<CommandLine, String
     Ok(agent)
 }
 
-/// Gives the keys of `table` as `named` says, each of them one that `fits`.
+/// Gives the keys of `table` as `named` says, each of them one that `fits`. When that leaves `detach`, which is
+/// not named there, without a key, it answers where the last of its keys went to another.
 fn choose(
     table: &mut Table,
     named: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
     fits: impl Fn(Key) -> Result<(), String>,
     wrong: &impl Fn(Range<usize>, String) -> Wrong,
-) -> Result<(), Wrong> {
+) -> Result<Option<Range<usize>>, Wrong> {
     let mut named: Vec<_> = named.into_iter().collect();
     // In the order of the file, so that of two with one key the later line is the wrong one.
     named.sort_by_key(|(name, _)| name.span().start);
@@ -280,10 +302,19 @@ fn choose(
         spans.push(value.span());
         chosen.push((act, keys));
     }
+    let had: Vec<Key> = table.keys(Act::Detach).collect();
     table.choose(&chosen).map_err(|(at, other)| {
         let why = format!("a key of `{}` is also given to `{}`", chosen[at].0.name(), other.name());
         wrong(spans[at].clone(), why)
-    })
+    })?;
+    if chosen.iter().any(|(act, _)| *act == Act::Detach) || table.key(Act::Detach).is_some() {
+        return Ok(None);
+    }
+    let taken = chosen
+        .iter()
+        .zip(spans)
+        .rfind(|((_, keys), _)| keys.iter().any(|key| had.contains(key)));
+    Ok(taken.map(|(_, span)| span))
 }
 
 impl Config {
@@ -450,10 +481,52 @@ detach = "D"
             ),
             ("[chords]\nnew = \"alt+n\"\nnew = \"alt+m\"\n", 3, "duplicate"),
             ("theme = \"nord\"\n[chords\n", 2, ""),
+            // Keys after the prefix that are typed to the pane there, and so would never act.
+            (
+                "[chords]\ngrid = \"f2\"\ndetach = false\n[commands]\ndetach = \"f2\"\n",
+                5,
+                "chord of `grid`",
+            ),
+            ("[commands]\nnew = \"ctrl+]\"\n", 2, "is the prefix"),
+            (
+                "prefix = \"ctrl-b\"\n[commands]\nnew = \"ctrl+alt+b\"\n",
+                3,
+                "is the prefix",
+            ),
+            ("[commands]\ncosts = \"alt+n\"\n", 2, "chord of `new`"),
+            // No key left to leave with, and nobody has said that this is meant.
+            (
+                "[chords]\nwaiting = \"alt+q\"\n[commands]\nmark = [\"q\", \"d\"]\n",
+                4,
+                "leaves the deck",
+            ),
+            (
+                "[chords]\ndetach = false\n[commands]\nmark = [\"q\", \"d\"]\nzoom = \"x\"\n",
+                4,
+                "leaves the deck",
+            ),
+            (
+                "[commands]\ndetach = false\n[chords]\nwaiting = \"alt+q\"\n",
+                4,
+                "leaves the deck",
+            ),
         ] {
             let wrong = parse(text).expect_err(text);
             assert_eq!(wrong.line, line, "{text:?}: {wrong:?}");
             assert!(wrong.what.contains(said), "{text:?}: {wrong:?}");
+        }
+    }
+
+    #[test]
+    fn detach_may_be_left_with_one_key_or_switched_off_on_purpose() {
+        for text in [
+            "[chords]\ndetach = false\n",
+            "[chords]\nwaiting = \"alt+q\"\n",
+            "[commands]\nmark = [\"q\", \"d\"]\n",
+            "[chords]\nwaiting = \"alt+q\"\n[commands]\nmark = \"q\"\n",
+            "[chords]\ndetach = false\n[commands]\ndetach = false\n",
+        ] {
+            parse(text).unwrap_or_else(|wrong| panic!("{text:?}: {wrong:?}"));
         }
     }
 
