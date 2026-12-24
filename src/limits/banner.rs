@@ -72,13 +72,14 @@ pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffse
         };
         // The message ends where the next one starts, or after its row and three more.
         let next = marks.get(i + 1).map_or(text.len(), |&(next, _)| next);
-        let message = collapse(&text[at..rows_end(text, at, next)]);
+        let rows = &text[at..rows_end(text, at, next)];
+        let message = collapse(rows);
         let found = match phrase {
             CLAUDE_HIT | CLAUDE_NEAR => claude(&message, now),
             CODEX_HIT => quota(&message, CODEX_AT, false, now, local).map(|t| (Window::Quota, 100.0, t)),
             // Its own message begins its row: behind a border are the user's words or a tool's.
             OPENCODE_HIT => opencode(&message, now, local)
-                .filter(|_| begins_row(text, at))
+                .filter(|_| begins_row(text, at) && offers_more(rows))
                 .map(|t| (Window::Quota, 100.0, t)),
             _ => quota(&message, GEMINI_AT, true, now, local).map(|t| (Window::Quota, 100.0, t)),
         };
@@ -202,23 +203,31 @@ fn begins_row(text: &str, at: usize) -> bool {
     before.is_empty() || before.ends_with('\n')
 }
 
+/// Whether a row under the message begins with opencode's offer of its paid tier. Looked for by rows:
+/// a wide pane has the sidebar on the same ones, to the right.
+fn offers_more(rows: &str) -> bool {
+    rows.lines()
+        .skip(1)
+        .any(|row| row.trim_start().starts_with(OPENCODE_NEXT))
+}
+
 /// The instant opencode's message names. A time alone is today's, passed or not; one on another day
 /// comes with its date, written as the machine's locale writes it.
 fn opencode(message: &str, now: DateTime<Utc>, local: FixedOffset) -> Option<DateTime<Utc>> {
     let after = message.strip_prefix(OPENCODE_HIT)?.trim_start();
     let after = after.strip_prefix(OPENCODE_AT)?;
     let (time, rest) = clock(after).or_else(|| clock_24(after))?;
-    let (dated, rest) = match rest.strip_prefix(" · ") {
+    let dated = match rest.strip_prefix(" · ") {
         Some(rest) => {
             let other = |c: char| !(c.is_ascii_digit() || ['/', '.', '-'].contains(&c));
             let end = rest.find(other).unwrap_or(rest.len());
-            (Some(dates(rest[..end].strip_suffix('.')?)), &rest[end..])
+            Some(dates(rest[..end].strip_suffix('.')?))
         }
-        None => (None, rest.strip_prefix('.')?),
+        None => {
+            rest.strip_prefix('.')?;
+            None
+        }
     };
-    if !rest.trim_start().starts_with(OPENCODE_NEXT) {
-        return None;
-    }
     let on = |date: NaiveDate| {
         let at = local.from_local_datetime(&date.and_time(time)).single()?;
         Some(at.with_timezone(&Utc))
@@ -739,6 +748,15 @@ mod tests {
         ] {
             assert_eq!(resets(&opencode(when), late), None, "{when}");
         }
+    }
+
+    /// A wide pane has opencode's sidebar to the right of its session, on the same rows.
+    #[test]
+    fn what_stands_beside_opencodes_message_does_not_hide_it() {
+        let beside = "   You've used today's free messages. They reset at 9:44 PM.        Context
+                                                                          12,345 tokens
+   Upgrade to OpenCode Go → /connect · Switch model → /models             $0.00 spent";
+        assert_eq!(resets(beside, now()), Some(utc("2026-12-10T20:44:00Z")));
     }
 
     #[test]

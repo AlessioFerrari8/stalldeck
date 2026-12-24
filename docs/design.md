@@ -1515,8 +1515,9 @@ The reading is `Daily`, has no reset time (the footer shows none) and does not t
 #### 6.5.16 opencode's message
 
 At the free tier's limit opencode 2.5.0 draws in the session `You've used today's free messages.
-They reset at <time>.` and under it `Upgrade to OpenCode Go → …`. All three parts are required, the
-first with only blanks before it on its row (the user's own words are drawn behind a border). The
+They reset at <time>.` and under it `Upgrade to OpenCode Go → …`. All three parts are required (the
+last at the start of a row, since a wide pane has the sidebar on the same rows), the first with only
+blanks before it on its row (the user's own words are drawn behind a border). The
 time is what the machine's locale writes, `9:44 PM` or `21:44`, alone when it is the same day and
 with ` · <date>` otherwise; a date is read as D/M/Y, M/D/Y or Y-M-D, whichever lands within the next
 week. A time without a date that has passed is over, not tomorrow's: it is remembered with the other
