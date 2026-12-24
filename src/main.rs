@@ -256,8 +256,12 @@ fn say_config(args: &mut Args, out: &mut dyn Write) -> Result<bool> {
     if let Some(why) = &loaded.error {
         writeln!(out, "# wrong, so nothing of it applies: {why}")?;
     }
+    let clash = Prefix::parse(&args.prefix).and_then(|prefix| config::clash(&applies.keys, prefix));
+    if let Some(why) = &clash {
+        writeln!(out, "# {why}")?;
+    }
     write!(out, "{}", applies.written())?;
-    Ok(loaded.error.is_none())
+    Ok(loaded.error.is_none() && clash.is_none())
 }
 
 /// Does what the command line asks for. The exit code is 0 when it has been done, and 1 when not.
@@ -493,6 +497,9 @@ fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     let start = &args.start;
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
+    if let Some(why) = config::clash(&loaded.config.keys, prefix) {
+        bail!("{why}");
+    }
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let openings = openings(&args.specs, &args.run, &cwd, &loaded.config.agents)?;
     let saved = args.layout.as_deref().or(args.last.then_some(layout::LAST));

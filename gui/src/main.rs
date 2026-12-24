@@ -107,7 +107,10 @@ fn main() -> Result<()> {
     let loaded = settle(&mut args, &matches);
     // Before the first frame: a window shows every colour.
     theme::init(args.theme, Depth::Truecolor);
-    let setup = setup(&args, typed(&matches)).map(|(way, mut deck)| {
+    let setup = setup(&args, typed(&matches)).and_then(|(way, mut deck)| {
+        if let Some(why) = config::clash(&loaded.config.keys, deck.prefix) {
+            bail!("{why}");
+        }
         deck.keys = loaded.config.keys;
         deck.preset = loaded.config.preset.unwrap_or_default();
         deck.set_agents(loaded.config.agents);
@@ -115,7 +118,7 @@ fn main() -> Result<()> {
             eprintln!("stalldeck-app: {why}");
         }
         deck.wrong_config = loaded.error;
-        (way, deck)
+        Ok((way, deck))
     });
     match &args.snapshot {
         Some(file) => {

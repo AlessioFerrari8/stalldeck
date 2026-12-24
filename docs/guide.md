@@ -546,8 +546,9 @@ file that takes the last key of `detach` this way: `detach = false` says that no
 A key is a character (`n`, `R`, `?`) or `up`, `down`, `left`, `right`, `enter`, `tab`, `backtab`, `space`, `pageup`,
 `pagedown`, `home`, `end`, `insert`, `delete`, `backspace`, `f1` to `f12`, with `alt+`, `ctrl+` and `shift+` before
 it (`alt+shift+r` is `alt+R`). A chord needs `alt` or `ctrl`, or is a function key: anything else is typed to the
-pane. `alt+y` cannot be one: it answers a [program that asks for the clipboard](#copying-from-a-program). After the prefix a chord is typed to the pane, and so is the prefix: a key in `[commands]` can be neither. The
-terminal, or the desktop, may keep some keys for itself.
+pane. `alt+y` cannot be one: it answers a [program that asks for the clipboard](#copying-from-a-program). After the
+prefix a chord is typed to the pane, and so is the prefix: a key in `[commands]` can be neither, and a `--prefix` that
+is a key of the file is refused. The terminal, or the desktop, may keep some keys for itself.
 
 The footer and the help show the keys as you have them. The keys inside dialogs, scroll mode, search and copy mode
 are fixed.

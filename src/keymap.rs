@@ -1,6 +1,7 @@
 //! Which key does what: the chords, which need no prefix, and the keys that follow the prefix. The defaults
 //! are here, and the configuration file changes them or switches them off.
 
+use crate::app::Prefix;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fmt::Write as _;
 
@@ -335,6 +336,11 @@ impl Table {
     /// The act whose key `key` is, with just what is held down there.
     pub fn chord_of(&self, key: &KeyEvent) -> Option<Act> {
         self.0.iter().find(|b| b.key.is(key)).map(|b| b.act)
+    }
+
+    /// The act of the first key that `prefix` takes for itself.
+    pub fn taken_by(&self, prefix: Prefix) -> Option<Act> {
+        self.0.iter().find(|b| prefix.matches(&b.key.event())).map(|b| b.act)
     }
 
     /// The act whose shown key is `label`.

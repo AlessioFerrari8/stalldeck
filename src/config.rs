@@ -244,6 +244,18 @@ pub fn parse(text: &str) -> Result<Config, Wrong> {
     Ok(config)
 }
 
+/// Why `keys` cannot be used with `prefix`, which a flag can make another than the one the file was read with: a
+/// chord that is the prefix leaves no way to what is only after it, and after it that key is typed to the pane.
+pub fn clash(keys: &Keymap, prefix: Prefix) -> Option<String> {
+    let chord = keys.chords.taken_by(prefix).map(|act| ("chord", act));
+    let (what, act) = chord.or_else(|| keys.commands.taken_by(prefix).map(|act| ("key after the prefix", act)))?;
+    let (prefix, act) = (prefix.label(), act.name());
+    Some(format!(
+        "the prefix {prefix} is also the {what} of `{act}` in the configuration file: choose another --prefix, or \
+         another key there"
+    ))
+}
+
 /// The agent that `entry` describes, after those in `before`.
 fn own_agent(entry: Agent, before: &[CommandLine]) -> Result<CommandLine, String> {
     let Agent { name, command, args } = entry;

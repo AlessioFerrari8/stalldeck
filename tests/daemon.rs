@@ -1469,6 +1469,22 @@ fn a_wrong_configuration_file_is_told_also_when_the_command_line_is_refused() {
     assert!(said.err.contains("unknown pane `mine`"), "{said:?}");
 }
 
+/// The chord would act where the prefix is meant, and what lives only after the prefix would be out of reach.
+#[cfg(unix)]
+#[test]
+fn a_prefix_of_a_flag_that_is_a_chord_of_the_file_is_refused() {
+    let scene = Scene::new("d-config-prefix");
+    configure(&scene, "[chords]\nhelp = \"ctrl+g\"\ndetach = false\n");
+    let said = scene.run(&["--no-notify", "--prefix", "ctrl-g"]);
+    assert_eq!(said.code, Some(1), "{said:?}");
+    assert!(said.err.contains("Ctrl-G") && said.err.contains("`help`"), "{said:?}");
+    let said = scene.run(&["--prefix", "ctrl-g", "config"]);
+    assert_eq!(said.code, Some(1), "{said:?}");
+    assert!(said.out.contains("Ctrl-G") && said.out.contains("`help`"), "{said:?}");
+    let said = scene.run(&["--prefix", "ctrl-b", "config"]);
+    assert_eq!(said.code, Some(0), "{said:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn autostart_forwards_the_start_up_flags() {
