@@ -310,7 +310,9 @@ impl Marks {
 
     /// Marks what there is to mark in `frame`, whose first row is line `top`.
     pub fn paint(&self, emu: &Emulator, top: i64, frame: &mut Frame) {
-        if let Some(search) = &self.search {
+        // Not while something is selected: a cell marked twice would be drawn as not marked.
+        let selecting = self.picked.as_ref().is_some_and(|picked| picked.anchor.is_some());
+        if let Some(search) = self.search.as_ref().filter(|_| !selecting) {
             paint(frame, top, search.hit);
         }
         let Some(picked) = &self.picked else { return };
@@ -717,6 +719,25 @@ mod tests {
         assert_eq!(cursor(&mut marks, &emu), Some((1, 0)));
         marks.find(&emu, "ne 2", true);
         assert_eq!(cursor(&mut marks, &emu), Some((0, 2)));
+    }
+
+    #[test]
+    fn a_match_that_is_being_selected_up_to_is_not_marked_a_second_time() {
+        let mut emu = Emulator::new(2, 20, 10);
+        emu.feed(b"foo bar baz");
+        let mut marks = live(&emu);
+        marks.cursor(&emu);
+        marks.motion(&emu, Motion::LineStart);
+        marks.select(&emu, false);
+        marks.find(&emu, "baz", true);
+        assert_eq!(marks.copy(&emu).0, "foo bar b");
+        assert_eq!(seen(&mut marks, &emu)[0], "[foo bar b]az");
+        marks.unselect();
+        assert_eq!(
+            seen(&mut marks, &emu)[0],
+            "foo bar [baz]",
+            "marked again with nothing selected"
+        );
     }
 
     #[test]
