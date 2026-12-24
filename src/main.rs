@@ -110,6 +110,8 @@ enum Command {
     /// List the panes of the running daemon.
     Ls,
     /// End the running daemon and the programs in its panes.
+    ///
+    /// A background job that a shell has let go of (nohup, disown, setsid) goes on, and nothing lists it.
     KillServer {
         /// Do not ask when programs are still running.
         #[arg(long)]
@@ -906,6 +908,17 @@ mod tests {
             assert!(help.contains(listed), "{listed}: {help}");
         }
         assert!(!help.contains("__daemon"), "{help}");
+    }
+
+    #[test]
+    fn the_help_of_kill_server_says_what_outlives_it() {
+        let mut command = Args::command();
+        let kill = command.find_subcommand_mut("kill-server").unwrap();
+        let help = kill.render_long_help().to_string();
+        assert!(
+            help.contains("nohup, disown, setsid") && help.contains("nothing lists it"),
+            "{help}"
+        );
     }
 
     #[test]
