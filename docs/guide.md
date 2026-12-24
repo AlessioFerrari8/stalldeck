@@ -139,8 +139,9 @@ Clicks and drags are not passed to programs.
 
 **With the mouse.** Drag over a pane's text and let go: it is copied, and stays marked until your next key or click.
 A double click takes a word, a path or an address; a triple click a line. A wrapped line is copied as one line, and
-blanks at the end of a line are left out. Drag above or below the pane and its history moves with you, a row each
-time the pointer moves. Holding `Shift` still selects the way your terminal does, across panes and borders.
+blanks at the end of a line are left out. Drag above or below the pane and its history scrolls as you move the
+pointer, the further out the faster. Holding `Shift` still selects the way your terminal does, across panes and
+borders.
 
 **With the keys.** `Ctrl-] v`, or `v` in scroll mode or at a search match, puts a cursor in the pane's text. The
 pane stands still and no key reaches its program.

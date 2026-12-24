@@ -2464,7 +2464,8 @@ fn marked(picture: &Picture) -> Vec<String> {
 fn a_search_marks_the_match_for_that_client_alone_and_holds_its_view_there() {
     let daemon = daemon();
     let [mut first, mut second] = [(); 2].map(|()| TestClient::attach(&daemon));
-    let Some(pane) = first.run("seq 1000 1200; printf 'ready '; exec cat") else {
+    // With no echo a typed line is printed once, so it is known how many rows the output adds.
+    let Some(pane) = first.run("seq 1000 1200; stty -echo; printf 'ready '; exec cat") else {
         return;
     };
     daemon.prints(pane, "ready");
@@ -2493,7 +2494,7 @@ fn a_search_marks_the_match_for_that_client_alone_and_holds_its_view_there() {
         second.type_line(pane, line);
     }
     second.picture_until(pane, "what was typed", |p| p.has("3"));
-    let held = first.picture_until(pane, "the same text", |p| p.offset > found.offset);
+    let held = first.picture_until(pane, "the same text", |p| p.offset == found.offset + 3);
     assert_eq!(marked(&held), marked(&found));
     // A step moves it, and the marks stay on their text.
     first.scroll(pane, 1);
