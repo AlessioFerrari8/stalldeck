@@ -6,14 +6,14 @@
 //! the keys named at [`WireCode`]'s conversion.
 
 use super::{
-    AgentLimitsView, EventView, LedgerView, LimitsView, LogEntryView, PaneMeta, SessionView, ShownView, StatusView,
-    TokensView, UiState, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind, WireLeftoverEnd,
-    WireLevel, WireSource, WireWindow,
+    AgentLimitsView, EventView, LedgerView, LimitsView, LogEntryView, PaneMeta, PaneReportView, SessionView, ShownView,
+    StatusView, TokensView, UiState, WireAgent, WireCode, WireEventKind, WireKey, WireKeyKind, WireKind,
+    WireLeftoverEnd, WireLevel, WireSource, WireWindow,
 };
 use crate::hub::{LedgerEntry, LogEntry, LogLevel, View};
 use crate::kept::LeftoverEnd;
 use crate::limits::{self, AgentLimits, LimitAgent, Shown, Source, Window};
-use crate::model::{Event, EventKind, PaneState, Session, Status, TokenUsage};
+use crate::model::{Event, EventKind, PaneReport, PaneState, Session, Status, TokenUsage};
 use crate::pty::Kind;
 use chrono::{Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -151,6 +151,27 @@ impl From<SessionView> for Session {
             files_touched: s.files_touched.into_iter().map(PathBuf::from).collect(),
             recent_events: s.recent_events.into_iter().map(Event::from).collect(),
             tokens_per_minute: s.tokens_per_minute,
+        }
+    }
+}
+
+impl From<&PaneReport> for PaneReportView {
+    fn from(report: &PaneReport) -> PaneReportView {
+        PaneReportView {
+            pane: report.pane,
+            status: report.status.as_ref().map(StatusView::from),
+            failed: report.failed,
+        }
+    }
+}
+
+impl From<PaneReportView> for PaneReport {
+    fn from(view: PaneReportView) -> PaneReport {
+        PaneReport {
+            pane: view.pane,
+            status: view.status.map(Status::from),
+            failed: view.failed,
+            finished: false,
         }
     }
 }

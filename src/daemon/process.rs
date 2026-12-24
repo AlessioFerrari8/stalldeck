@@ -196,6 +196,7 @@ fn config(flags: &Flags, place: &Place, no_log: Option<String>, reports: Sender<
     let wake = Arc::new(Wake::default());
     let (tap, notes) = TapSetup::from_env(flags.home.as_deref());
     let mut hub = Hub::new(stats::start(stats_options(flags, &tap), wake.clone()), wake);
+    hub.desktop = !flags.no_notify;
     hub.history = flags.history;
     hub.layouts_dir = platform::config_dir(&platform::process_env).map(|c| layout::dir(&c));
     hub.state_dir = platform::state_dir(&platform::process_env);

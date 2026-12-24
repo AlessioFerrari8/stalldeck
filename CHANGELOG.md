@@ -18,11 +18,15 @@ All notable changes to this project are written down here. The format follows
 - Layouts, restart and resume, scrollback and a log of alerts.
 - The empty deck offers to reopen the panes of last time.
 - Desktop notifications when an agent needs you or a rate limit is near.
+- Programs can say themselves what they are doing, with `OSC 7501` (the Program Status Protocol): recent Claude
+  Code, Codex and opencode do, so that a Codex or opencode pane turns amber when it waits for you. A reported
+  state goes before what is read from files or guessed from output.
+- A program's notifications (`OSC 9`, `OSC 777`, `OSC 99`) are alerts of its pane.
 - The limits panel reads more agents: agy's 5-hour and weekly quota (through a status line named for
   the session, `STALLDECK_AGY_TAP`), the daily percentage in Gemini CLI's footer, and opencode's free
   limit with the time it ends. It names every agent that has a pane, with `no data` where there is no
   figure.
-- Protocol 2.2. A client and a daemon of 2.1 and 2.2 work together: the older side is not sent what it
+- Protocol 2.3. A client and a daemon of 2.1, 2.2 and 2.3 work together: the older side is not sent what it
   does not know.
 
 ### Fixed

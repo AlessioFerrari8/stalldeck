@@ -290,6 +290,10 @@ pub struct Info {
     pub ctx_level: u8,
     /// `PaneState::busy`.
     pub busy: Option<bool>,
+    /// What its program says it does (spec §3.4).
+    pub reported: Option<Status>,
+    /// Its program says that it failed.
+    pub failed: bool,
 }
 
 impl Info {
@@ -317,7 +321,7 @@ impl Info {
 
     pub fn status(&self) -> Option<&Status> {
         let known = self.session.as_ref().map(|s| &s.status);
-        fmt::pane_status(known, self.busy, self.exited)
+        fmt::pane_status(self.reported.as_ref(), known, self.busy, self.exited)
     }
 
     pub fn needs_you(&self) -> bool {
@@ -365,6 +369,7 @@ impl Info {
             Some(status @ Status::Working { quiet_secs }) if status.is_quiet() => {
                 format!("quiet for {}", fmt::age(*quiet_secs as i64))
             }
+            Some(Status::Idle) if self.failed => "failed".into(),
             Some(status) => status.label().into(),
             // A shell, or an agent that has written nothing to be read yet.
             None => "running".into(),
@@ -379,7 +384,10 @@ pub fn infos(deck: &Deck) -> Vec<Info> {
         .enumerate()
         .map(|(i, p)| {
             let session = deck.remote.session(p.id);
+            let report = deck.remote.report(p.id);
             Info {
+                reported: report.and_then(|r| r.status.clone()),
+                failed: report.is_some_and(|r| r.failed),
                 number: i + 1,
                 kind: p.kind,
                 project: crate::model::project_name(&p.cwd),
@@ -842,6 +850,8 @@ mod tests {
             session: session.cloned(),
             ctx_level: 0,
             busy,
+            reported: None,
+            failed: false,
         };
         let working = Status::Working { quiet_secs: 0 };
         assert_eq!(info(Some(&idle), Some(true)).status(), Some(&working));
@@ -859,6 +869,35 @@ mod tests {
             assert!(kind.working_while_printing(), "{kind:?}");
         }
         assert!(!Kind::Claude.working_while_printing() && !Kind::Shell.working_while_printing());
+    }
+
+    #[test]
+    fn what_the_program_says_of_itself_is_what_the_pane_shows() {
+        let info = |reported: Status, failed| Info {
+            number: 1,
+            kind: Kind::Shell,
+            name: None,
+            project: "p".into(),
+            window_title: String::new(),
+            cwd: "/p".into(),
+            focused: false,
+            exited: false,
+            exit_code: None,
+            pid: None,
+            session: None,
+            ctx_level: 0,
+            busy: None,
+            reported: Some(reported),
+            failed,
+        };
+        let zone = FixedOffset::east_opt(0).unwrap();
+        let asks = Status::NeedsYou {
+            what: "input".into(),
+            since: Utc::now(),
+        };
+        assert!(info(asks, false).needs_you());
+        assert_eq!(info(Status::Idle, false).state(Utc::now(), zone), "idle");
+        assert_eq!(info(Status::Idle, true).state(Utc::now(), zone), "failed");
     }
 
     #[test]

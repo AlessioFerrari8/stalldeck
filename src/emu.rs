@@ -4,6 +4,9 @@
 //! plain bytes, strings and numbers, so the emulator can change again without touching it.
 
 use crate::frame::{Attrs, Frame, Rgbish, RowBuilder, Underline};
+use crate::notices::{Note, Notices};
+use crate::osc::{Found, Scanner};
+use crate::reported::{self, Records, Told};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
@@ -16,6 +19,7 @@ use alacritty_terminal::vte::ansi::{
     KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedColor, PrivateMode, Processor, Rgb,
     ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -322,6 +326,35 @@ pub struct Modes {
     pub kitty_flags: u8,
 }
 
+/// How much of what a program has said waits to be taken: changes of state, then notifications.
+const TOLD_MAX: usize = 16;
+const NOTES_MAX: usize = 8;
+
+/// What a program has said through its output since it was last taken, beside what it draws (spec §3.4).
+#[derive(Debug, Default, PartialEq)]
+pub struct News {
+    /// Each change of what it says it does, the oldest first; `None` once it says nothing.
+    pub told: VecDeque<Option<Told>>,
+    /// The notifications it asked for.
+    pub notes: VecDeque<Note>,
+}
+
+impl News {
+    pub fn is_empty(&self) -> bool {
+        self.told.is_empty() && self.notes.is_empty()
+    }
+
+    /// Adds what came after. Of too many changes of state the oldest go, of too many notifications the newest.
+    pub fn add(&mut self, later: News) {
+        self.told.extend(later.told);
+        while self.told.len() > TOLD_MAX {
+            self.told.pop_front();
+        }
+        self.notes.extend(later.notes);
+        self.notes.truncate(NOTES_MAX);
+    }
+}
+
 /// A screen and its parser. What the program asks of the host while it is fed (replies,
 /// title, bell) is kept here until the host takes it.
 pub struct Emulator {
@@ -337,6 +370,13 @@ pub struct Emulator {
     pushed: u64,
     /// Lines of history kept at most.
     history_limit: usize,
+    /// What the parser drops and stalldeck acts on, read beside it.
+    scanner: Scanner,
+    records: Records,
+    notices: Notices,
+    /// What the records last amounted to.
+    told: Option<Told>,
+    news: News,
 }
 
 impl Emulator {
@@ -361,13 +401,64 @@ impl Emulator {
             query_colours: (DEFAULT_FG, DEFAULT_BG),
             pushed: 0,
             history_limit: history,
+            scanner: Scanner::default(),
+            records: Records::default(),
+            notices: Notices::default(),
+            told: None,
+            news: News::default(),
         }
     }
 
-    /// Parses output of the program; replies, title and bell are queued for the host.
+    /// Parses output of the program; replies, title, bell and news are queued for the host.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.count_pushed(|e| e.proc.advance(&mut Host(&mut e.term), bytes));
+        self.count_pushed(|e| {
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                // The parser is given no more than up to what is found, so that the answer to it follows the
+                // parser's own to what came before.
+                let (read, found) = e.scanner.step(rest);
+                e.proc.advance(&mut Host(&mut e.term), &rest[..read]);
+                rest = &rest[read..];
+                if let Some(found) = found {
+                    e.found(found);
+                }
+            }
+        });
         self.drain_events();
+    }
+
+    fn found(&mut self, found: Found) {
+        match found {
+            Found::Reset => self.records.clear(),
+            Found::Osc { code: 7501, body, bel } if reported::is_query(&body) => {
+                self.drain_events();
+                let end = if bel { "\x07" } else { "\x1b\\" };
+                self.replies.push(format!("{}{end}", reported::ANSWER).into_bytes());
+            }
+            Found::Osc { code: 7501, body, .. } => self.records.report(&body),
+            // Of the marks a shell puts around its prompt and commands, `A` is where a prompt begins.
+            Found::Osc { code: 133, body, .. } => {
+                if body == b"A" || body.starts_with(b"A;") {
+                    self.records.at_prompt();
+                }
+            }
+            Found::Osc { code, body, .. } => {
+                if let Some(note) = self.notices.take(code, &body) {
+                    self.news.add(News {
+                        notes: VecDeque::from([note]),
+                        ..News::default()
+                    });
+                }
+            }
+        }
+        let told = self.records.told();
+        if told != self.told {
+            self.told.clone_from(&told);
+            self.news.add(News {
+                told: VecDeque::from([told]),
+                ..News::default()
+            });
+        }
     }
 
     /// Rows that have scrolled from the screen into the history since the emulator started.
@@ -485,6 +576,11 @@ impl Emulator {
             BACKGROUND => self.query_colours.1,
             _ => self.query_colours.0,
         }
+    }
+
+    /// What the program has said of itself since the last call.
+    pub fn take_news(&mut self) -> News {
+        std::mem::take(&mut self.news)
     }
 
     /// Bytes to write back to the program, in the order its queries came.
@@ -1052,5 +1148,71 @@ mod tests {
         let mut emu = Emulator::new(5, 20, 100);
         emu.feed(b"abc   \r\n  \r\ndef  ");
         assert_eq!(emu.scan_text(0), "abc\n\ndef");
+    }
+
+    fn state(news: &News) -> Vec<Option<crate::reported::State>> {
+        news.told.iter().map(|told| told.as_ref().map(|t| t.state)).collect()
+    }
+
+    #[test]
+    fn the_status_query_is_answered_with_what_ended_it() {
+        let mut emu = Emulator::new(2, 10, 0);
+        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x1b\\"), ["\x1b]7501;?\x1b\\"]);
+        assert_eq!(replies(&mut emu, b"\x1b]7501;?\x07"), ["\x1b]7501;?\x07"]);
+        assert!(emu.take_news().is_empty(), "asking says nothing");
+    }
+
+    #[test]
+    fn answers_go_out_in_the_order_the_questions_came() {
+        // A program asks, and then for its device attributes: an answer to the second that comes first would tell
+        // it that the first is not coming.
+        let mut emu = Emulator::new(2, 10, 0);
+        let got = replies(&mut emu, b"\x1b[c\x1b]7501;?\x1b\\\x1b[c");
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].ends_with('c') && got[2] == got[0], "{got:?}");
+        assert_eq!(got[1], "\x1b]7501;?\x1b\\");
+    }
+
+    #[test]
+    fn each_change_of_the_state_a_program_reports_is_kept_in_order() {
+        use crate::reported::State::{Blocked, Done, Working};
+        let mut emu = Emulator::new(2, 10, 0);
+        emu.feed(b"\x1b]7501;state=working\x07\x1b]7501;state=working\x07\x1b]7501;state=blocked\x07ok");
+        emu.feed(b"\x1b]7501;state=do");
+        emu.feed(b"ne\x1b\\");
+        let news = emu.take_news();
+        assert_eq!(state(&news), [Some(Working), Some(Blocked), Some(Done)]);
+        assert_eq!(emu.line_text(0), "ok", "none of it is drawn");
+        assert!(emu.take_news().is_empty());
+    }
+
+    #[test]
+    fn a_new_prompt_and_a_full_reset_end_what_was_under_way() {
+        use crate::reported::State::{Done, Working};
+        for (ends, left) in [(&b"\x1b]133;A\x07"[..], Some(Done)), (b"\x1bc", None)] {
+            let mut emu = Emulator::new(2, 10, 0);
+            emu.feed(b"\x1b]7501;state=done:id=a\x07\x1b]7501;state=working\x07");
+            emu.feed(b"\x1b]133;D;0\x07");
+            assert_eq!(state(&emu.take_news()), [Some(Done), Some(Working)]);
+            emu.feed(ends);
+            assert_eq!(state(&emu.take_news()), [left], "{ends:?}");
+        }
+    }
+
+    #[test]
+    fn notifications_are_kept_up_to_a_number_and_states_the_newest() {
+        let mut emu = Emulator::new(2, 10, 0);
+        for i in 0..100 {
+            emu.feed(format!("\x1b]9;note {i}\x07").as_bytes());
+        }
+        let notes = emu.take_news().notes;
+        assert_eq!((notes.len(), notes[0].body.as_str()), (NOTES_MAX, "note 0"));
+        for _ in 0..100 {
+            emu.feed(b"\x1b]7501;state=working\x07\x1b]7501;state=idle\x07");
+        }
+        emu.feed(b"\x1b]7501;state=done\x07");
+        let news = emu.take_news();
+        assert_eq!(news.told.len(), TOLD_MAX);
+        assert_eq!(state(&news).last(), Some(&Some(crate::reported::State::Done)));
     }
 }

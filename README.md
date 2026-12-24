@@ -19,8 +19,10 @@ Rust and runs on Linux.
 
 ## What it does
 
-- **Shows who needs you.** When Claude Code asks for a permission or a question, its entry turns amber, you
-  get a desktop notification, and `Alt+J` takes you to it.
+- **Shows who needs you.** When an agent asks for a permission or a question, its entry turns amber, you
+  get a desktop notification, and `Alt+J` takes you to it. Claude Code is read from its files; recent Claude
+  Code, Codex and opencode also say it themselves, with the `OSC 7501` program status sequence, as any program
+  can. A program's own notifications (`OSC 9`, `777`, `99`) show up as alerts of its pane.
 - **Keeps agents running.** Close the terminal, come back later, run `stalldeck`: same panes, same screens, same
   history.
 - **Tracks context and cost.** You see the context percentage and API-equivalent cost of each session, and a
@@ -32,8 +34,8 @@ Rust and runs on Linux.
 - **Runs real terminals.** Colours, scrollback, paste and full-screen programs work. Look at one pane at a time
   or at all of them tiled.
 
-There is nothing to set up in your agents. StallDeck reads the files they already write on your disk, and makes no
-network connections itself.
+There is nothing to set up in your agents. StallDeck reads the files they already write on your disk and what
+they print to their terminal, and makes no network connections itself.
 
 ## What works with which agent
 
@@ -42,18 +44,19 @@ Agents differ in what they leave on disk, so StallDeck cannot show the same thin
 | | State | Needs you | Context | Tokens and cost | Limits | Resume |
 |---|---|---|---|---|---|---|
 | **Claude Code** | working, idle, limited | yes | yes | yes | 5-hour and weekly | its own session |
-| **Codex** | working, idle, limited | no | yes | yes | 5-hour and weekly | its own session |
+| **Codex** | working, idle, limited | recent versions | yes | yes | 5-hour and weekly | its own session |
 | **Gemini CLI** | working, idle | no | yes | yes | daily, and once reached | the latest session |
 | **agy** | working while it prints, else idle | bell only | no | no | 5-hour and weekly | the latest session |
-| **opencode** | working while it prints, else idle | bell only | no | no | only once reached | the latest session |
+| **opencode** | said by 2.x, else by its printing | 2.x | no | no | only once reached | the latest session |
 | **shell** | running or ended | no | no | no | no | |
 
 The limit figures are not all equally good. Claude's, Codex's and agy's are figures the agent writes out for
 programs; Gemini's and opencode's are read off the screen, from text that a new version may word otherwise. So far
 they are tested against stand-ins, not against the real agents: [where each comes from](docs/guide.md#limits).
 
-- Codex and Gemini do not record that they are waiting for a permission, so their entries never turn amber.
-- For opencode and agy, a terminal bell becomes an entry in the alert log.
+- Gemini CLI does not record that it is waiting for a permission, so its entries never turn amber. Codex's do
+  from a version that reports its status (0.163 does, 0.114 does not).
+- For agy, and for an opencode that reports nothing, a terminal bell becomes an entry in the alert log.
 - Cost is what the tokens would cost at API prices. On a subscription it is not money you spent.
 
 ## Install

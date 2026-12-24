@@ -17,11 +17,14 @@ pub mod limits;
 #[cfg(stalltop)]
 pub mod link;
 pub mod model;
+pub mod notices;
+pub mod osc;
 pub mod palette;
 pub mod platform;
 pub mod program;
 pub mod proto;
 pub mod pty;
+pub mod reported;
 pub mod runtime;
 pub mod screen;
 pub mod stats;
@@ -30,3 +33,4 @@ pub mod ui;
 #[cfg(stalltop)]
 pub mod usage;
 pub mod wake;
+pub mod watch;

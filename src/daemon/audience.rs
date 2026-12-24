@@ -2,7 +2,11 @@
 
 use super::client::Client;
 use crate::hub::{Hub, HubEvent, View};
-use crate::proto::{DaemonMsg, DaemonOpts, LIMITS_MINOR, LogEntryView, PaneId, PaneMeta, StatsView, UiState};
+use crate::model::pane_status;
+use crate::proto::{
+    DaemonMsg, DaemonOpts, LIMITS_MINOR, LogEntryView, PaneId, PaneMeta, PaneReportView, REPORT_MINOR, SessionView,
+    StatsView, UiState,
+};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -27,6 +31,7 @@ pub struct Audience {
     /// `None` before the first poll.
     stats: Option<Arc<DaemonMsg>>,
     limits: Arc<DaemonMsg>,
+    reports: Arc<DaemonMsg>,
     /// Alive while a client loads a layout.
     load: Weak<LoadUnderWay>,
 }
@@ -58,6 +63,7 @@ impl Audience {
             panes: Arc::new(panes(hub)),
             stats: stats(hub).map(Arc::new),
             limits: Arc::new(limits(hub)),
+            reports: Arc::new(reports(hub)),
             load: Weak::new(),
         }
     }
@@ -74,9 +80,14 @@ impl Audience {
             layouts_dir: hub.layouts_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
         };
         let first = [Arc::new(DaemonMsg::Options(opts.clone())), Arc::new(attached)];
-        let states = [Some(&self.panes), self.stats.as_ref(), Some(&self.limits)];
+        // The limits come last: whoever only lists the panes reads up to them. That no program says anything is
+        // what a client takes for granted.
+        let reports = Some(&self.reports).filter(|r| !matches!(&***r, DaemonMsg::Reports(all) if all.is_empty()));
+        let states = [Some(&self.panes), self.stats.as_ref(), reports, Some(&self.limits)];
         for msg in first.into_iter().chain(states.into_iter().flatten().cloned()) {
-            client.send(fitted(&msg, minor));
+            if let Some(msg) = fitted(&msg, minor) {
+                client.send(msg);
+            }
         }
         self.members.push(Member {
             client: client.clone(),
@@ -140,11 +151,16 @@ impl Audience {
                 HubEvent::Alert(entry) => self.send(&Arc::new(DaemonMsg::Alert((&entry).into()))),
                 HubEvent::Bell => self.send(&Arc::new(DaemonMsg::Bell)),
                 HubEvent::PanesChanged => self.refresh(hub),
+                HubEvent::Notify { title, body } => {
+                    if hub.desktop {
+                        crate::stats::notify_desktop(&title, &body);
+                    }
+                }
             }
         }
     }
 
-    /// Sends the panes and the limits if they are not what was last sent. This is also how a change
+    /// Sends the panes, the reports and the limits if they are not what was last sent. This is also how a change
     /// that is no event is noticed: a title, an exit, a limit that is over.
     pub fn refresh(&mut self, hub: &mut Hub) {
         let panes = panes(hub);
@@ -153,6 +169,14 @@ impl Audience {
             let panes = Arc::new(panes);
             self.send(&panes);
             self.panes = panes;
+        }
+        let reports = reports(hub);
+        if !same(&self.reports, &reports) {
+            let reports = Arc::new(reports);
+            self.send(&reports);
+            self.reports = reports;
+            // The sessions carry what is reported too, also for a client that knows nothing of reports.
+            self.refresh_stats(hub);
         }
         let limits = limits(hub);
         if !same(&self.limits, &limits) {
@@ -176,7 +200,8 @@ impl Audience {
 
     /// Queues `msg` for every client. One that is gone, or too slow, is not a member any more.
     pub fn send(&mut self, msg: &Arc<DaemonMsg>) {
-        self.members.retain(|m| m.client.send(fitted(msg, m.minor)));
+        self.members
+            .retain(|m| fitted(msg, m.minor).is_none_or(|msg| m.client.send(msg)));
     }
 
     /// Has the sender of `client` look at its panes.
@@ -239,10 +264,11 @@ impl Audience {
 }
 
 /// `msg` as a client of protocol 2.`minor` can read it.
-fn fitted(msg: &Arc<DaemonMsg>, minor: u16) -> Arc<DaemonMsg> {
+fn fitted(msg: &Arc<DaemonMsg>, minor: u16) -> Option<Arc<DaemonMsg>> {
     match &**msg {
-        DaemonMsg::Limits(view) if minor < LIMITS_MINOR => Arc::new(DaemonMsg::Limits(view.for_minor(minor))),
-        _ => msg.clone(),
+        DaemonMsg::Limits(view) if minor < LIMITS_MINOR => Some(Arc::new(DaemonMsg::Limits(view.for_minor(minor)))),
+        DaemonMsg::Reports(_) if minor < REPORT_MINOR => None,
+        _ => Some(msg.clone()),
     }
 }
 
@@ -280,6 +306,10 @@ fn limits(hub: &Hub) -> DaemonMsg {
     DaemonMsg::Limits((&hub.limits_view(Utc::now())).into())
 }
 
+fn reports(hub: &Hub) -> DaemonMsg {
+    DaemonMsg::Reports(hub.reports().iter().map(PaneReportView::from).collect())
+}
+
 /// The last poll and what the Hub has worked out from all of them. What the Hub keeps in no order is
 /// sorted, or the same poll twice would not look the same.
 fn stats(hub: &Hub) -> Option<DaemonMsg> {
@@ -289,9 +319,22 @@ fn stats(hub: &Hub) -> Option<DaemonMsg> {
     links.sort_unstable();
     let mut levels: Vec<(String, u8)> = hub.ctx_levels.iter().map(|(k, &level)| (k.clone(), level)).collect();
     levels.sort_unstable();
+    let mut sessions: Vec<SessionView> = update.snapshot.sessions.iter().map(Into::into).collect();
+    for report in hub.reports() {
+        let linked = update
+            .links
+            .get(&report.pane)
+            .and_then(|&i| Some((i, sessions.get_mut(i)?)));
+        if let Some((i, view)) = linked {
+            let read = &update.snapshot.sessions[i].status;
+            if let Some(status) = pane_status(report.status.as_ref(), Some(read), None, false) {
+                view.status = status.into();
+            }
+        }
+    }
     Some(DaemonMsg::Stats(StatsView {
         at: update.snapshot.at,
-        sessions: update.snapshot.sessions.iter().map(Into::into).collect(),
+        sessions,
         links,
         ledger: hub.ledger.iter().map(|(k, entry)| (k.clone(), entry.into())).collect(),
         levels,

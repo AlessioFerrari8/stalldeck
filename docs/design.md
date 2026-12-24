@@ -225,6 +225,35 @@ that request. Forwarding it to the outer terminal therefore follows four rules:
   counted in the alert log;
 - only the clipboard selection (`c`); a load request (`OSC 52 ; ?`) is never answered.
 
+### 3.4 What a program says of itself
+
+A program can say what it does, instead of leaving it to be guessed from its files or its output. Two families of
+sequences are read, neither of which the emulator passes on, so `src/osc.rs` scans the output beside it, in step:
+each sequence is handled when the parser has got to it, so that the one answer goes out in its place among the
+parser's own. A program that asks and then asks for device attributes takes an earlier answer to the second to
+mean that none is coming to the first.
+
+**`OSC 7501`, the Program Status Protocol** (<https://www.superlogical.com/rex/docs/build/program-status>, revision
+0.4). Claude Code asks `OSC 7501 ; ?` and reports only when answered; opencode (through opentui) does the same;
+Codex reports without asking. The answer is `OSC 7501 ; ?`, which stands for the states and kinds of the first
+revision. `src/reported.rs` keeps a record per id, 64 at most (the protocol's minimum), and shows one state of a
+pane: whoever is blocked, else whoever works, else the root record. The protocol's limits hold, and a report that
+breaks one is dropped whole. A new prompt (`OSC 133 ; A`) and the end of the program drop what was under way, a
+full reset drops all.
+
+A reported state beats every other source: the files of the session and the output. One exception: a session that
+is idle by its program's word but has hit a limit by its files stays limited, which the protocol has no state for.
+While a pane reports, no "needs you" is raised from its session's files, and its bell is only a bell.
+
+**Notifications** (`src/notices.rs`): `OSC 9` (not ConEmu's numbered commands, progress among them), `OSC 777 ;
+notify` and kitty's `OSC 99`, whose pieces are put together. The question `OSC 99 ; p=?` is **not** answered:
+opencode asks it, and a program that hears an answer sends notifications besides its status, so that each question
+of an agent would be told twice.
+
+All of it comes from untrusted output, which `cat` of a file is: every sequence is at most 4096 bytes, texts are
+cut and stripped of controls and of characters that turn text around, alerts are limited per pane (3 at once, then
+one in 10 s, for questions and for notifications each), and nothing but the answer to the query is written back.
+
 ## 4. Daemon and client
 
 ### 4.1 Processes
@@ -542,6 +571,7 @@ Daemon → client:
 | `Usage(UsageView)`, `Git(Vec<(PaneId, GitView)>)` | §6 and §7; not built |
 | `Reply { id, result: Result<ReplyBody, String> }` | answer to a `Req` |
 | `Bye { reason }` | daemon going away |
+| `Reports(Vec<PaneReport>)` | since 2.3: each pane whose program says what it does (§3.4), the whole list; its state also stands in the linked session of `Stats`, which is all that an older client sees of it |
 
 **Frames.** For each client and each pane it shows, the daemon keeps the hash of every row it
 last sent. When a pane changes (the reader raises its `dirty` seq), the client's sender builds
@@ -1822,6 +1852,7 @@ checks what.
 | Platform seam, stalldeck's own model, stalltop optional | §4.6.1, §4.6.8 | built for Linux |
 | Limits dock | §6.5 | built, with another look than §6.5.9 |
 | Daemon and client | §4 | built |
+| Reported state and notifications of programs | §3.4 | built; tested against stand-ins, not the real agents |
 | Window client | §10.4 | built, for Wayland |
 | Usage, estimates, budgets | §6.1 to §6.4 | the reader and the arithmetic exist (`src/usage/`); nothing calls them |
 | Command palette | §9.2 | the ranking exists (`src/palette.rs`); nothing calls it |

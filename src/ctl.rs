@@ -3,7 +3,7 @@
 
 use crate::client::{Effect, End, Incoming, Link, Opened, Remote, no_answer};
 use crate::hub::plain;
-use crate::model::{Status, pane_status, project_name, table};
+use crate::model::{Status, project_name, table};
 use crate::platform::{self, SocketId};
 use crate::proto::{DaemonMsg, Depth, PaneMeta, Request, TermCaps};
 use crate::pty::Kind;
@@ -101,10 +101,11 @@ fn list(panes: &[PaneMeta], remote: &Remote) -> String {
         let project = || project_name(Path::new(&pane.cwd));
         let state = match (pane.exited, pane.exit_code) {
             (false, _) => {
-                let known = remote.session(pane.id).map(|session| &session.status);
-                pane_status(known, pane.busy, false)
-                    .map_or("running", Status::label)
-                    .into()
+                let failed = remote.report(pane.id).is_some_and(|r| r.failed);
+                match remote.status(pane.id, pane.busy) {
+                    Some(Status::Idle) if failed => "failed".into(),
+                    status => status.map_or("running", Status::label).into(),
+                }
             }
             (true, Some(code)) => format!("exited ({code})"),
             (true, None) => "exited".into(),
@@ -267,8 +268,8 @@ mod tests {
     use crate::model::{Agent, Session};
     use crate::platform::testing::{Endpoint, endpoint, in_thread, mode_of, set_mode};
     use crate::proto::{
-        ClientMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId, SessionView,
-        StatsView, WireKind, decode, read_frame, write_frame,
+        ClientMsg, FRAME_MAX, HandshakeAnswer, LedgerView, LimitsView, PROTO_MAJOR, PROTO_MINOR, PaneId,
+        PaneReportView, SessionView, StatsView, StatusView, WireKind, decode, read_frame, write_frame,
     };
     use crate::transport::{Conn, Listener};
     use chrono::{TimeZone, Utc};
@@ -811,6 +812,28 @@ mod tests {
             let (yes, out) = ask(no);
             assert!(!yes && out == format!("{asked}\n"), "{out:?}");
         }
+    }
+
+    #[test]
+    fn the_list_says_what_a_program_says_of_itself() {
+        let report = |pane, status, failed| PaneReportView {
+            pane,
+            status: Some(status),
+            failed,
+        };
+        let mut remote = Remote::new();
+        let asks = StatusView::NeedsYou {
+            what: "input".into(),
+            since: Utc::now(),
+        };
+        remote.apply(DaemonMsg::Reports(vec![
+            report(4, asks, false),
+            report(9, StatusView::Idle, true),
+        ]));
+        let out = list(&[pane(4), pane(9)], &remote);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].contains("needs you"), "{out}");
+        assert!(lines[1].contains("failed"), "{out}");
     }
 
     #[test]

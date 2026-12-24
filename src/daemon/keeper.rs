@@ -45,6 +45,8 @@ impl Shared {
             if hub.poll_stats() {
                 audience.refresh_stats(hub);
             }
+            // Before the rings: a program that says what it does is not to be taken at its bell.
+            hub.hear_programs(Instant::now(), Utc::now());
             hub.hear_rings(Instant::now());
             hub.due_scans(now)
         });

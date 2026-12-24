@@ -2,7 +2,7 @@
 //! program ends is in [`crate::program`].
 
 use crate::claims::Claims;
-use crate::emu::{Emulator, Modes};
+use crate::emu::{Emulator, Modes, News};
 use crate::model::{Agent, PaneState};
 use crate::platform::{self, End};
 use crate::program::{Endings, GRACE, Program};
@@ -215,6 +215,8 @@ struct Changes {
     output_at: Mutex<Option<Instant>>,
     /// Whether it has rung its bell since that was last asked.
     rang: AtomicBool,
+    /// What it has said of itself since that was last asked. Held only to add to it or to take it.
+    news: Mutex<News>,
     /// The one all panes share.
     wake: Arc<Wake>,
     /// Those who watch this pane, each under a number of its own.
@@ -230,6 +232,7 @@ impl Changes {
             rev: AtomicU64::new(0),
             output_at: Mutex::default(),
             rang: AtomicBool::new(false),
+            news: Mutex::default(),
             wake,
             watchers: Mutex::default(),
             over: AtomicBool::new(false),
@@ -639,6 +642,12 @@ impl Pane {
         output.filter(|_| !self.exited()).map(|at| at + BUSY_FOR)
     }
 
+    /// What the program has said of itself since the last call (see [`Emulator::take_news`]). It does not wait
+    /// for the screen.
+    pub fn take_news(&self) -> News {
+        std::mem::take(&mut lock(&self.changes.news))
+    }
+
     /// Whether the program has rung its bell since the last call.
     pub fn take_ring(&self) -> bool {
         self.changes.rang.swap(false, Ordering::AcqRel)
@@ -823,6 +832,10 @@ fn read_output(
                     emu.feed(&chunk);
                     if emu.take_bell() {
                         changes.rang.store(true, Ordering::Release);
+                    }
+                    let news = emu.take_news();
+                    if !news.is_empty() {
+                        lock(&changes.news).add(news);
                     }
                     emu.take_replies()
                 })

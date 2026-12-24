@@ -30,8 +30,8 @@ mod handshake;
 
 pub use frame::{FRAME_MAX, FrameError, PRE_WELCOME_MAX, decode, encoded_len, read_frame, write_frame};
 pub use handshake::{
-    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, PROTO_MAJOR, PROTO_MINOR, TermCaps, WHEEL_MINOR, check_hello,
-    decode_hello_prefix,
+    Depth, HandshakeAnswer, Hello, LIMITS_MINOR, PROTO_MAJOR, PROTO_MINOR, REPORT_MINOR, TermCaps, WHEEL_MINOR,
+    check_hello, decode_hello_prefix,
 };
 
 use crate::frame::Row;
@@ -237,6 +237,18 @@ pub enum DaemonMsg {
     Bye {
         reason: String,
     },
+    /// Every pane whose program says itself what it does (spec §3.4): the whole list, which replaces the one
+    /// before. A status here beats the one of the pane's session. Since [`REPORT_MINOR`].
+    Reports(Vec<PaneReportView>),
+}
+
+/// What a pane's program says of itself, see [`crate::model::PaneReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaneReportView {
+    pub pane: PaneId,
+    /// `None` when it says nothing of what it does.
+    pub status: Option<StatusView>,
+    pub failed: bool,
 }
 
 /// The variant of [`DaemonMsg::Frame`] in a body.
@@ -244,6 +256,15 @@ const FRAME: u32 = 1;
 
 /// The variant of [`DaemonMsg::Limits`] in a body.
 const LIMITS: u32 = 7;
+
+/// The variant of [`DaemonMsg::Reports`] in a body.
+const REPORTS: u32 = 11;
+
+/// Whether a body which does not decode was the reports: a later daemon can name a status that is not known
+/// here, and what is read of the sessions is better than no deck.
+pub fn is_reports(body: &[u8]) -> bool {
+    decode(body).is_ok_and(|variant: u32| variant == REPORTS)
+}
 
 /// Whether a body which does not decode was the limits: a later daemon can name an agent or a window that
 /// is not known here, and no figure is better than no deck.
@@ -813,6 +834,7 @@ pub(crate) mod tests {
             write_frame(&mut wire, &msg).unwrap();
             let body = read_frame(&wire[..], FRAME_MAX).unwrap();
             assert_eq!(is_limits(&body), matches!(msg, DaemonMsg::Limits(_)), "{msg:?}");
+            assert_eq!(is_reports(&body), matches!(msg, DaemonMsg::Reports(_)), "{msg:?}");
         }
         // An agent of a later version: the message does not decode, and still says what it is.
         assert!(decode::<DaemonMsg>(&[7, 1, 99, 0]).is_err());
@@ -993,6 +1015,11 @@ pub(crate) mod tests {
             DaemonMsg::Bye {
                 reason: "kill-server".into(),
             },
+            DaemonMsg::Reports(vec![PaneReportView {
+                pane: 7,
+                status: Some(StatusView::Working { quiet_secs: 0 }),
+                failed: false,
+            }]),
         ]
     }
 

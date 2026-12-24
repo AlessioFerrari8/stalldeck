@@ -15,7 +15,7 @@ use crate::hub::plain;
 use crate::platform::{self, SocketId};
 use crate::proto::{
     ClientMsg, DaemonMsg, FRAME_MAX, FrameError, HandshakeAnswer, Hello, LimitsView, PRE_WELCOME_MAX, PROTO_MAJOR,
-    PROTO_MINOR, TermCaps, decode, encoded_len, frame_pane, is_limits, read_frame, write_frame,
+    PROTO_MINOR, TermCaps, decode, encoded_len, frame_pane, is_limits, is_reports, read_frame, write_frame,
 };
 use crate::runtime::looked_in;
 use crate::transport::Conn;
@@ -240,6 +240,8 @@ fn next(conn: &Conn) -> Incoming {
             Some(pane) => Incoming::BrokenFrame(pane),
             // The old figures may no longer hold, so there are none until some can be read.
             None if is_limits(&body) => Incoming::Msg(DaemonMsg::Limits(LimitsView { agents: Vec::new() })),
+            // What is read of the sessions is better than what a program said before.
+            None if is_reports(&body) => Incoming::Msg(DaemonMsg::Reports(Vec::new())),
             None => Incoming::End(end_of(&e)),
         },
     }

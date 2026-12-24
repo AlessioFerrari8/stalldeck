@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 /// Raised when a message changes in a way an older peer cannot read: the two refuse each other.
 pub const PROTO_MAJOR: u16 = 2;
 /// Raised when messages are added. A peer sends one of those only to a peer whose minor has it.
-pub const PROTO_MINOR: u16 = 2;
+pub const PROTO_MINOR: u16 = 3;
+/// The minor from which a client knows [`super::DaemonMsg::Reports`].
+pub const REPORT_MINOR: u16 = 3;
 /// The minor from which a daemon knows [`super::ClientMsg::Wheel`].
 pub const WHEEL_MINOR: u16 = 1;
 /// The minor from which a client knows the limits of agy and opencode and Gemini's daily window.

@@ -12,16 +12,8 @@ impl Notifier {
     /// Never fails: without D-Bus (SSH, containers) only the bell rings.
     pub fn send(&self, alert: &Alert) {
         let (title, body) = alert.message();
-        let (title, body) = (escape_markup(&title), escape_markup(&body));
         if self.desktop {
-            // D-Bus can be slow or hang; never block the UI on it.
-            std::thread::spawn(move || {
-                let _ = notify_rust::Notification::new()
-                    .appname("stalltop")
-                    .summary(&title)
-                    .body(&body)
-                    .show();
-            });
+            desktop(&title, &body);
         }
         if self.bell {
             let mut out = std::io::stdout();
@@ -29,6 +21,18 @@ impl Notifier {
             let _ = out.flush();
         }
     }
+}
+
+/// Shows a desktop notification. Never fails, and returns at once: D-Bus can be slow or hang.
+pub fn desktop(title: &str, body: &str) {
+    let (title, body) = (escape_markup(title), escape_markup(body));
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("stalltop")
+            .summary(&title)
+            .body(&body)
+            .show();
+    });
 }
 
 /// Notification servers may render the body as markup: `Bash(a && b)` would be

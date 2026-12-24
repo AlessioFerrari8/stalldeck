@@ -224,6 +224,8 @@ mod tests {
             session: None,
             ctx_level: 0,
             busy: None,
+            reported: None,
+            failed: false,
         }
     }
 

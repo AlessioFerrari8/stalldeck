@@ -145,6 +145,7 @@ mod tests {
             pid: Some(pid),
             cwd: PathBuf::from(cwd),
             spawned_at: t(spawned),
+            reports: false,
         }
     }
 

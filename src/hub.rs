@@ -26,12 +26,13 @@ use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitAgent, LimitsView, Reading, Window, banner};
 use crate::model::project_name;
-use crate::model::{self as fmt, EventKind, PaneState, Session};
+use crate::model::{self as fmt, EventKind, PaneReport, PaneState, Session};
 use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_placeholder_id, is_session_id};
 use crate::screen::Screen;
 use crate::stats::{PaneInfo, Polling, Stats, Update};
 use crate::wake::Wake;
+use crate::watch::Watch;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use crossterm::event::KeyEvent;
@@ -170,6 +171,8 @@ pub enum HubEvent {
     Bell,
     /// A pane was added, closed, restarted or renamed, or has another session to resume.
     PanesChanged,
+    /// The desktop is to be told this, where notifications are on. What the stats thread alerts it tells itself.
+    Notify { title: String, body: String },
 }
 
 /// The part of a client's view that a layout keeps.
@@ -392,6 +395,10 @@ pub struct Hub {
     screen: Vec<Reading>,
     /// Per pane id, the day's quota its footer says, seen when it first said so (spec §6.5.15).
     footers: HashMap<u64, Reading>,
+    /// Whether [`HubEvent::Notify`] is carried out; off until `daemon::process` sets it.
+    pub desktop: bool,
+    /// Per pane id, what its program says of itself and what has been made of that.
+    watches: HashMap<u64, Watch>,
     /// Per pane id, the `Pane::rev` last scanned and when.
     scans: HashMap<u64, (u64, Instant)>,
     /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
@@ -455,6 +462,8 @@ impl Hub {
             scans: HashMap::new(),
             seen: HashMap::new(),
             rung: HashMap::new(),
+            desktop: false,
+            watches: HashMap::new(),
             #[cfg(test)]
             scans_done: 0,
             #[cfg(test)]
@@ -929,6 +938,7 @@ impl Hub {
             .panes
             .iter()
             .map(|p| PaneInfo {
+                reports: self.watches.get(&p.id).is_some_and(Watch::reports),
                 id: p.id,
                 agent: p.kind.agent(),
                 pid: p.pid,
@@ -988,6 +998,8 @@ impl Hub {
             .enumerate()
             // The ring is taken also when it is too soon, or it would be an alert later.
             .filter(|(_, p)| p.kind.judged_by_output() && p.take_ring() && !self.rung.contains_key(&p.id))
+            // One that says what it does has a better way to ask than its bell.
+            .filter(|(_, p)| !self.watches.get(&p.id).is_some_and(Watch::reports))
             .map(|(i, p)| {
                 let name = p.name.clone().unwrap_or_else(|| project_name(&p.cwd));
                 (p.id, format!("{} {} · {name}", i + 1, p.kind.label()))
@@ -998,6 +1010,72 @@ impl Hub {
             self.alert(Some(pane), LogLevel::Warn, title, "rang the bell".into());
             self.events.push(HubEvent::Bell);
         }
+    }
+
+    /// Takes what the programs have said of themselves since the last call (spec §3.4): raises an alert for each
+    /// that now asks for something, and for each notification. Returns whether what a pane says it does is
+    /// not what it was.
+    pub fn hear_programs(&mut self, now: Instant, utc: DateTime<Utc>) -> bool {
+        self.watches.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        let (mut changed, mut reporting_changed) = (false, false);
+        let mut alerts = Vec::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            let news = pane.take_news();
+            if news.is_empty() {
+                continue;
+            }
+            let watch = self.watches.entry(pane.id).or_default();
+            // Two agents in one folder have one project: the number tells them apart.
+            let name = pane.name.clone().unwrap_or_else(|| project_name(&pane.cwd));
+            let who = format!("{} {name}", i + 1);
+            let reported = watch.reports();
+            for told in news.told {
+                changed = true;
+                if let Some(body) = watch.hear(told, now, utc) {
+                    alerts.push((pane.id, LogLevel::Warn, format!("{who} needs you"), body));
+                }
+            }
+            reporting_changed |= reported != watch.reports();
+            for note in news.notes {
+                if !watch.notify(now) {
+                    continue;
+                }
+                let (title, body) = match (note.title.is_empty(), note.body.is_empty()) {
+                    (false, false) => (format!("{who} · {}", note.title), note.body),
+                    (false, true) => (who.clone(), note.title),
+                    (true, _) => (who.clone(), note.body),
+                };
+                alerts.push((pane.id, LogLevel::Info, title, body));
+            }
+        }
+        for (pane, level, title, body) in alerts {
+            self.announce(pane, level, title, body);
+        }
+        if reporting_changed {
+            self.publish_panes();
+        }
+        changed
+    }
+
+    /// An alert that rings and goes to the desktop.
+    fn announce(&mut self, pane: u64, level: LogLevel, title: String, body: String) {
+        self.alert(Some(pane), level, title.clone(), body.clone());
+        self.events.push(HubEvent::Bell);
+        self.events.push(HubEvent::Notify { title, body });
+    }
+
+    /// What the daemon has of each pane whose program says something of itself, in the order of the panes.
+    pub fn reports(&self) -> Vec<PaneReport> {
+        let report = |pane: &Pane| {
+            let watch = self.watches.get(&pane.id).filter(|watch| watch.reports())?;
+            Some(PaneReport {
+                pane: pane.id,
+                status: watch.status(),
+                failed: watch.failed(),
+                finished: false,
+            })
+        };
+        self.panes.iter().filter_map(report).collect()
     }
 
     /// When the next pane that counts as working for what it prints stops doing so, at `now`, for who does not
@@ -3088,6 +3166,130 @@ mod tests {
         assert!(due <= Instant::now() + BUSY_FOR);
         wait_until("the quiet to count", || h.pane_states()[i].busy == Some(false));
         assert_eq!(h.quiet_due(Instant::now()), None, "nothing to wake up for");
+        stop(&mut h);
+    }
+
+    /// Listens until the programs have said something new.
+    fn heard(h: &mut Hub, now: Instant) {
+        wait_until("something said", || {
+            h.hear_programs(now, Utc::now()) || !h.log.is_empty()
+        });
+    }
+
+    #[test]
+    fn a_program_that_says_it_is_blocked_alerts_and_its_pane_says_so() {
+        let mut h = hub();
+        // "Run it?"
+        let report = "printf '\\033]7501;state=blocked:kind=permission:msg=UnVuIGl0Pw==\\033\\\\'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, report) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        heard(&mut h, Instant::now());
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.level, entry.body.as_str()),
+            (Some(id), LogLevel::Warn, "Run it?")
+        );
+        assert!(
+            entry.title.starts_with("1 ") && entry.title.ends_with(" needs you"),
+            "{}",
+            entry.title
+        );
+        let events = h.take_events();
+        assert!(events.contains(&HubEvent::Bell), "{events:?}");
+        assert!(
+            events.contains(&HubEvent::Notify {
+                title: entry_title(&h),
+                body: "Run it?".into()
+            }),
+            "{events:?}"
+        );
+        let report = &h.reports()[..];
+        assert!(
+            matches!(report, [r] if r.pane == id && matches!(&r.status, Some(Status::NeedsYou { what, .. }) if what == "permission: Run it?")),
+            "{report:?}"
+        );
+        assert!(
+            h.stats.panes.lock().unwrap().iter().all(|p| p.reports),
+            "the stats thread is told, to raise no alert of its own"
+        );
+        stop(&mut h);
+    }
+
+    fn entry_title(h: &Hub) -> String {
+        h.log.back().unwrap().title.clone()
+    }
+
+    #[test]
+    fn a_program_that_asks_whether_it_can_report_reads_the_answer() {
+        let mut h = hub();
+        // Ten bytes of answer, with the two that would be read as a sequence again made plain.
+        let script = "stty raw -echo; printf '\\033]7501;?\\033\\\\'; head -c 10 | tr '\\033\\\\' 'EB'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        shows(&h, i, "E]7501;?EB");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_notification_of_a_program_is_an_alert_of_its_pane() {
+        let mut h = hub();
+        let script = "printf '\\033]777;notify;make;done in 2s\\007\\033]9;4;1;50\\007'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        heard(&mut h, Instant::now());
+        assert_eq!(h.log.len(), 1, "progress is no notification");
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.level, entry.body.as_str()),
+            (Some(h.panes[i].id), LogLevel::Info, "done in 2s")
+        );
+        assert!(entry.title.ends_with(" · make"), "{}", entry.title);
+        let events = h.take_events();
+        assert!(events.contains(&HubEvent::Bell), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, HubEvent::Notify { .. })),
+            "{events:?}"
+        );
+        assert_eq!(h.reports(), [], "it says nothing of what it does");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_program_that_notifies_without_pause_is_heard_three_times() {
+        let mut h = hub();
+        let script = "i=0; while [ $i -lt 30 ]; do printf '\\033]9;n%s\\007' $i; sleep 0.02; i=$((i+1)); done; \
+                      echo over; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let t0 = Instant::now();
+        wait_until("all of them", || {
+            h.hear_programs(t0, Utc::now());
+            h.panes[i].try_scan_text(0).is_some_and(|t| t.contains("over"))
+        });
+        h.hear_programs(t0, Utc::now());
+        assert_eq!(h.log.len(), 3);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn the_bell_of_a_program_that_reports_is_no_alert_of_its_own() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=working\\007\\a'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Opencode, script) else {
+            return;
+        };
+        wait_until("the report", || h.hear_programs(Instant::now(), Utc::now()));
+        wait_until("the bell to be heard", || {
+            h.hear_rings(Instant::now());
+            h.panes[i].try_scan_text(0).is_some()
+        });
+        h.hear_rings(Instant::now());
+        assert!(h.log.is_empty(), "{:?}", h.log);
         stop(&mut h);
     }
 

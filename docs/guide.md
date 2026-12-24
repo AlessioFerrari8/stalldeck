@@ -138,7 +138,19 @@ Below that is what the agent waits for, the tool it is using, or its state, and 
 
 The list needs a terminal at least 72 columns wide.
 
-How the state is known depends on the agent:
+How the state is known depends on the agent. A program that **says itself** what it does is believed before
+anything else. It does so with `OSC 7501`, the
+[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status): StallDeck answers the
+question whether it understands it, and the program then reports that it is working, waiting for you (with what
+for), idle, done or failed. Recent Claude Code, Codex (0.163 does, 0.114 does not) and opencode (2.x) report this
+way, and so can any script:
+
+```sh
+printf '\033]7501;state=blocked:kind=question\033\\'
+```
+
+What is under way is dropped when the program ends, or when a shell with prompt marks (`OSC 133`) shows its
+prompt again. Without a report:
 
 - **Claude Code** keeps a small file per running session that says whether it is busy, idle or waiting, and for what.
 - **Codex** and **Gemini CLI** show as working or idle, and Codex also as at a limit. Neither records that it waits
@@ -146,21 +158,26 @@ How the state is known depends on the agent:
 - **opencode** and **agy** count as working while they print, and as idle two seconds after they stop. StallDeck
   reads none of their files.
 
+In a `tmux` or `screen` inside a pane, a report reaches StallDeck only if that program passes it on.
+
 ## Alerts
 
 An alert appears in the footer, goes into the alert log (`Ctrl-]` `!`), and rings the terminal bell. These raise one:
 
 | Alert | Agents | Desktop notification |
 |---|---|---|
-| needs you | Claude Code | yes |
+| needs you | Claude Code, and any program that reports it | yes |
+| a notification the program sends (`OSC 9`, `OSC 777`, `OSC 99`) | any program | yes |
 | hit a limit, can resume | Claude Code, Codex | yes |
 | context at 85 %, and again at 95 % | Claude Code, Codex, Gemini CLI | no |
-| rang the bell | opencode, agy | no |
+| rang the bell | opencode, agy, while they report nothing | no |
 
 `Enter` on an entry of the log goes to the pane that raised it. The context warnings start over once the context has
 fallen below 75 %, for example after `/compact`.
 
 The daemon sends the notifications, so you get them with no client attached. The log keeps the last 100 alerts.
+What a program prints can cause only so many: three at once and then one every ten seconds, for each pane, both of
+"needs you" and of its own notifications. Their text is cut short and stripped of control characters.
 `--no-notify` turns off the notifications, and `--no-bell` the bell of that terminal.
 
 ## Context, tokens and cost

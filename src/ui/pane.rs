@@ -453,6 +453,8 @@ mod tests {
             session: Some(session),
             ctx_level: 0,
             busy: None,
+            reported: None,
+            failed: false,
         }
     }
 

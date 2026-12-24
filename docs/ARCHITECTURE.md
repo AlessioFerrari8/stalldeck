@@ -59,6 +59,10 @@ it is not compared: it chooses which daemon is meant.
 | `wake.rs` | how a thread waits for something to change |
 | `emu.rs` | `Emulator`: the only module that uses `alacritty_terminal`; parses output, answers queries, builds `Frame`s |
 | `frame.rs` | a screen as rows of styled runs |
+| `osc.rs` | finds, beside the parser, the escape sequences that the daemon acts on itself |
+| `reported.rs` | what a program says of itself (`OSC 7501`): parsing, the records, the one state shown |
+| `notices.rs` | the notifications a program asks for (`OSC 9`, `777`, `99`) |
+| `watch.rs` | per pane, when what its program says is an alert, and at what rate |
 | `keys.rs` | a key → the bytes a terminal sends; paste wrapping |
 | `link.rs` | which session belongs to which pane |
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis |
@@ -186,6 +190,7 @@ whose minor has it. Paths and other strings of the system travel as lossy UTF-8.
 | `Alert`, `Reply` | queued in order; a client with more than 1,000 messages or 8 MiB waiting is disconnected |
 | `Clipboard` | a program's request to set the clipboard; nothing sends it yet |
 | `Bye { reason }` | the daemon is going away |
+| `Reports` | since 2.3: what the panes' programs say of themselves, the whole list |
 
 **Frames.** For each client and each pane it shows, the daemon keeps a hash of every row it
 sent. When the pane changes, that client's sender builds the screen at that client's offset and

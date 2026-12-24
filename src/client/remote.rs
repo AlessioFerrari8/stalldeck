@@ -8,7 +8,7 @@ use super::{End, Incoming};
 use crate::frame::{Frame, Row};
 use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View, plain};
 use crate::limits::{AgentLimits, LimitAgent, LimitsView, Shown};
-use crate::model::{PaneState, Session, Snapshot, Status};
+use crate::model::{PaneReport, PaneState, Session, Snapshot, Status, pane_status};
 use crate::proto::{
     ClientMsg, DaemonMsg, DaemonOpts, FrameMsg, PRE_WELCOME_MAX, PaneId, PaneMeta, ReplyBody, Request, StatsView,
 };
@@ -48,6 +48,8 @@ pub struct Remote {
     /// The figures of the limits dock, as they were when the daemon sent them: a window can have ended
     /// since.
     pub limits: LimitsView,
+    /// What the panes' own programs say of themselves, by pane.
+    reports: HashMap<PaneId, PaneReport>,
     /// The alerts so far, oldest first, at most `LOG_CAP`.
     pub log: VecDeque<LogEntry>,
     /// What the daemon was started with; `None` until it has said so, as the first thing.
@@ -103,6 +105,7 @@ impl Remote {
             ledger: BTreeMap::new(),
             ctx_levels: HashMap::new(),
             limits: LimitsView::default(),
+            reports: HashMap::new(),
             log: VecDeque::new(),
             options: None,
             minor: 0,
@@ -155,6 +158,9 @@ impl Remote {
             }
             DaemonMsg::Bell => return Some(Effect::Bell),
             DaemonMsg::Limits(limits) => self.limits = limits.into(),
+            DaemonMsg::Reports(all) => {
+                self.reports = all.into_iter().map(|view| (view.pane, view.into())).collect();
+            }
             // No daemon sends one: a program's wish to set the clipboard ends at its emulator.
             DaemonMsg::Clipboard { .. } => {}
             DaemonMsg::Reply { id, result } => {
@@ -278,17 +284,29 @@ impl Remote {
         self.ctx_levels.get(&s.key).copied().unwrap_or(0)
     }
 
+    /// What the program of pane `pane` says of itself.
+    pub fn report(&self, pane: PaneId) -> Option<&PaneReport> {
+        self.reports.get(&pane)
+    }
+
+    /// What pane `pane` is doing, as far as it is told: by its program, or by the files of its session.
+    pub fn status(&self, pane: PaneId, busy: Option<bool>) -> Option<&Status> {
+        let reported = self.report(pane).and_then(|r| r.status.as_ref());
+        let read = self.session(pane).map(|s| &s.status);
+        pane_status(reported, read, busy, false)
+    }
+
     /// How many panes have an agent that needs a person.
     pub fn needs_you(&self) -> usize {
-        let sessions = self.panes.iter().filter_map(|p| self.session(p.state.id));
-        sessions.filter(|s| matches!(s.status, Status::NeedsYou { .. })).count()
+        let asks = |p: &&RemotePane| matches!(self.status(p.state.id, None), Some(Status::NeedsYou { .. }));
+        self.panes.iter().filter(asks).count()
     }
 
     /// Panes whose agent waits, for `app::next_waiting`: place, rank, since when (see
     /// [`Status::waits`]).
     pub fn waiting(&self) -> Vec<(usize, u8, Option<DateTime<Utc>>)> {
         let waits = |(i, pane): (usize, &RemotePane)| {
-            let (rank, since) = self.session(pane.state.id)?.status.waits()?;
+            let (rank, since) = self.status(pane.state.id, None)?.waits()?;
             Some((i, rank, since))
         };
         self.panes.iter().enumerate().filter_map(waits).collect()

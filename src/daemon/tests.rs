@@ -13,11 +13,12 @@ use crate::hub::testing::{needs_you_update, stats, wait_until};
 use crate::hub::{GONE, LOG_CAP, LogLevel};
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::tap::{parse_payload, write_state};
+use crate::model::{Session, Status};
 use crate::platform::testing::{self, Endpoint, TempDir, endpoint, in_thread};
 use crate::proto::{
     ClientMsg, Depth, FRAME_MAX, FrameError, FrameMsg, HandshakeAnswer, Hello, LimitsView, LogEntryView,
-    PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, ReplyBody, Request, TermCaps, UiState, WireKind,
-    decode, read_frame, write_frame,
+    PRE_WELCOME_MAX, PROTO_MAJOR, PROTO_MINOR, PaneId, PaneMeta, REPORT_MINOR, ReplyBody, Request, TermCaps, UiState,
+    WireKind, decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
 use crate::screen::TURN_WITHIN;
@@ -4017,4 +4018,83 @@ fn a_client_of_2_1_and_one_of_today_are_each_sent_what_they_read() {
     write_frame(&late, &hello(PROTO_MAJOR, 1)).unwrap();
     next_frame(&late).unwrap();
     assert_eq!(limits_of_2_1(&late, 1), [Agent::Claude]);
+}
+
+/// The variants of the daemon's messages that `conn` is sent before the next limits, which is the last state.
+fn variants_until_limits(conn: &Conn) -> Vec<u32> {
+    let mut variants = Vec::new();
+    loop {
+        let body = next_frame(conn).expect("the daemon goes on");
+        variants.push(decode(&body).expect("a variant"));
+        if crate::proto::is_limits(&body) {
+            return variants;
+        }
+    }
+}
+
+#[test]
+fn what_a_program_says_of_itself_reaches_the_clients_that_can_read_it() {
+    use crate::proto::{PaneReportView, StatusView};
+    let daemon = start(quiet(), SOON, |_| {});
+    let mut client = TestClient::attach(&daemon);
+    let report = "printf '\\033]7501;state=blocked\\007'; sleep 30";
+    let Some((_, args)) = testing::script(report, None) else {
+        return;
+    };
+    // Not `run`, which reads up to the answer: the report can come before it.
+    client.request(new_pane(WireKind::Shell, args));
+    let reports: Vec<PaneReportView> = client.recv_until("the report", |msg| match msg {
+        DaemonMsg::Reports(reports) if !reports.is_empty() => Some(reports),
+        _ => None,
+    });
+    let pane = reports[0].pane;
+    assert!(
+        matches!(&reports[..], [r] if matches!(&r.status, Some(StatusView::NeedsYou { what, .. }) if what == "input")),
+        "{reports:?}"
+    );
+    // One that attaches now has them among the states, and one that cannot read them is sent none.
+    for (minor, sent) in [(PROTO_MINOR, true), (REPORT_MINOR - 1, false)] {
+        let late = connect(&daemon);
+        write_frame(&late, &hello(PROTO_MAJOR, minor)).unwrap();
+        next_frame(&late).unwrap();
+        let variants = variants_until_limits(&late);
+        assert_eq!(variants.contains(&11), sent, "2.{minor}: {variants:?}");
+    }
+    client.request(Request::Close { pane });
+    client.recv_until("no report any more", |msg| match msg {
+        DaemonMsg::Reports(reports) if reports.is_empty() => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn the_state_a_program_reports_beats_the_one_read_of_its_session() {
+    use crate::model::{Agent, Snapshot};
+    use crate::proto::StatusView;
+    let poll = |panes: &[PaneInfo]| {
+        let now = Utc::now();
+        let session = Session::new(Agent::Claude, "abc", Path::new("/tmp"), now, Status::Idle);
+        Update {
+            snapshot: Snapshot {
+                at: now,
+                sessions: vec![session],
+            },
+            links: panes.iter().map(|p| (p.id, 0)).collect(),
+            alerts: vec![],
+            limits: vec![],
+        }
+    };
+    let daemon = start(polling(Duration::from_millis(50), poll), SOON, |_| {});
+    let mut client = TestClient::attach(&daemon);
+    let Some((_, args)) = testing::script("printf '\\033]7501;state=working\\007'; sleep 30", None) else {
+        return;
+    };
+    client.request(new_pane(WireKind::Shell, args));
+    client.recv_until("the reported state on the session", |msg| match msg {
+        DaemonMsg::Stats(stats) => {
+            let status = stats.sessions.first().map(|s| &s.status);
+            matches!(status, Some(StatusView::Working { .. })).then_some(())
+        }
+        _ => None,
+    });
 }

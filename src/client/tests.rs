@@ -13,8 +13,8 @@ use crate::platform::testing::{self, Endpoint, endpoint, in_thread};
 use crate::platform::{self, SocketId};
 use crate::proto::{
     ClientMsg, DaemonOpts, Depth, FRAME_MAX, FrameMsg, HandshakeAnswer, Hello, LogEntryView, PRE_WELCOME_MAX,
-    PROTO_MAJOR, PROTO_MINOR, PaneMeta, ReplyBody, Request, SessionView, StatsView, StatusView, TermCaps, UiState,
-    WireKind, WireLevel, WireWindow, check_hello, decode, read_frame, write_frame,
+    PROTO_MAJOR, PROTO_MINOR, PaneMeta, PaneReportView, ReplyBody, Request, SessionView, StatsView, StatusView,
+    TermCaps, UiState, WireKind, WireLevel, WireWindow, check_hello, decode, read_frame, write_frame,
 };
 use crate::pty::Kind;
 use crate::stats::Update;
@@ -1384,4 +1384,26 @@ fn a_daemon_of_2_1_is_read_and_its_missing_agents_have_no_data() {
     assert_eq!((view.agents[2].five_hour, view.agents[3].quota), (None, None));
     drop(link);
     daemon.ends();
+}
+
+#[test]
+fn what_a_program_says_of_itself_counts_with_or_without_a_session() {
+    let mut remote = Remote::new();
+    remote.apply(DaemonMsg::Panes(vec![meta(7), meta(9)]));
+    let asks = StatusView::NeedsYou {
+        what: "input".into(),
+        since: at(3),
+    };
+    let report = |pane, status: &StatusView| PaneReportView {
+        pane,
+        status: Some(status.clone()),
+        failed: false,
+    };
+    assert!(remote.apply(DaemonMsg::Reports(vec![report(9, &asks)])).is_none());
+    assert_eq!(remote.needs_you(), 1);
+    assert_eq!(remote.waiting(), [(1, 0, Some(at(3)))]);
+    // The list is the whole of them.
+    remote.apply(DaemonMsg::Reports(vec![report(7, &StatusView::Idle)]));
+    assert_eq!((remote.needs_you(), remote.waiting()), (0, vec![]));
+    assert!(remote.report(9).is_none() && remote.report(7).is_some());
 }

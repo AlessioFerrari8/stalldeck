@@ -25,6 +25,8 @@ pub struct PaneInfo {
     pub pid: Option<u32>,
     pub cwd: PathBuf,
     pub spawned_at: DateTime<Utc>,
+    /// Its program says itself when it needs somebody, so that no file is to be believed on that.
+    pub reports: bool,
 }
 
 /// One poll of the transcripts.
@@ -151,6 +153,15 @@ pub struct Options {
     pub limits_dir: Option<PathBuf>,
 }
 
+/// Raises a desktop notification, where this build can. It returns at once, and without a desktop nothing
+/// happens.
+pub fn notify_desktop(title: &str, body: &str) {
+    #[cfg(stalltop)]
+    stalltop::notify::desktop(title, body);
+    #[cfg(not(stalltop))]
+    let _ = (title, body);
+}
+
 /// The source this build has: stalltop's where it is built, else [`NullStats`].
 #[cfg(stalltop)]
 pub fn default_source(opts: &Options) -> Box<dyn StatsSource> {
@@ -271,6 +282,9 @@ mod from_stalltop {
             let linked: Vec<Session> = mine.iter().map(|(_, s)| s.clone()).collect();
             let mut alerts = Vec::new();
             for alert in self.alerter.update(&linked, now) {
+                if said_by_the_pane(&alert, &mine, panes) {
+                    continue;
+                }
                 self.notifier.send(&alert);
                 alerts.push(AlertMsg::new(&alert, &mine));
             }
@@ -306,6 +320,13 @@ mod from_stalltop {
                 body,
             }
         }
+    }
+
+    /// Whether `alert` is one that the program of its pane raises itself: it says when it needs somebody, and
+    /// what its files seem to say of that is a guess.
+    pub fn said_by_the_pane(alert: &Alert, mine: &[(u64, Session)], panes: &[PaneInfo]) -> bool {
+        let pane = pane_for(alert, mine);
+        matches!(alert, Alert::NeedsYou { .. }) && panes.iter().any(|p| Some(p.id) == pane && p.reports)
     }
 
     /// The pane an alert is about: the one the linked sessions `mine` (pane id, session) tie to its session.
@@ -446,6 +467,40 @@ mod from_stalltop {
                 project: "api".into(),
             };
             assert_eq!(pane_for(&gone, &mine), None, "no other pane is taken for it");
+        }
+
+        #[test]
+        fn a_pane_that_says_when_it_needs_somebody_is_not_guessed_about() {
+            let waiting = Status::NeedsYou {
+                what: "Bash: ls".into(),
+                since: Utc::now(),
+            };
+            let mine = vec![(3, session("a", "/work/api", waiting))];
+            let needs = Alert::NeedsYou {
+                session: "claude:a".into(),
+                project: "api".into(),
+                what: "Bash: ls".into(),
+            };
+            let limited = Alert::Limited {
+                session: "claude:a".into(),
+                project: "api".into(),
+                kind: "5-hour".into(),
+                reset_at: None,
+            };
+            let pane = |id, reports| PaneInfo {
+                id,
+                agent: Some(crate::model::Agent::Claude),
+                pid: Some(1),
+                cwd: "/work/api".into(),
+                spawned_at: Utc::now(),
+                reports,
+            };
+            assert!(said_by_the_pane(&needs, &mine, &[pane(3, true)]));
+            assert!(!said_by_the_pane(&needs, &mine, &[pane(3, false), pane(4, true)]));
+            assert!(
+                !said_by_the_pane(&limited, &mine, &[pane(3, true)]),
+                "a limit it does not say"
+            );
         }
 
         #[test]
@@ -689,6 +744,7 @@ mod tests {
             pid: Some(42),
             cwd: "/work/api".into(),
             spawned_at: Utc::now(),
+            reports: false,
         }];
         let update = null.collect(&panes);
         assert!(update.snapshot.sessions.is_empty());

@@ -30,7 +30,9 @@ enum Waits {
 
 fn waits(msg: &DaemonMsg) -> Waits {
     match msg {
-        DaemonMsg::Panes(_) | DaemonMsg::Stats(_) | DaemonMsg::Limits(_) | DaemonMsg::Bell => Waits::Replaceable,
+        DaemonMsg::Panes(_) | DaemonMsg::Stats(_) | DaemonMsg::Limits(_) | DaemonMsg::Reports(_) | DaemonMsg::Bell => {
+            Waits::Replaceable
+        }
         DaemonMsg::Options(_) | DaemonMsg::Attached { .. } => Waits::Once,
         DaemonMsg::Reply { .. }
         | DaemonMsg::Alert(_)

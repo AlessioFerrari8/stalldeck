@@ -117,10 +117,21 @@ impl Status {
     }
 }
 
-/// What a pane is doing: what its session's files say and, for the agents judged by their output
-/// (`busy`), whether it prints. `None` when nothing is known of it.
-pub fn pane_status(session: Option<&Status>, busy: Option<bool>, exited: bool) -> Option<&Status> {
+/// What a pane is doing: what its program says of itself (`reported`), else what its session's files say and,
+/// for the agents judged by their output (`busy`), whether it prints. `None` when nothing is known of it.
+pub fn pane_status<'a>(
+    reported: Option<&'a Status>,
+    session: Option<&'a Status>,
+    busy: Option<bool>,
+    exited: bool,
+) -> Option<&'a Status> {
     const WORKING: Status = Status::Working { quiet_secs: 0 };
+    match (reported.filter(|_| !exited), session) {
+        // A program that says it is idle does not know to say that it has hit a limit.
+        (Some(Status::Idle), Some(limit @ Status::RateLimited { .. })) => return Some(limit),
+        (Some(reported), _) => return Some(reported),
+        (None, _) => {}
+    }
     let judged = busy.filter(|_| !exited);
     let judged = judged.map(|busy| if busy { &WORKING } else { &Status::Idle });
     match (session, judged) {
@@ -221,6 +232,18 @@ pub struct PaneState {
     pub workspace: Option<String>,
     /// Whether it is printing, for an agent whose files say too little (see `Kind::working_while_printing`).
     pub busy: Option<bool>,
+}
+
+/// What a pane's own program says of itself (spec §3.4), and what the daemon has kept of that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneReport {
+    pub pane: u64,
+    /// What it says it does, which beats what is read of it elsewhere. `None` when it says nothing.
+    pub status: Option<Status>,
+    /// It says that it failed.
+    pub failed: bool,
+    /// It has finished a piece of work that nobody has looked at yet.
+    pub finished: bool,
 }
 
 /// One poll: when it ran and every session it found.
@@ -459,5 +482,25 @@ mod tests {
             ..TokenUsage::default()
         };
         assert_eq!(t.total(), u64::MAX);
+    }
+
+    #[test]
+    fn what_a_program_says_beats_what_is_read_of_it_but_for_a_limit() {
+        let working = Status::Working { quiet_secs: 0 };
+        let idle = Status::Idle;
+        let limit = Status::RateLimited {
+            kind: "5-hour".into(),
+            reset_at: None,
+        };
+        let asks = Status::NeedsYou {
+            what: "input".into(),
+            since: Utc::now(),
+        };
+        assert_eq!(pane_status(Some(&asks), Some(&working), None, false), Some(&asks));
+        assert_eq!(pane_status(Some(&idle), Some(&working), Some(true), false), Some(&idle));
+        assert_eq!(pane_status(Some(&working), Some(&limit), None, false), Some(&working));
+        assert_eq!(pane_status(Some(&idle), Some(&limit), None, false), Some(&limit));
+        assert_eq!(pane_status(Some(&asks), None, None, false), Some(&asks));
+        assert_eq!(pane_status(Some(&asks), None, None, true), None, "its program is gone");
     }
 }
