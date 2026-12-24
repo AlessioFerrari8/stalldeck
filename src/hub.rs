@@ -315,6 +315,8 @@ pub struct Scanned {
     agent: LimitAgent,
     rev: u64,
     readings: Vec<Reading>,
+    /// The resets of the hits the pane's session has gone on from.
+    left_behind: Vec<DateTime<Utc>>,
 }
 
 impl Scan {
@@ -328,6 +330,7 @@ impl Scan {
             agent: self.agent,
             rev: self.rev,
             readings: banner::scan(self.agent, &text, utc, local),
+            left_behind: banner::left_behind(self.agent, &text, utc, local),
         })
     }
 }
@@ -1038,9 +1041,13 @@ impl Hub {
             agent,
             rev,
             readings,
+            left_behind,
         } in scanned
         {
             self.scans.insert(pane, (rev, now));
+            for reset in left_behind {
+                self.drop_hit(pane, (agent, Window::Quota, reset));
+            }
             #[cfg(test)]
             {
                 self.scans_done += 1;
@@ -1072,6 +1079,16 @@ impl Hub {
             self.keep_screen(reading);
         }
         self.screen.retain(|r| r.survives(utc));
+    }
+
+    /// Forgets the hit that the session of pane `pane` has gone on from, unless another pane's screen
+    /// gave it too.
+    fn drop_hit(&mut self, pane: u64, hit: (LimitAgent, Window, DateTime<Utc>)) {
+        let elsewhere = self.seen.iter().any(|(&id, seen)| id != pane && seen.contains(&hit));
+        if !elsewhere {
+            let of = |r: &Reading| (r.agent, r.window, r.resets_at) == (hit.0, hit.1, Some(hit.2));
+            self.screen.retain(|r| !of(r));
+        }
     }
 
     /// When `due_scans` has something to do next, for who does not call it all the time: a screen
@@ -3442,6 +3459,26 @@ mod tests {
             return;
         };
         assert_eq!(daily(&h, after(45)), None);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_hit_the_opencode_session_went_on_from_is_dropped() {
+        let mut h = hub();
+        let script = "printf \"   You've used today's free messages. They reset at 9:44 PM.\\n   \
+                      Upgrade to OpenCode Go → /connect · Switch model → /models\\n\\n   Build · One · 1s\\n\"; \
+                      read x; printf '\\n   Here I am.\\n\\n   Build · Two · 2s\\n'; sleep 30";
+        let Some(i) = scripted(&mut h, Kind::Opencode, script) else {
+            return;
+        };
+        shows(&h, i, "Build · One");
+        let (t0, utc) = (Instant::now(), at("2026-12-10T10:00:00Z"));
+        scanned(&mut h, t0, utc);
+        assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
+        h.panes[i].write(b"\r");
+        shows(&h, i, "Build · Two");
+        scanned(&mut h, t0 + Duration::from_secs(2), utc);
+        assert!(h.screen.is_empty(), "{:?}", h.screen);
         stop(&mut h);
     }
 

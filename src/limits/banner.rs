@@ -17,10 +17,12 @@ const CODEX_AT: &str = "try again at ";
 const GEMINI_HIT: &str = "Usage limit reached for ";
 const GEMINI_AT: &str = "Access resets at ";
 /// opencode's message at its free limit, as its session draws it (spec §6.5.16): the hit, the time,
-/// and the line under them.
+/// and the row under them, which a narrow pane wraps.
 const OPENCODE_HIT: &str = "You've used today's free messages.";
 const OPENCODE_AT: &str = "They reset at ";
-const OPENCODE_NEXT: &str = "Upgrade to OpenCode Go";
+const OPENCODE_NEXT: &str = "Upgrade to OpenCode Go → /connect · Switch model → /models";
+/// A row that begins this much further right than opencode's message has nothing but the sidebar on it.
+const ASIDE: usize = 30;
 /// The header of the quota in Gemini's footer, and two of the others by which a row is known for the
 /// footer's.
 const QUOTA: &str = "quota";
@@ -79,7 +81,7 @@ pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffse
             CODEX_HIT => quota(&message, CODEX_AT, false, now, local).map(|t| (Window::Quota, 100.0, t)),
             // Its own message begins its row: behind a border are the user's words or a tool's.
             OPENCODE_HIT => opencode(&message, now, local)
-                .filter(|_| begins_row(text, at) && offers_more(rows))
+                .filter(|_| begins_row(text, at) && place(&text[at..]) == Some(Place::Last))
                 .map(|t| (Window::Quota, 100.0, t)),
             _ => quota(&message, GEMINI_AT, true, now, local).map(|t| (Window::Quota, 100.0, t)),
         };
@@ -203,12 +205,79 @@ fn begins_row(text: &str, at: usize) -> bool {
     before.is_empty() || before.ends_with('\n')
 }
 
-/// Whether a row under the message begins with opencode's offer of its paid tier. Looked for by rows:
-/// a wide pane has the sidebar on the same ones, to the right.
-fn offers_more(rows: &str) -> bool {
-    rows.lines()
-        .skip(1)
-        .any(|row| row.trim_start().starts_with(OPENCODE_NEXT))
+/// The resets of the limits that opencode's session has gone on from: the message is there, and under it
+/// a later answer.
+pub fn left_behind(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffset) -> Vec<DateTime<Utc>> {
+    if agent != LimitAgent::Opencode {
+        return Vec::new();
+    }
+    let hits = text.match_indices(OPENCODE_HIT).map(|(at, _)| at);
+    let past = hits.filter(|&at| begins_row(text, at) && place(&text[at..]) == Some(Place::Past));
+    past.filter_map(|at| {
+        let message = collapse(&text[at..rows_end(text, at, text.len())]);
+        opencode(&message, now, local)
+    })
+    .collect()
+}
+
+/// Where opencode's message stands in its session.
+#[derive(PartialEq)]
+enum Place {
+    /// Nothing has come after it.
+    Last,
+    /// A later answer has.
+    Past,
+}
+
+/// Where the message that `text` begins with stands; None for one that is not opencode's own: without
+/// the whole row that offers more, or with other text under that row, as in an answer that quotes it.
+///
+/// Under an error opencode leaves a blank row and then says which agent and model it was (spec §6.5.16);
+/// under an answer it says so at once. Looked for by rows: a wide pane has the sidebar on the same ones,
+/// to the right.
+fn place(text: &str) -> Option<Place> {
+    let mut rows = text.split('\n').skip(1);
+    let offer = OPENCODE_NEXT.split(" → ").next()?;
+    let first = rows
+        .by_ref()
+        .take(ROWS_AFTER)
+        .find(|row| row.trim_start().starts_with(offer))?;
+    let column = indent(first);
+    let aside = |row: &str| row.trim().is_empty() || indent(row) > column + ASIDE;
+    let mut said = cell(first).to_string();
+    while said != OPENCODE_NEXT {
+        if !OPENCODE_NEXT.starts_with(&said) {
+            return None;
+        }
+        let row = rows.find(|row| !aside(row))?;
+        said.push(' ');
+        said.push_str(cell(row));
+    }
+    let names_the_model = |row: &str| indent(row) == column && cell(row).contains(" · ");
+    let mut blank = false;
+    let under = rows.find(|row| {
+        let empty = aside(row);
+        blank |= empty;
+        !empty
+    });
+    match under {
+        None => Some(Place::Last),
+        Some(row) if blank && names_the_model(row) => {
+            let later = rows.any(names_the_model);
+            Some(if later { Place::Past } else { Place::Last })
+        }
+        Some(_) => None,
+    }
+}
+
+/// The blanks a row begins with.
+fn indent(row: &str) -> usize {
+    row.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// What a row begins with, up to the gap that keeps the sidebar apart.
+fn cell(row: &str) -> &str {
+    row.trim_start().split("  ").next().unwrap_or_default().trim_end()
 }
 
 /// The instant opencode's message names. A time alone is today's, passed or not; one on another day
@@ -712,7 +781,8 @@ mod tests {
         }
         let narrow = "  You've used today's free messages. They
   reset at 9:44 PM.
-  Upgrade to OpenCode Go → /connect ·";
+  Upgrade to OpenCode Go → /connect ·
+  Switch model → /models";
         assert_eq!(resets(narrow, now()), evening);
     }
 
@@ -780,6 +850,70 @@ mod tests {
             assert_eq!(resets(&look, now()), None, "{look}");
         }
         assert!(scan(LimitAgent::Claude, &text, now(), local()).is_empty());
+    }
+
+    /// The message as a session shows it: a blank row, the row with the agent and the model, and the prompt.
+    fn in_session(message: &str) -> String {
+        format!(
+            "{message}
+
+   Build · DeepSeek V4.1 Flash Free · 1.2s
+
+  ┃
+  ┃  Ask anything
+  ┃  Build · DeepSeek V4.1 Flash Free
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                   tab agents  ctrl+p commands"
+        )
+    }
+
+    #[test]
+    fn opencodes_message_is_read_with_the_rest_of_its_session_under_it() {
+        let evening = Some(utc("2026-12-10T20:44:00Z"));
+        assert_eq!(resets(&in_session(&opencode("9:44 PM")), now()), evening);
+        // The sidebar is on the blank row too.
+        let beside = in_session(&opencode("9:44 PM")).replacen("\n\n", &format!("\n{:80}$0.00 spent\n", ""), 1);
+        assert_eq!(resets(&beside, now()), evening, "{beside}");
+    }
+
+    #[test]
+    fn an_answer_that_quotes_opencodes_message_is_not_a_hit() {
+        let quote = opencode("9:44 PM");
+        let answers = [
+            format!("   When the free tier ends opencode prints:\n\n{quote}\n\n   You can switch model then."),
+            format!("{quote}\n\n   You can switch model then.\n\n   Build · DeepSeek · 4s"),
+            format!("{quote}\n   You can switch model then."),
+            // An answer that ends with the quote has the agent's row right under it, with no blank one.
+            format!("{quote}\n   Build · DeepSeek · 4s\n\n  ┃\n  ┃  Ask anything"),
+            format!("{quote}\n\n  ┃  and then?"),
+            // The offer is not the whole of its row.
+            quote.replace("/models", "/themes"),
+            quote.replace(" · Switch model → /models", ""),
+        ];
+        for answer in answers {
+            assert_eq!(resets(&answer, now()), None, "{answer}");
+            assert!(left_behind(LimitAgent::Opencode, &answer, now(), local()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_message_the_session_went_on_from_is_left_behind() {
+        let session = |later: &str| {
+            format!(
+                "{}\n\n   Build · DeepSeek · 1s\n\n  ┃  and now?\n\n   Here I am.\n{later}",
+                opencode("9:44 PM")
+            )
+        };
+        let left = |text: &str| left_behind(LimitAgent::Opencode, text, now(), local());
+        // While the next answer is being written the message is not yet known to be behind.
+        assert!(left(&session("")).is_empty());
+        let answered = session("\n   Build · Another · 2s");
+        assert_eq!(resets(&answered, now()), None);
+        assert_eq!(left(&answered), [utc("2026-12-10T20:44:00Z")]);
+        // A second hit under it is the one that counts.
+        let again = format!("{}\n\n{}", session("\n   Build · Another · 2s"), opencode("11:00 PM"));
+        assert_eq!(resets(&again, now()), Some(utc("2026-12-10T22:00:00Z")));
+        assert!(left_behind(LimitAgent::Claude, &answered, now(), local()).is_empty());
     }
 
     #[test]

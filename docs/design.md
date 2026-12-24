@@ -1531,10 +1531,17 @@ model, so the list shows the most used of the panes' figures that are still unde
 #### 6.5.16 opencode's message
 
 At the free tier's limit opencode 2.5.0 draws in the session `You've used today's free messages.
-They reset at <time>.` and under it `Upgrade to OpenCode Go → …`. All three parts are required (the
-last at the start of a row, since a wide pane has the sidebar on the same rows), the first with only
-blanks before it on its row (the user's own words are drawn behind a border). The
-time is what the machine's locale writes, `9:44 PM` or `21:44`, alone when it is the same day and
+They reset at <time>.` and under it `Upgrade to OpenCode Go → /connect · Switch model → /models`. All three
+parts are required, the last in whole (a narrow pane wraps it), the first with only blanks before it on its
+row (the user's own words are drawn behind a border). An answer can quote all of it with the same indent, so
+what follows is checked too: nothing, or a blank row and the row with the agent's and model's names (` · `,
+in the message's column), which opencode draws with a blank row under an error and none under an answer
+(read in the installed binary, never seen on screen). An answer that ends with the quote is refused by that
+blank row alone. A later such names row means the session has gone on: the message is not read, and the
+reading that pane's screen gave before is dropped (unless another pane gave it too). Rows that begin far to
+the right are the sidebar's.
+
+The time is what the machine's locale writes, `9:44 PM` or `21:44`, alone when it is the same day and
 with ` · <date>` otherwise; a date is read as D/M/Y, M/D/Y or Y-M-D, whichever lands within the next
 week. A time without a date that has passed is over, not tomorrow's: it is remembered with the other
 readings already seen, so that the same words the next day are not taken for a new hit. The reading

@@ -208,7 +208,7 @@ means that the agent has said nothing that StallDeck can read, not that nothing 
 | Codex | its session log, of the last 8 days, and limit messages on the screen | 5-hour and weekly, with reset times, as old as the last turn. The shape of the log has not been checked against a real turn |
 | Gemini CLI | the `quota` item of its footer, and the limit message on the screen | the day's percentage, with no reset time, as old as Gemini's last reply; with several panes, the most used one. The weakest: it needs the footer on screen with its `quota` item, in a pane wide enough for it, and goes away 30 minutes after the last reply or change |
 | agy | the figures it gives to its status line | 5-hour and weekly of the model group in use (Gemini, or Claude and GPT); with panes on both, the more used one. As old as the last time a pane's figures changed. Not yet tried with a real agy |
-| opencode | the "free messages" message on the screen | only the hit, of its free tier, with about the time it ends. It concerns the model in use: another one may still answer |
+| opencode | the "free messages" message on the screen | only the hit, of its free tier, with about the time it ends, while its message is the last thing in the session. It concerns the model in use: another one may still answer |
 
 A figure read off a screen is only as good as the agent's wording: after an update that changes it, the row says
 `no data`. A time that opencode gives without a date is taken as today's.
