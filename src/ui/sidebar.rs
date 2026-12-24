@@ -229,6 +229,7 @@ mod tests {
 
     fn claude(status: Status, edit: impl FnOnce(&mut Session)) -> Info {
         let mut s = Session::new(Agent::Claude, "abc", Path::new("/work/demo"), Utc::now(), status);
+        s.model = Some("claude-opus-4-6".into());
         edit(&mut s);
         Info {
             session: Some(s),

@@ -1363,6 +1363,7 @@ pub(crate) mod testing {
             ..Default::default()
         };
         s.cost_usd = Some(0.1);
+        s.model = Some("claude-opus-4-6".into());
         s.context_tokens = context;
         s.tokens_per_minute[59] = context + 100;
         Update {

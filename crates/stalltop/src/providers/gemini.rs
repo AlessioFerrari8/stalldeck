@@ -7,7 +7,7 @@
 use super::pair::{Log as SessionLog, SLACK, Writer, pair};
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
 use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, Session, TokenUsage, into_session};
-use crate::pricing::cost_usd;
+use crate::pricing::cost_usd_at;
 use crate::procfs::{ProcInfo, ProcessTable};
 use crate::status::{gemini_status, keep_dead};
 use crate::tail::JsonlTail;
@@ -192,7 +192,7 @@ fn add_message(a: &mut Activity, m: &Value) {
                     cache_read: n("cached"),
                     ..Default::default()
                 };
-                a.add_usage(ts, &usage, model.and_then(|m| cost_usd(m, &usage)));
+                a.add_usage(ts, &usage, model.and_then(|m| cost_usd_at(m, &usage, ts)));
             }
             for call in m["toolCalls"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 add_tool_call(a, call, ts);

@@ -435,7 +435,7 @@ mod tests {
     fn info() -> Info {
         let now = chrono::Utc::now();
         let mut session = Session::new(Agent::Claude, "abc", Path::new("/work"), now, Status::Idle);
-        session.model = Some("claude-opus-5-5".into());
+        session.model = Some("claude-opus-4-6".into());
         session.context_tokens = 44_000;
         session.tokens.input = 44_000;
         session.cost_usd = Some(0.05);
@@ -480,13 +480,13 @@ mod tests {
         };
         assert_eq!(
             says(100),
-            "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05 · 44k tokens · ~/work"
+            "○ 1 work · claude · opus-4-6 · idle 22% context · $0.05 · 44k tokens · ~/work"
         );
         assert_eq!(
             says(67),
-            "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05 · ~/work"
+            "○ 1 work · claude · opus-4-6 · idle 22% context · $0.05 · ~/work"
         );
-        assert_eq!(says(57), "○ 1 work · claude · opus-5-5 · idle 22% context · $0.05");
+        assert_eq!(says(57), "○ 1 work · claude · opus-4-6 · idle 22% context · $0.05");
         assert_eq!(says(47), "○ 1 work · claude · idle 22% context · $0.05");
         assert_eq!(says(30), "○ 1 work · claude · idle");
         assert_eq!(says(15), "○ 1 work · idle");

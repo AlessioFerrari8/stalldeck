@@ -7,7 +7,7 @@
 
 use super::{ProviderReport, RESCAN_EVERY, clip, local_day, modified_on, mtime};
 use crate::model::{Activity, Agent, DayTotals, Event, EventKind, ProviderState, Session, TokenUsage, into_session};
-use crate::pricing::cost_usd;
+use crate::pricing::cost_usd_at;
 use crate::procfs::{ProcInfo, ProcessTable};
 use crate::status::{gemini_status, keep_dead};
 use crate::tail::JsonlTail;
@@ -65,7 +65,7 @@ impl Transcript {
                     cache_read: n("cache_read_tokens"),
                     ..Default::default()
                 };
-                let cost = a.model.as_deref().and_then(|m| cost_usd(&price_id(m), &usage));
+                let cost = a.model.as_deref().and_then(|m| cost_usd_at(&price_id(m), &usage, ts));
                 a.add_usage(ts, &usage, cost);
                 for call in v["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     add_tool_call(a, call, ts);
@@ -379,6 +379,7 @@ impl super::Provider for AntigravityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pricing::cost_usd;
     use crate::procfs::FakeProcs;
     use crate::providers::Provider;
     use std::io::Write;

@@ -264,7 +264,7 @@ fn draw(d: &mut Attached, w: u16, h: u16) -> String {
 fn session_update(pane_id: u64, status: Status, now: DateTime<Utc>) -> Update {
     // One message priced at $1.25, just now, with 100k tokens in the prompt.
     let mut s = Session::new(Agent::Claude, "abc", Path::new("/work/api"), now, status);
-    s.model = Some("claude-opus-5-5".into());
+    s.model = Some("claude-opus-4-6".into());
     s.tokens = TokenUsage {
         input: 20_000,
         cache_read: 80_000,
@@ -326,7 +326,7 @@ fn stats_show_context_cost_and_status_for_a_linked_pane() {
     d.settle();
     let text = screen(&mut d, 120, 30);
     assert!(text.contains("needs you"), "{text}");
-    assert!(text.contains("opus-5-5"), "{text}");
+    assert!(text.contains("opus-4-6"), "{text}");
     let (list, title) = text.lines().next().unwrap().split_once('│').expect("a list and a pane");
     assert!(
         list.contains("StallDeck") && list.contains("$1.25"),
