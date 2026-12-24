@@ -889,13 +889,30 @@ impl Emulator {
         let (Some(from), Some(to)) = (self.point(from), self.point(to)) else {
             return (String::new(), false);
         };
-        let mut text = self.term.bounds_to_string(from, to);
+        let mut text = self.term.bounds_to_string(from, self.text_end(to));
         text.retain(|c| !c.is_control() || c == '\n' || c == '\t');
         let cut = text.len() > PICK_MAX;
         if cut {
             text.truncate((0..=PICK_MAX).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0));
         }
         (text, cut)
+    }
+
+    /// Where the text of a range that ends at `to` ends. A wide character that did not fit at the end of a row
+    /// leaves a blank there: a range that ends on it takes the character from the next row, or ends before the
+    /// blank when it is there no more. alacritty 0.26 would instead add the first character of the row above,
+    /// which the oldest line does not have.
+    fn text_end(&self, to: Point) -> Point {
+        let grid = self.term.grid();
+        if !grid[to.line][to.column].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            return to;
+        }
+        let next: Point = Point::new(to.line + 1, Column(0));
+        if next.line.0 < grid.screen_lines() as i32 && grid[next.line][next.column].flags.contains(Flags::WIDE_CHAR) {
+            next
+        } else {
+            Point::new(to.line, to.column - 1)
+        }
     }
 
     /// The cell of the grid that `at` names, when it is still there.
@@ -1641,5 +1658,32 @@ mod tests {
         }
         let news = emu.take_news();
         assert_eq!((news.copy.map(|c| c.len()), news.copies_dropped), (Some(COPY_MAX), 2));
+    }
+
+    /// The text of screen lines `from` to `to`, whole.
+    fn lines_of(emu: &Emulator, from: i64, to: i64) -> String {
+        let pushed = emu.pushed() as i64;
+        let at = |line, col| Spot {
+            line: pushed + line,
+            col,
+        };
+        emu.text(at(from, 0), at(to, 4)).0
+    }
+
+    #[test]
+    fn a_selection_ending_where_a_wide_character_did_not_fit_takes_that_character() {
+        // The row `abcd` has a blank at its end: the first wide character went to the next.
+        let mut emu = Emulator::new(5, 5, 0);
+        emu.feed("Zebra\r\nabcd漢字x".as_bytes());
+        assert_eq!(lines_of(&emu, 1, 1), "abcd漢");
+        assert_eq!(lines_of(&emu, 0, 1), "Zebra\nabcd漢");
+        assert_eq!(lines_of(&emu, 1, 2), "abcd漢字x");
+        // And on the oldest line there is, which has no row above it.
+        let mut emu = Emulator::new(2, 5, 0);
+        emu.feed("abcd漢".as_bytes());
+        assert_eq!(lines_of(&emu, 0, 0), "abcd漢");
+        // The next row has been erased since.
+        emu.feed(b"\x1b[2;1H\x1b[K");
+        assert_eq!(lines_of(&emu, 0, 0), "abcd");
     }
 }
