@@ -729,6 +729,12 @@ impl Deck {
             .map(|(t, _)| t.as_str())
     }
 
+    /// How long [`Deck::current_flash`] still has something, when it does.
+    pub fn flash_left(&self) -> Option<Duration> {
+        let (_, at) = self.flash.as_ref()?;
+        FLASH_FOR.checked_sub(at.elapsed())
+    }
+
     /// Has `kind` started in `cwd`, in a pane called `name` which, with `focus`, is focused when it is there.
     /// A relative `cwd` is taken from the folder the deck was started in and sent absolute: the daemon has
     /// another one, and a saved layout opens the same folders wherever it is restored from.

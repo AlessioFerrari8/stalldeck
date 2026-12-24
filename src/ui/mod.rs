@@ -17,6 +17,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use std::time::Duration;
 
 pub const SIDEBAR_W: u16 = 32;
 /// Below this width the sidebar would crowd the panes out.
@@ -508,6 +509,37 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     }
 }
 
+/// How long what [`render`] drew at `now` stays as it is when nothing new comes: a window sleeps that long,
+/// where the terminal draws again and again.
+pub fn steady_for(deck: &Deck, now: DateTime<Utc>) -> Duration {
+    let mut every = Duration::from_secs(60);
+    if deck.mode == Mode::Inspect {
+        every = Duration::from_secs(1);
+    }
+    // Without a daemon nothing goes on.
+    if deck.lost.is_none() {
+        every = infos(deck)
+            .iter()
+            .map(|info| step(info, now))
+            .fold(every, Duration::min);
+    }
+    let every = every.as_millis() as i64;
+    let next = Duration::from_millis((every - now.timestamp_millis().rem_euclid(every)) as u64);
+    deck.flash_left().map_or(next, |left| next.min(left))
+}
+
+/// How often what is drawn of a pane changes by itself: with each step of its spinner, twice a second when it
+/// pulses, with each second while its times are shown in seconds, or else with each minute.
+fn step(info: &Info, now: DateTime<Utc>) -> Duration {
+    let young = |at: DateTime<Utc>| (now - at).num_seconds() < 60;
+    match info.status() {
+        Some(Status::NeedsYou { .. }) => Duration::from_millis(500),
+        Some(status @ Status::Working { .. }) if !status.is_quiet() => Duration::from_millis(100),
+        _ if info.session.as_ref().is_some_and(|s| young(s.last_activity)) => Duration::from_secs(1),
+        _ => Duration::from_secs(60),
+    }
+}
+
 fn header(f: &mut Frame, area: Rect, deck: &Deck, infos: &[Info], now: DateTime<Utc>, tick: u64) {
     let t = theme::t();
     f.render_widget(Block::new().style(Style::new().bg(t.surface)), area);
@@ -918,6 +950,55 @@ mod tests {
         let c = cards(Rect::new(0, 0, SIDEBAR_W, 27), &[Kind::Claude; 4]);
         assert_eq!(c.len(), 4);
         assert!(c.iter().all(|(_, r, compact)| *compact && r.height == CARD_COMPACT));
+    }
+
+    #[test]
+    fn a_deck_is_drawn_again_only_as_often_as_something_moves() {
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let session = |status, ago| {
+            let mut s = Session::new(
+                crate::model::Agent::Claude,
+                "abc",
+                std::path::Path::new("/w"),
+                now,
+                status,
+            );
+            s.last_activity = now - chrono::TimeDelta::seconds(ago);
+            Info {
+                number: 1,
+                kind: Kind::Claude,
+                project: "w".into(),
+                name: None,
+                window_title: String::new(),
+                cwd: "/w".into(),
+                focused: true,
+                exited: false,
+                exit_code: None,
+                pid: None,
+                session: Some(s),
+                ctx_level: 0,
+                busy: None,
+            }
+        };
+        let every = |status, ago| step(&session(status, ago), now).as_millis();
+        assert_eq!(every(Status::Working { quiet_secs: 0 }, 0), 100, "the spinner");
+        let asks = Status::NeedsYou {
+            what: "a question".into(),
+            since: now,
+        };
+        assert_eq!(every(asks, 900), 500, "the pulse");
+        assert_eq!(every(Status::Idle, 5), 1000, "its age is in seconds");
+        assert_eq!(every(Status::Idle, 90), 60_000);
+
+        let mut deck = Deck::new(crate::app::Prefix(']'), "/".into());
+        let late = now + chrono::TimeDelta::milliseconds(59_750 - now.timestamp_millis() % 60_000);
+        assert_eq!(
+            steady_for(&deck, late).as_millis(),
+            250,
+            "until the clock's next minute"
+        );
+        deck.flash("hello");
+        assert!(steady_for(&deck, now) <= Duration::from_secs(8), "until the alert goes");
     }
 
     #[test]

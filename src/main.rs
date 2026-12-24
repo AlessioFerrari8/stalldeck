@@ -5,29 +5,27 @@ use clap::parser::ValueSource;
 use clap::{ArgGroup, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
-    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
-use ratatui::layout::{Position, Rect};
 use stalldeck::app::{Action, Deck, Prefix};
-use stalldeck::client::{self, Link};
-use stalldeck::ctl::{self, ANSWER, END};
+use stalldeck::client::Link;
+use stalldeck::ctl::{self, END};
 use stalldeck::daemon::process::{self, Flags};
+use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
 use stalldeck::hub::clean_name;
 use stalldeck::layout;
 use stalldeck::platform::{self, Tty, TtyWatch};
-use stalldeck::proto::{self, DaemonOpts, TermCaps};
+use stalldeck::proto::{self, TermCaps};
 use stalldeck::pty::Kind;
-use stalldeck::runtime::{self, Place, StartLimits};
+use stalldeck::runtime::{self, Place};
 use stalldeck::ui;
 use stalldeck::ui::theme::{self, Depth, Palette};
 use stalldeck::wake::Wake;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,34 +70,6 @@ struct Args {
     /// Which start-up flags were typed, for a daemon that runs already.
     #[arg(skip)]
     typed: Typed,
-}
-
-/// The start-up flags that were typed, which a daemon that runs already may not go by.
-#[derive(Clone, Copy, Debug, Default)]
-struct Typed {
-    history: bool,
-    interval: bool,
-    home: bool,
-    no_notify: bool,
-}
-
-/// The flags among those typed that say other than what `daemon` was started with (spec §4.1). A relative
-/// `--home` counts from `cwd`, as it does for a daemon that is started with it.
-fn ignored(flags: &Flags, typed: Typed, cwd: &Path, daemon: &DaemonOpts) -> Vec<&'static str> {
-    // Two spellings of one folder are not two folders.
-    let real = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
-    let home = flags.home.as_ref().map(|home| real(cwd.join(home)));
-    let other_home = home != daemon.home.as_ref().map(|home| real(home.into()));
-    let differs = [
-        ("--history", typed.history && flags.history != daemon.history as usize),
-        ("--interval", typed.interval && flags.interval != daemon.interval_ms),
-        ("--home", typed.home && other_home),
-        ("--no-notify", typed.no_notify && daemon.notify),
-    ];
-    differs
-        .into_iter()
-        .filter_map(|(flag, differs)| differs.then_some(flag))
-        .collect()
 }
 
 /// What is asked for in words. The name of a pane's kind is never one of these.
@@ -277,106 +247,6 @@ fn term_caps(palette: Palette, depth: Depth) -> TermCaps {
     TermCaps { depth, ..ctl::TERM }
 }
 
-/// How this deck gets to its daemon, at the start and when that one is gone.
-struct Way {
-    /// The program a daemon is started with. Asked for once: a system that is asked again after an update has
-    /// replaced the file names the one that is gone.
-    exe: PathBuf,
-    place: Place,
-    /// Whether it starts one when there is none, which `stalldeck attach` does not.
-    starts: bool,
-    start: Flags,
-    typed: Typed,
-    cwd: PathBuf,
-    term: TermCaps,
-    wake: Arc<Wake>,
-}
-
-impl Way {
-    /// Attaches `deck` to the daemon, which is started when there is none and `starts`. Gives up as soon as
-    /// `leave`, which is asked again and again, says so. Returns with the link what is to be said of the
-    /// start-up flags that a daemon which was running already does not go by; it is in the deck's log by then.
-    fn attach(&self, deck: &mut Deck, mut leave: impl FnMut() -> bool) -> Result<(Link, Option<String>)> {
-        let exe = self.exe.clone();
-        let args = self.start.daemon_args(self.place.socket(), &self.cwd);
-        let (place, term, wake, starts) = (self.place.clone(), self.term, self.wake.clone(), self.starts);
-        // On a thread of its own, which can be left alone: a daemon that hangs is waited for in many places.
-        let (tell, attached) = channel();
-        let work = move || {
-            let connect = || {
-                if !starts {
-                    return runtime::running(&place);
-                }
-                let mut daemon = std::process::Command::new(&exe);
-                runtime::autostart(&place, daemon.args(&args), StartLimits::default())
-            };
-            // Nobody listens any more after it was given up.
-            let _ = tell.send(client::attach(&place, term, &wake, connect));
-        };
-        let spawned = std::thread::Builder::new().name("attach".into()).spawn(work);
-        spawned.context("cannot start a thread to attach to the daemon")?;
-        let (mut link, started) = loop {
-            match attached.recv_timeout(TURN) {
-                Ok(attached) => break attached?,
-                Err(RecvTimeoutError::Timeout) if leave() => bail!("given up"),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => bail!("cannot attach to the daemon"),
-            }
-        };
-        let died = deck.cut_off && deck.running() > 0;
-        deck.attach(&mut link, ANSWER, started)?;
-        if died && started {
-            // The log has room for little more than the command.
-            deck.note(
-                "the daemon died",
-                "leave and run stalldeck --last --resume to have its panes back; a new pane here replaces what that opens",
-            );
-        }
-        let said = self.unheeded(deck, started);
-        if let Some(said) = &said {
-            deck.note("start-up flags", said);
-        }
-        Ok((link, said))
-    }
-
-    /// Why [`Way::attach`] failed, for the footer, which cuts off the end: what to do comes first.
-    fn not_attached(&self, e: &anyhow::Error) -> String {
-        let cause = e.root_cause().downcast_ref::<std::io::Error>();
-        let not_found = cause.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if self.starts && not_found && !self.exe.exists() {
-            format!("quit and start stalldeck again: its program was moved ({e:#})")
-        } else {
-            format!("{e:#}")
-        }
-    }
-
-    /// What became of a daemon that went without a goodbye, and of its panes, as far as can be told. One that
-    /// only dropped this client still listens at the socket that `link` was made to.
-    fn what_became(&self, deck: &Deck, link: &Link) -> Option<&'static str> {
-        if !deck.cut_off {
-            return None;
-        }
-        match self.place.connect() {
-            Ok(None) if deck.running() > 0 => {
-                Some("the programs in its panes were hung up: stalldeck --last --resume opens them again")
-            }
-            Ok(Some(_)) if link.socket == platform::socket_id(self.place.socket()) => {
-                Some("it still runs: stalldeck attaches again")
-            }
-            _ => None,
-        }
-    }
-
-    /// What to say of the typed start-up flags that the daemon of `deck` does not go by, unless this client
-    /// has just started it.
-    fn unheeded(&self, deck: &Deck, started: bool) -> Option<String> {
-        let daemon = deck.remote.options.as_ref().filter(|_| !started)?;
-        let flags = ignored(&self.start, self.typed, &self.cwd, daemon);
-        let why = "ignored: the running daemon was started with other values";
-        (!flags.is_empty()).then(|| format!("{} {why}", flags.join(", ")))
-    }
-}
-
 /// Opens what the command line asks for, before the first draw. A layout that is refused is an error, a pane
 /// that is refused is only told of, and the others still open. The daemon has `limit` for each, and when it
 /// does not answer one it is asked for no more.
@@ -525,6 +395,7 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
         cwd,
         term: term_caps(palette, depth),
         wake,
+        daemon_env: Vec::new(),
     };
     if way.place.is_around(&platform::process_env) {
         bail!(
@@ -607,12 +478,6 @@ fn deck(args: &Args, starts: bool) -> Result<ExitCode> {
     }
     result.map(|()| ExitCode::SUCCESS)
 }
-
-/// How long the daemon is given to take a goodbye: one that hangs must not hold up the shell.
-const GOODBYE: Duration = Duration::from_secs(1);
-
-/// How long the loop waits for the keyboard before it looks at what the daemon has sent.
-const TURN: Duration = Duration::from_millis(25);
 
 /// The event loop. `tty`, when the deck could open its terminal, is watched for a hang-up, which
 /// ends the loop like `d` does; without it the deck relies on `SIGHUP` alone.
@@ -763,68 +628,12 @@ fn is_left(tty: Option<&TtyWatch>) -> bool {
     false
 }
 
-/// What the mouse does on a terminal of size `area`: a click on a hint of the footer is its key.
-fn on_mouse(area: Rect, deck: &mut Deck, m: MouseEvent) -> Action {
-    let frames = ui::layout(area, deck);
-    let at = Position::new(m.column, m.row);
-    let pane = frames.panes.iter().find(|(_, r)| r.contains(at)).map(|(i, _)| *i);
-    match m.kind {
-        MouseEventKind::Down(MouseButton::Left) => {
-            if let Some(i) = frames.focus_at(at) {
-                deck.click(i);
-            } else if frames.footer.contains(at)
-                && let Some(key) = ui::footer_key(deck, frames.footer.width, at.x - frames.footer.x)
-            {
-                return deck.on_key(key);
-            }
-        }
-        MouseEventKind::ScrollUp => {
-            if let Some(i) = pane {
-                deck.scroll_pane(i, true);
-            }
-        }
-        MouseEventKind::ScrollDown => {
-            if let Some(i) = pane {
-                deck.scroll_pane(i, false);
-            }
-        }
-        _ => {}
-    }
-    Action::None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
-    use stalldeck::app::Mode;
-    use stalldeck::client::Incoming;
-    use stalldeck::proto::{DaemonMsg, DaemonOpts, PaneMeta, WireKind};
-
-    #[test]
-    fn a_click_on_a_footer_hint_does_what_it_names() {
-        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
-        let area = Rect::new(0, 0, 100, 30);
-        let footer = ui::layout(area, &deck).footer;
-        let click = MouseEventKind::Down(MouseButton::Left);
-        let at = |deck: &mut Deck, column| {
-            let event = MouseEvent {
-                kind: click,
-                column,
-                row: footer.y,
-                modifiers: KeyModifiers::NONE,
-            };
-            on_mouse(area, deck, event)
-        };
-        assert!(matches!(at(&mut deck, 1), Action::None));
-        assert_eq!(deck.mode, Mode::NewKind, "the first hint is new");
-        deck.mode = Mode::Normal;
-        let left = (0..100).any(|x| {
-            deck.mode = Mode::Normal;
-            matches!(at(&mut deck, x), Action::Detach)
-        });
-        assert!(left, "quit is among them");
-    }
+    use stalldeck::front::ignored;
+    use stalldeck::proto::DaemonOpts;
+    use std::path::Path;
 
     #[test]
     fn late_panics_are_capped_and_counted() {
@@ -884,48 +693,6 @@ mod tests {
             detached(0, false, false),
             "detached · the daemon did not take all it was sent: what you typed last may be lost"
         );
-    }
-
-    #[test]
-    fn the_mouse_moves_the_focus_only_while_the_daemon_is_there() {
-        let pane = |id| PaneMeta {
-            id,
-            kind: WireKind::Shell,
-            cwd: "/".into(),
-            name: None,
-            title: String::new(),
-            pid: None,
-            exited: false,
-            exit_code: None,
-            rows: 24,
-            cols: 80,
-            history: 0,
-            last_session: None,
-            spawned_at: Utc::now(),
-            workspace: None,
-            busy: None,
-        };
-        let mut deck = Deck::new(Prefix::parse("ctrl-]").unwrap(), PathBuf::from("/"));
-        deck.take(Incoming::Msg(DaemonMsg::Panes(vec![pane(1), pane(2)])));
-        deck.grid = true;
-        let area = Rect::new(0, 0, 100, 30);
-        let frames = ui::layout(area, &deck);
-        let (_, second) = *frames.panes.iter().find(|(i, _)| *i == 1).unwrap();
-        let mouse = |kind| MouseEvent {
-            kind,
-            column: second.x + 1,
-            row: second.y + 1,
-            modifiers: KeyModifiers::NONE,
-        };
-        let click = MouseEventKind::Down(MouseButton::Left);
-        on_mouse(area, &mut deck, mouse(click));
-        assert_eq!(deck.focus, 1);
-        deck.focus = 0;
-        deck.lose("gone");
-        for kind in [click, MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
-            on_mouse(area, &mut deck, mouse(kind));
-            assert_eq!(deck.focus, 0, "{kind:?}");
-        }
     }
 
     #[test]

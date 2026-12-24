@@ -547,6 +547,13 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
 /// its own, so that no hang-up and no Ctrl-C of the terminal reaches it, and with nothing to read from
 /// or to write to, nor anything else open that this program was itself given.
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    in_own_session(command).spawn()
+}
+
+/// Has `command` run at the head of a session of its own, so without a terminal, and with nothing open that
+/// this program was itself given but for its input and its two outputs.
+pub fn in_own_session(command: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     let inherited = open_descriptors();
     let on_its_own = move || {
@@ -561,11 +568,9 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         }
         Ok(())
     };
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: the closure only makes system calls that are allowed there. It allocates nothing, the list was
     // made before, and takes no lock.
-    unsafe { command.pre_exec(on_its_own) };
-    command.spawn()
+    unsafe { command.pre_exec(on_its_own) }
 }
 
 /// What this program has open beside its input and its two outputs. Empty when the system does not say.

@@ -8,6 +8,7 @@ pub mod ctl;
 pub mod daemon;
 pub mod emu;
 pub mod frame;
+pub mod front;
 pub mod hub;
 pub mod kept;
 pub mod keys;
