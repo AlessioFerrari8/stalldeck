@@ -130,8 +130,10 @@ impl Place {
     /// Whether this process runs in a pane of the daemon that listens here, however the path is spelled. Not
     /// in one that a daemon which is gone has left behind.
     pub fn is_around(&self, env: Env) -> bool {
-        let around = env(PANE_OF).and_then(|socket| platform::socket_id(Path::new(&socket)));
-        around.is_some() && around == platform::socket_id(&self.socket)
+        // The socket that is reached, through whatever links.
+        let reached = |socket: &Path| platform::socket_id(&std::fs::canonicalize(socket).ok()?);
+        let around = env(PANE_OF).and_then(|socket| reached(Path::new(&socket)));
+        around.is_some() && around == reached(&self.socket)
     }
 
     /// Held by a client that starts a daemon.

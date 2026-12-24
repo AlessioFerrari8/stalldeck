@@ -182,7 +182,10 @@ fn a_deck_does_not_attach_to_the_daemon_whose_pane_it_is_in() {
     let folder = scene.path("same");
     std::os::unix::fs::symlink(scene.socket().parent().unwrap(), &folder).unwrap();
     let same = folder.join(scene.socket().file_name().unwrap());
-    let given = ["", "attach", "shell", &format!("--socket '{}'", same.display())];
+    let link = scene.socket().with_file_name("alias");
+    std::os::unix::fs::symlink(scene.socket(), &link).unwrap();
+    let through = |path: &Path| format!("--socket '{}'", path.display());
+    let given = ["", "attach", "shell", &through(&same), &through(&link)];
     for (n, args) in given.iter().enumerate() {
         enter(&client, pane, &format!("clear; '{DECK}' {args}; echo done{n}"));
         let mut rows = Vec::new();
