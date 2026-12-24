@@ -83,8 +83,9 @@ args = ["--model", "sonnet"]   # optional, each word on its own
 ```
 
 The new pane dialog then offers it beside the built-in ones, under a digit, and `stalldeck aider:~/api=fix` works
-on the command line. A name has up to 24 letters, digits, `.`, `_` and `-`, and is not that of a built-in kind or
-one of its short forms (`c`, `g`, `x`, `a`, `o`, `s`, `sh`, ...); there can be nine.
+on the command line. A name has up to 24 letters, digits, `.`, `_` and `-`, and is not that of a built-in kind, one
+of its short forms (`c`, `g`, `x`, `a`, `o`, `s`, `sh`, ...) or a subcommand (`attach`, `ls`, `config`,
+`kill-server`, `help`); there can be nine.
 
 It is a [command](#any-command) with a name: no shell, no session to resume, no figures. Like agy, it counts as
 working while it prints, and its bell is an alert. A saved layout keeps its name and its words, so loading one

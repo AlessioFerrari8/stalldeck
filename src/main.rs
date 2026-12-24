@@ -995,6 +995,19 @@ mod tests {
         parse_args(args).map_err(|e| e.kind())
     }
 
+    /// `stalldeck <name>` is to start the agent of that name, and would run the subcommand instead.
+    #[test]
+    fn no_agent_can_be_called_like_a_subcommand() {
+        let mut command = Args::command();
+        command.build();
+        let names = command.get_subcommands().map(|sub| sub.get_name().to_string());
+        for name in names.chain(["help".into(), "__statusline".into()]) {
+            let file = format!("[[agents]]\nname = {name:?}\ncommand = \"x\"\n");
+            let wrong = config::parse(&file).expect_err(&name);
+            assert!(wrong.what.contains("subcommand"), "{name}: {wrong:?}");
+        }
+    }
+
     #[test]
     fn subcommands_parse() {
         let command = |args: &[&str]| parse(args).unwrap().command;

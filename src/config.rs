@@ -27,6 +27,16 @@ const WARNINGS_MAX: usize = 4;
 pub const AGENTS_MAX: usize = 9;
 /// The longest name of one of them.
 const NAME_MAX: usize = 24;
+/// The words that the command line reads as its own, also where a pane is asked for.
+const SUBCOMMANDS: [&str; 7] = [
+    "attach",
+    "ls",
+    "config",
+    "kill-server",
+    "help",
+    "__daemon",
+    "__statusline",
+];
 
 /// What the file says; `None` where it says nothing.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -265,7 +275,10 @@ fn own_agent(entry: Agent, before: &[CommandLine]) -> Result<CommandLine, String
             "the name of an agent is 1 to {NAME_MAX} letters, digits, `.`, `_` and `-`"
         ));
     }
-    // Both mean something else where a pane is asked for by name.
+    // All of these mean something else where a pane is asked for by name.
+    if SUBCOMMANDS.contains(&name.as_str()) {
+        return Err(format!("`{name}` is a subcommand already"));
+    }
     if Kind::parse(&name).is_some() || name == Kind::Command.label() {
         return Err(format!("`{name}` is a kind of pane already"));
     }
@@ -621,6 +634,8 @@ detach = "D"
             (agent("claude"), 1, "kind of pane"),
             (agent("sh"), 1, "kind of pane"),
             (agent("command"), 1, "kind of pane"),
+            (agent("ls"), 1, "subcommand"),
+            (agent("help"), 1, "subcommand"),
             (format!("{}\n{}", agent("bb"), agent("bb")), 5, "two agents"),
             ((0..10).map(|n| agent(&format!("a{n}"))).collect(), 28, "at most 9"),
             ("[[agents]]\nname = \"bb\"\ncommand = \"\"\n".into(), 1, "program"),
