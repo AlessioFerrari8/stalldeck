@@ -45,7 +45,7 @@ struct Args {
     /// Open the panes of a saved layout (saved with the prefix and `w`).
     #[arg(long, short = 'l', value_name = "NAME", conflicts_with = "last")]
     layout: Option<String>,
-    /// Open the panes the deck had when it last ended.
+    /// Open the panes that were open last.
     #[arg(long)]
     last: bool,
     /// With --layout or --last: ask each agent to continue the session it had, instead of

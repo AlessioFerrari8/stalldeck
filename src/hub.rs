@@ -370,12 +370,12 @@ pub struct Hub {
     /// in, and then nothing is saved.
     pub layouts_dir: Option<PathBuf>,
     /// Where the daemon writes down which programs it runs (see [`crate::kept`]); `None` when there is no
-    /// place for it, or for a deck without a daemon.
+    /// place for it.
     pub state_dir: Option<PathBuf>,
-    /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `main` sets it.
+    /// How a Claude pane is tapped for its limits (spec §6.5.5); off until `daemon::process` sets it.
     pub tap: TapSetup,
     /// Where the daemon listens, for the panes to know whose they are (see [`crate::runtime::PANE_OF`]).
-    /// `None` when there is no daemon, and then they are told nothing.
+    /// With `None` they are told nothing.
     pub socket: Option<PathBuf>,
     /// How many times `lock_hub` found the lock poisoned. The daemon reports them and counts anew.
     pub recoveries: usize,
@@ -1160,7 +1160,7 @@ impl Hub {
         rows(&self.ledger)
     }
 
-    /// The ledger as text (see [`summary`]), printed when the deck ends.
+    /// The ledger as text (see [`summary`]).
     #[cfg(test)]
     pub fn summary(&self) -> Vec<String> {
         summary(&self.ledger)

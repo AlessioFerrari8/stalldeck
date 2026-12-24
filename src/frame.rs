@@ -1,7 +1,7 @@
 //! The picture of a screen as plain data, free of any emulator type.
 //!
-//! The UI draws a [`Frame`] and, from phase 2, the daemon sends frames to its clients, so
-//! neither depends on how the screen was emulated. A row is a list of runs of equal style
+//! The UI draws a [`Frame`] and the daemon sends frames to its clients, so neither depends on
+//! how the screen was emulated. A row is a list of runs of equal style
 //! rather than a grid of cells: a screen of code is mostly long stretches of one colour.
 //!
 //! Rows are sent as they are, so what `crate::proto` says about changing a message holds for
