@@ -109,27 +109,38 @@ fn function(n: u8, modifier: u8) -> Vec<u8> {
     }
 }
 
+/// What a program that asked for bracketed paste finds around a paste.
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
 /// Wraps pasted text for programs that asked for bracketed paste.
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     // Line breaks become carriage returns, which is what Enter sends.
-    let mut body = text.replace("\r\n", "\r").replace('\n', "\r");
-    if bracketed {
-        // Removing one closing sequence can join its neighbours into another: go on until none is left.
-        while body.contains("\x1b[201~") {
-            body = body.replace("\x1b[201~", "");
-        }
-        let mut out = b"\x1b[200~".to_vec();
-        out.extend_from_slice(body.as_bytes());
-        out.extend_from_slice(b"\x1b[201~");
-        out
-    } else {
-        body.into_bytes()
+    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return body.into_bytes();
     }
+    format!("{PASTE_START}{}{PASTE_END}", without_paste_end(&body)).into_bytes()
+}
+
+/// `text` without any closing sequence. Taking one out can join its neighbours into another, so what is
+/// kept is looked at and not what comes; each byte once, however deep they are nested.
+fn without_paste_end(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for part in text.split_inclusive('~') {
+        kept.push_str(part);
+        if kept.ends_with(PASTE_END) {
+            kept.truncate(kept.len() - PASTE_END.len());
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing::in_thread;
+    use std::time::Duration;
 
     fn k(code: KeyCode, m: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, m)
@@ -188,5 +199,14 @@ mod tests {
         assert_eq!(paste("x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~");
         // Taking the closing sequence out must not leave a new one behind.
         assert_eq!(paste("a\x1b[20\x1b[201~1~b", true), b"\x1b[200~ab\x1b[201~");
+    }
+
+    /// The daemon wraps a paste while everybody waits for it.
+    #[test]
+    fn a_paste_of_nested_closing_sequences_is_cleaned_in_one_go() {
+        let depth = (1 << 20) / "\x1b[201~".len();
+        let nested = "\x1b[20".repeat(depth) + &"1~".repeat(depth);
+        let cleaned = in_thread(move || paste(&nested, true)).recv_timeout(Duration::from_secs(5));
+        assert_eq!(cleaned.expect("it is done at once"), b"\x1b[200~\x1b[201~");
     }
 }
