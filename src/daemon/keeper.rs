@@ -55,6 +55,7 @@ impl Shared {
         let scanned = scans.into_iter().filter_map(|scan| scan.read(utc, local)).collect();
         self.with_hub(|hub, audience| {
             hub.end_scans(scanned, now, utc);
+            hub.warn_limits(utc, local);
             audience.refresh(hub);
             hub.scan_due(now).into_iter().chain(hub.quiet_due(now)).min()
         })

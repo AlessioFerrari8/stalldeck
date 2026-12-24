@@ -30,7 +30,7 @@ Rust and runs on Linux.
 - **Tracks context and cost.** You see the context percentage and API-equivalent cost of each session, and a
   warning at 85 % and 95 % of the context window.
 - **Shows usage limits.** What each agent says of its own limits, at the bottom of the list: a percentage where
-  the agent gives one, a hit where it only says that, and `no data` otherwise.
+  the agent gives one, a hit where it only says that, and `no data` otherwise. You are warned at 80 % and 95 %.
 - **Brings your panes back.** After a reboot, press `r` on the empty deck to reopen the last panes, with their
   sessions resumed. You can also save layouts by name.
 - **Runs real terminals.** Colours, scrollback, paste and full-screen programs work. Look at one pane at a time

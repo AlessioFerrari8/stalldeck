@@ -148,7 +148,8 @@ impl Shown {
     }
 }
 
-fn same_window(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
+/// Whether two resets are of one window.
+pub(super) fn same_window(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
     (a - b).abs() <= SAME_WINDOW
 }
 

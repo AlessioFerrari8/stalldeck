@@ -24,6 +24,7 @@ use crate::kept::{COMMAND_MAX, Kept, Known};
 use crate::keys;
 use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
+use crate::limits::warn::Warnings;
 use crate::limits::{LimitAgent, LimitsView, Reading, Window, banner};
 use crate::model::project_name;
 use crate::model::{self as fmt, EventKind, PaneReport, PaneState, Session};
@@ -399,6 +400,8 @@ pub struct Hub {
     pub desktop: bool,
     /// Per pane id, what its program says of itself and what has been made of that.
     watches: HashMap<u64, Watch>,
+    /// The usage limits that have been warned of.
+    warnings: Warnings,
     /// The panes somebody has before them now.
     looked: HashSet<u64>,
     /// Per pane id, the `Pane::rev` last scanned and when.
@@ -467,6 +470,7 @@ impl Hub {
             desktop: false,
             watches: HashMap::new(),
             looked: HashSet::new(),
+            warnings: Warnings::default(),
             #[cfg(test)]
             scans_done: 0,
             #[cfg(test)]
@@ -1252,6 +1256,41 @@ impl Hub {
         let footer = self.footer(now);
         let readings: Vec<Reading> = polled.iter().chain(&self.screen).chain(&footer).copied().collect();
         crate::limits::view(&readings, &present, now)
+    }
+
+    /// Raises an alert for each usage limit that has come to 80 % or to 95 % (see [`Warnings`]), about the
+    /// first pane of its agent. Times of day are told in `zone`.
+    pub fn warn_limits(&mut self, now: DateTime<Utc>, zone: FixedOffset) {
+        for warning in self.warnings.check(&self.limits_view(now), now) {
+            let of = |p: &&Pane| LimitAgent::of(p.kind) == Some(warning.agent);
+            let Some(pane) = self.panes.iter().find(of).map(|p| p.id) else {
+                continue;
+            };
+            let level = if warning.level > 1 {
+                LogLevel::Bad
+            } else {
+                LogLevel::Warn
+            };
+            let window = match warning.window {
+                Window::FiveHour => "5-hour",
+                Window::Weekly => "weekly",
+                Window::Quota => "usage",
+                Window::Daily => "daily",
+            };
+            let used = match warning.used_pct {
+                full if full >= 100.0 => "reached".into(),
+                used => format!("{}% used", used.floor()),
+            };
+            // The time and not a countdown: an alert is read later, in the log or on the desktop.
+            let resets = warning.resets_at.map(|at| {
+                let (at, today) = (at.with_timezone(&zone), now.with_timezone(&zone).date_naive());
+                let format = if at.date_naive() == today { "%H:%M" } else { "%a %H:%M" };
+                format!(" · resets {}", at.format(format))
+            });
+            let resets = resets.unwrap_or_default();
+            let title = format!("{} limit", warning.agent.label());
+            self.announce(pane, level, title, format!("{window} limit {used}{resets}"));
+        }
     }
 
     /// The day's quota to show: of the panes' footers that still hold, the most used, since the quota
@@ -3357,6 +3396,60 @@ mod tests {
             finished: true,
         };
         assert_eq!(h.reports(), [report]);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_limit_that_is_nearly_used_up_is_warned_of_once() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Claude, "sleep 30") else {
+            return;
+        };
+        let now = at("2026-12-24T12:00:00Z");
+        let figure = |h: &mut Hub, used, seen| {
+            let resets = at("2026-12-24T15:30:00Z");
+            let window = Window::FiveHour;
+            let figure = reading(LimitAgent::Claude, window, used, resets, Source::StatusLine, seen);
+            let mut update = context_update(h.panes[0].id, 0);
+            (update.snapshot.sessions, update.links) = (vec![], HashMap::new());
+            update.limits = vec![figure];
+            h.absorb(update);
+        };
+        figure(&mut h, 82.4, now);
+        // Ten minutes later that figure says nothing of the present.
+        h.warn_limits(now + chrono::Duration::minutes(10), rome());
+        assert!(h.log.is_empty(), "{:?}", h.log);
+        h.warn_limits(now, rome());
+        h.warn_limits(now, rome());
+        assert_eq!(h.log.len(), 1);
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.pane, entry.level, entry.title.as_str(), entry.body.as_str()),
+            (
+                Some(h.panes[i].id),
+                LogLevel::Warn,
+                "claude limit",
+                "5-hour limit 82% used · resets 16:30"
+            )
+        );
+        let events = h.take_events();
+        assert!(events.contains(&HubEvent::Bell), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, HubEvent::Notify { .. })),
+            "{events:?}"
+        );
+        figure(&mut h, 96.0, now);
+        h.warn_limits(now, rome());
+        let entry = h.log.back().unwrap();
+        assert_eq!(
+            (entry.level, entry.body.as_str()),
+            (LogLevel::Bad, "5-hour limit 96% used · resets 16:30")
+        );
+        // One that a message on the screen says is full, and ends on another day.
+        let (window, resets) = (Window::Weekly, at("2026-12-26T08:00:00Z"));
+        h.screen = vec![reading(LimitAgent::Claude, window, 100.0, resets, Source::Screen, now)];
+        h.warn_limits(now, rome());
+        assert_eq!(h.log.back().unwrap().body, "weekly limit reached · resets Sat 09:00");
         stop(&mut h);
     }
 

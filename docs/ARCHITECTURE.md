@@ -68,7 +68,7 @@ it is not compared: it chooses which daemon is meant.
 | `context.rs` | context windows, the fraction in use, the warning level with its hysteresis |
 | `stats.rs` | the polling thread around stalltop (`StatsSource`), or nothing where there is no process data |
 | `layout.rs` | saved layouts: format, names, atomic save, load |
-| `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap`, `launch`, `codex`, `banner`, `collect` |
+| `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap`, `launch`, `codex`, `banner`, `collect`; `warn` says when a limit is to be warned of |
 | `app.rs` | `Deck`, the client's state machine: modes, keys, dialogs, requests, keys held while the panes change |
 | `ui/` | drawing: `mod` (layout, rules, footer), `sidebar`, `pane`, `overlay`, `limits`, `theme` |
 | `front.rs` | what the terminal and the window share: how a client reaches its daemon, starts it and says why it cannot; the mouse |

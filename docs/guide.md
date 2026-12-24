@@ -180,10 +180,15 @@ An alert appears in the footer, goes into the alert log (`Ctrl-]` `!`), and ring
 | a notification the program sends (`OSC 9`, `OSC 777`, `OSC 99`) | any program | yes |
 | hit a limit, can resume | Claude Code, Codex | yes |
 | context at 85 %, and again at 95 % | Claude Code, Codex, Gemini CLI | no |
+| a usage limit at 80 %, and again at 95 % | wherever the [limits](#limits) have a figure | yes |
 | rang the bell | opencode, agy, while they report nothing | no |
 
 `Enter` on an entry of the log goes to the pane that raised it. The context warnings start over once the context has
 fallen below 75 %, for example after `/compact`.
+
+A usage limit is warned of once for each window and share, and only from a figure that is less than five minutes old:
+an old percentage says nothing of now. The next window is warned of anew. A daemon that is started again may repeat a
+warning of the window it is in.
 
 The daemon sends the notifications, so you get them with no client attached. The log keeps the last 100 alerts.
 What a program prints can cause only so many: three at once and then one every ten seconds, for each pane, both of

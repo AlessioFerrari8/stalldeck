@@ -8,6 +8,7 @@ pub mod collect;
 pub mod launch;
 pub mod snapshot;
 pub mod tap;
+pub mod warn;
 
 pub use snapshot::{
     AgentLimits, LimitAgent, LimitsView, Reading, Shown, Source, Window, age_label, merge, reset_label, view,

@@ -18,6 +18,7 @@ All notable changes to this project are written down here. The format follows
 - Layouts, restart and resume, scrollback and a log of alerts.
 - The empty deck offers to reopen the panes of last time.
 - Desktop notifications when an agent needs you or a rate limit is near.
+- A warning at 80 % and at 95 % of a usage limit, once for each window, and never from an old figure.
 - Programs can say themselves what they are doing, with `OSC 7501` (the Program Status Protocol): recent Claude
   Code, Codex and opencode do, so that a Codex or opencode pane turns amber when it waits for you. A reported
   state goes before what is read from files or guessed from output.

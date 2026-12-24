@@ -1097,6 +1097,10 @@ At 80 % and 100 % of a budget or a threshold the daemon raises one alert (alert 
 enabled, ntfy when configured), with v2's hysteresis idea: re-armed when the period resets.
 No budget blocks anything.
 
+The usage limits of the agents themselves (§6.5) are warned of at 80 % and 95 %, built in `src/limits/warn.rs`: once
+for each window and share, from a figure that is not stale (§6.5.4), with the hysteresis above for a window whose end
+is not known. That a session has hit its limit is stalltop's alert and is not said again.
+
 ### 6.4 UI
 
 - Header: `5h 62% est · wk 41% est` (amber from 80 %, red from 100 %), or `5h $12.30` without
@@ -1858,6 +1862,7 @@ checks what.
 | Emulator swap | §3.1, §3.2 | built |
 | Platform seam, stalldeck's own model, stalltop optional | §4.6.1, §4.6.8 | built for Linux |
 | Limits dock | §6.5 | built, with another look than §6.5.9 |
+| Warnings near a usage limit | §6.3 | built |
 | Daemon and client | §4 | built |
 | Reported state and notifications of programs | §3.4 | built; tested against stand-ins, not the real agents |
 | Window client | §10.4 | built, for Wayland |
