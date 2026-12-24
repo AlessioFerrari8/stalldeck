@@ -5,7 +5,7 @@
 use super::LimitAgent;
 use super::snapshot::{Reading, Source, Window};
 use crate::platform;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Utc};
 use serde_json::Value;
 use stalltop::providers::codex::day_dir;
 use stalltop::providers::{Roots, local_day};
@@ -15,6 +15,9 @@ use std::time::SystemTime;
 
 /// The most of a rollout's end that is read: the last figure is near it.
 const TAIL_CAP: u64 = 512 * 1024;
+/// The local days whose folders are read, today's included: a session goes on writing where it began, and
+/// the figure of a week holds that long.
+const DAYS: u64 = 8;
 
 /// What is known of one rollout file.
 struct Tracked {
@@ -33,7 +36,7 @@ struct Figure {
     at: Option<DateTime<Utc>>,
 }
 
-/// Reads today's and yesterday's rollouts under every Codex sessions root.
+/// Reads the recent rollouts under every Codex sessions root.
 pub struct CodexReader {
     sessions: Vec<PathBuf>,
     files: HashMap<PathBuf, Tracked>,
@@ -58,12 +61,12 @@ impl CodexReader {
         }
     }
 
-    /// The readings of every rollout of the last two local days.
+    /// The readings of every rollout of the last `DAYS` local days.
     pub fn read(&mut self, now: DateTime<Utc>) -> Vec<Reading> {
         let today = local_day(now);
         let mut found = Vec::new();
         for root in &self.sessions {
-            for day in [Some(today), today.pred_opt()].into_iter().flatten() {
+            for day in (0..DAYS).filter_map(|ago| today.checked_sub_days(Days::new(ago))) {
                 rollouts_in(&day_dir(root, day), &mut found);
             }
         }
@@ -133,11 +136,16 @@ fn refresh(path: &Path, t: &mut Tracked) -> Option<SystemTime> {
     Some(mtime)
 }
 /// The figures of a `token_count` event whose `rate_limits` is an object; None for any other
-/// line (a `null` or absent `rate_limits` does not replace an earlier figure).
+/// line (a `null` or absent `rate_limits` does not replace an earlier figure), and for the limits of
+/// something else than `codex`, which the windows of the account are not.
 fn parse(line: &str) -> Option<Vec<Figure>> {
     let v: Value = serde_json::from_str(line).ok()?;
     let payload = &v["payload"];
     if payload["type"] != "token_count" || !payload["rate_limits"].is_object() {
+        return None;
+    }
+    let id = &payload["rate_limits"]["limit_id"];
+    if !id.is_null() && id != "codex" {
         return None;
     }
     let at = v["timestamp"]
@@ -321,20 +329,37 @@ mod tests {
         assert_eq!(reader(home.path()).read(now).len(), 2);
     }
 
+    /// A session is written to the folder of the day it began, however long it goes on, and a weekly figure
+    /// holds for a week.
     #[test]
-    fn yesterdays_file_is_read_and_older_ones_are_not() {
-        let home = TempDir::new("codex-days");
+    fn a_rollout_of_the_last_eight_days_is_read_and_older_ones_are_not() {
         let now = Utc::now();
-        let sessions = codex(home.path());
-        rollout(&sessions, now, 1, "yesterday", &format!("{BOTH}\n"));
-        assert_eq!(reader(home.path()).read(now).len(), 2);
-
-        let home = TempDir::new("codex-days2");
-        let sessions = codex(home.path());
-        rollout(&sessions, now, 2, "older", &format!("{BOTH}\n"));
-        assert!(reader(home.path()).read(now).is_empty());
+        for (days_ago, read) in [(0, 2), (1, 2), (2, 2), (7, 2), (8, 0), (30, 0)] {
+            let home = TempDir::new("codex-days");
+            rollout(&codex(home.path()), now, days_ago, "a", &format!("{BOTH}\n"));
+            assert_eq!(reader(home.path()).read(now).len(), read, "{days_ago} days ago");
+        }
         // The day is the local one.
         assert_eq!(local_day(now), now.with_timezone(&Local).date_naive());
+    }
+
+    #[test]
+    fn a_limit_of_another_kind_than_codex_is_not_read() {
+        let home = TempDir::new("codex-limit-id");
+        let now = Utc::now();
+        let of = |ts: &str, id: &str, used: u8| {
+            let window = format!(r#"{{"used_percent":{used},"window_minutes":300,"resets_at":1790431200}}"#);
+            ev(ts, &format!(r#"{{"limit_id":{id},"primary":{window}}}"#))
+        };
+        let own = of("2026-09-26T11:00:00.000Z", r#""codex""#, 10);
+        let other = of("2026-09-26T12:00:00.000Z", r#""codex_other""#, 90);
+        rollout(&codex(home.path()), now, 0, "a", &format!("{own}\n{other}\n"));
+        let got = reader(home.path()).read(now);
+        assert_eq!(got.iter().map(|r| r.used_pct).collect::<Vec<_>>(), [10.0]);
+        // No id, as older versions write it, is Codex's own.
+        let unnamed = of("2026-09-26T12:30:00.000Z", "null", 20);
+        rollout(&codex(home.path()), now, 0, "b", &format!("{unnamed}\n"));
+        assert_eq!(reader(home.path()).read(now).len(), 2);
     }
 
     #[test]
