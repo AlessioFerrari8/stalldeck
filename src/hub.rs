@@ -26,7 +26,7 @@ use crate::layout::{self, Layout, SavedPane};
 use crate::limits::launch::{self, Plan, TapSetup};
 use crate::limits::{LimitAgent, LimitsView, Reading, Window, banner};
 use crate::model::project_name;
-use crate::model::{self as fmt, PaneState, Session};
+use crate::model::{self as fmt, EventKind, PaneState, Session};
 use crate::program::Endings;
 use crate::pty::{ClientEnv, DEFAULT_HISTORY, Kind, Pane, is_placeholder_id, is_session_id};
 use crate::screen::Screen;
@@ -387,6 +387,8 @@ pub struct Hub {
     /// Limit messages found on the agents' screens (spec §6.5.7), at most `SCREEN_CAP` per
     /// agent kind; kept after the message goes, until its window is over.
     screen: Vec<Reading>,
+    /// Per pane id, the day's quota its footer says, seen when it first said so (spec §6.5.15).
+    footers: HashMap<u64, Reading>,
     /// Per pane id, the `Pane::rev` last scanned and when.
     scans: HashMap<u64, (u64, Instant)>,
     /// Per pane id, the (agent, window, reset) of every reading its screen gave, kept after
@@ -446,6 +448,7 @@ impl Hub {
             events: Vec::new(),
             limits_notes: HashSet::new(),
             screen: Vec::new(),
+            footers: HashMap::new(),
             scans: HashMap::new(),
             seen: HashMap::new(),
             rung: HashMap::new(),
@@ -1007,6 +1010,7 @@ impl Hub {
     pub fn due_scans(&mut self, now: Instant) -> Vec<Scan> {
         self.scans.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         self.seen.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
+        self.footers.retain(|id, _| self.panes.iter().any(|p| p.id == *id));
         let scan = |pane: &Pane| {
             let agent = LimitAgent::of(pane.kind).filter(|&a| banner::reads(a) && !pane.exited())?;
             let rev = pane.rev();
@@ -1043,16 +1047,23 @@ impl Hub {
             }
             let seen = self.seen.entry(pane).or_default();
             for reading in readings {
-                if let Some(reset) = reading.resets_at {
-                    if stale_repeat(seen, &reading, reset) {
-                        continue;
+                let Some(reset) = reading.resets_at else {
+                    // A footer's figure. It is drawn again on any change of the screen, but Gemini asks
+                    // for it after a reply only: the same one is not news.
+                    let kept = self.footers.get(&pane);
+                    if kept.is_none_or(|old| old.used_pct != reading.used_pct) {
+                        self.footers.insert(pane, reading);
                     }
-                    if !seen.contains(&(agent, reading.window, reset)) {
-                        if seen.len() == SEEN_CAP {
-                            seen.remove(0);
-                        }
-                        seen.push((agent, reading.window, reset));
+                    continue;
+                };
+                if stale_repeat(seen, &reading, reset) {
+                    continue;
+                }
+                if !seen.contains(&(agent, reading.window, reset)) {
+                    if seen.len() == SEEN_CAP {
+                        seen.remove(0);
                     }
+                    seen.push((agent, reading.window, reset));
                 }
                 found.push(reading);
             }
@@ -1077,14 +1088,8 @@ impl Hub {
     }
 
     /// Keeps a reading found on a screen. The same one found again keeps its first
-    /// `observed_at`, but one without a reset time, which only its age puts an end to, is the screen's
-    /// latest word each time: it takes the place of the one before. Past `SCREEN_CAP` of one agent kind,
-    /// the oldest seen goes.
+    /// `observed_at`. Past `SCREEN_CAP` of one agent kind, the oldest seen goes.
     fn keep_screen(&mut self, reading: Reading) {
-        if reading.resets_at.is_none() {
-            let before = (reading.agent, reading.window, None);
-            self.screen.retain(|r| (r.agent, r.window, r.resets_at) != before);
-        }
         let same = |r: &Reading| {
             Reading {
                 observed_at: reading.observed_at,
@@ -1116,8 +1121,39 @@ impl Hub {
         present.sort();
         present.dedup();
         let polled = self.update.as_ref().map_or(&[][..], |u| u.limits.as_slice());
-        let readings: Vec<Reading> = polled.iter().chain(&self.screen).copied().collect();
+        let footer = self.footer(now);
+        let readings: Vec<Reading> = polled.iter().chain(&self.screen).chain(&footer).copied().collect();
         crate::limits::view(&readings, &present, now)
+    }
+
+    /// The day's quota to show: of the panes' footers that still hold, the most used, since the quota
+    /// is per model. A footer's figure is as old as the last reply of its pane's session, when that is
+    /// later than the figure's first sight.
+    fn footer(&self, now: DateTime<Utc>) -> Option<Reading> {
+        let dated = |(&id, &reading): (&u64, &Reading)| {
+            let replied = self.last_reply(id).map(|at| at.min(now));
+            let observed_at = replied.map_or(reading.observed_at, |at| at.max(reading.observed_at));
+            Reading { observed_at, ..reading }
+        };
+        let holding = self.footers.iter().map(dated).filter(|r| r.survives(now));
+        holding.max_by(|a, b| {
+            a.used_pct
+                .total_cmp(&b.used_pct)
+                .then(a.observed_at.cmp(&b.observed_at))
+        })
+    }
+
+    /// When the session of pane `id` last replied. None when another pane of the same agent is in its
+    /// folder: which chat is whose cannot then be told.
+    fn last_reply(&self, id: u64) -> Option<DateTime<Utc>> {
+        let pane = self.panes.iter().find(|p| p.id == id)?;
+        let alike = |p: &&Pane| p.kind == pane.kind && p.cwd == pane.cwd;
+        if self.panes.iter().filter(alike).count() > 1 {
+            return None;
+        }
+        let events = &self.session(pane)?.recent_events;
+        let replies = events.iter().filter(|e| e.kind == EventKind::Reply);
+        replies.map(|e| e.at).max()
     }
 
     /// Takes one poll: its alerts go to the log, every linked pane remembers its session, the
@@ -3303,12 +3339,30 @@ mod tests {
         stop(&mut h);
     }
 
+    /// A shell command that draws Gemini's footer with `used` of the day's quota.
+    fn footer(used: u8) -> String {
+        format!("printf ' /model    quota\\n pro    {used}%% used\\n'")
+    }
+
+    /// The day's figure the list shows at `now`, and when it was seen.
+    fn daily(h: &Hub, now: DateTime<Utc>) -> Option<(f32, DateTime<Utc>)> {
+        let view = h.limits_view(now);
+        let gemini = view.agents.iter().find(|a| a.agent == LimitAgent::Gemini)?;
+        gemini.daily.map(|shown| (shown.used_pct, shown.observed_at))
+    }
+
+    /// Has pane `i` print something and then be scanned: a new line, as a key or a resize would.
+    fn redrawn(h: &mut Hub, i: usize, now: Instant, utc: DateTime<Utc>) {
+        h.panes[i].write(b"\r");
+        wait_until("another line", || h.panes[i].rev() != h.scans[&h.panes[i].id].0);
+        scanned(h, now, utc);
+    }
+
     #[test]
     fn a_figure_without_a_reset_is_replaced_by_the_next_one_and_ages_out() {
         let mut h = hub();
-        let footer = |used: u8| format!("printf ' /model    quota\\n pro    {used}%% used\\n'");
         let script = format!(
-            "{}; read x; printf '\\033[2J\\033[H'; {}; read x; echo; sleep 30",
+            "{}; read x; printf '\\033[2J\\033[H'; {}; read x; echo; read x; echo; sleep 30",
             footer(12),
             footer(40)
         );
@@ -3317,21 +3371,77 @@ mod tests {
         };
         let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
         let after = |minutes| first + chrono::TimeDelta::minutes(minutes);
-        let used = |h: &Hub| h.screen.iter().map(|r| (r.used_pct, r.observed_at)).collect::<Vec<_>>();
         shows(&h, i, "12% used");
         scanned(&mut h, t0, first);
-        assert_eq!(used(&h), [(12.0, first)]);
+        assert_eq!(daily(&h, first), Some((12.0, first)));
         h.panes[i].write(b"\r");
         shows(&h, i, "40% used");
         scanned(&mut h, t0 + Duration::from_secs(2), after(1));
-        assert_eq!(used(&h), [(40.0, after(1))]);
-        // The same figure read again is as new as the reading.
-        h.panes[i].write(b"\r");
-        wait_until("another line", || h.panes[i].rev() != h.scans[&h.panes[i].id].0);
-        scanned(&mut h, t0 + Duration::from_secs(4), after(2));
-        assert_eq!(used(&h), [(40.0, after(2))]);
-        h.scan_screens(t0 + Duration::from_secs(6), after(33), rome());
-        assert!(h.screen.is_empty(), "{:?}", h.screen);
+        assert_eq!(daily(&h, after(1)), Some((40.0, after(1))));
+        // The same figure drawn again is not news: Gemini asks for it after a reply only.
+        redrawn(&mut h, i, t0 + Duration::from_secs(4), after(2));
+        assert_eq!(daily(&h, after(2)), Some((40.0, after(1))));
+        assert_eq!(daily(&h, after(33)), None);
+        // Nor does a redraw bring back one that has aged out.
+        redrawn(&mut h, i, t0 + Duration::from_secs(6), after(600));
+        assert_eq!(daily(&h, after(600)), None);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn of_two_gemini_panes_the_more_used_footer_is_shown() {
+        let mut h = hub();
+        let pane = |used| format!("{}; sleep 30", footer(used));
+        let Some(pro) = scripted(&mut h, Kind::Gemini, &pane(90)) else {
+            return;
+        };
+        let Some(flash) = scripted(&mut h, Kind::Gemini, &pane(15)) else {
+            return;
+        };
+        shows(&h, pro, "90% used");
+        shows(&h, flash, "15% used");
+        let now = at("2026-12-10T10:00:00Z");
+        wait_until("both scans", || {
+            h.scan_screens(Instant::now(), now, rome());
+            h.scans.len() == 2
+        });
+        assert_eq!(daily(&h, now), Some((90.0, now)));
+        stop(&mut h);
+    }
+
+    /// An update in which pane `i`'s session has replied at `replied`.
+    fn reply(h: &Hub, i: usize, replied: DateTime<Utc>) -> Update {
+        use crate::model::{Agent, Event, EventKind};
+        let mut session = Session::new(Agent::Gemini, "g-1", &h.panes[i].cwd, replied, Status::Idle);
+        session.recent_events.push(Event {
+            at: replied,
+            kind: EventKind::Reply,
+            text: "done".into(),
+        });
+        let mut update = empty_update(vec![]);
+        update.links.insert(h.panes[i].id, 0);
+        update.snapshot.sessions.push(session);
+        update
+    }
+
+    #[test]
+    fn a_reply_of_the_panes_session_confirms_its_footer() {
+        let mut h = hub();
+        let Some(i) = scripted(&mut h, Kind::Gemini, &format!("{}; sleep 30", footer(12))) else {
+            return;
+        };
+        shows(&h, i, "12% used");
+        let first = at("2026-12-10T10:00:00Z");
+        let after = |minutes| first + chrono::TimeDelta::minutes(minutes);
+        scanned(&mut h, Instant::now(), first);
+        h.absorb(reply(&h, i, after(20)));
+        assert_eq!(daily(&h, after(45)), Some((12.0, after(20))));
+        assert_eq!(daily(&h, after(51)), None, "as old as the last reply");
+        // With a second pane in the folder, whose chat it is cannot be told.
+        let Some(_) = scripted(&mut h, Kind::Gemini, "sleep 30") else {
+            return;
+        };
+        assert_eq!(daily(&h, after(45)), None);
         stop(&mut h);
     }
 

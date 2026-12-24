@@ -1521,6 +1521,12 @@ answer, further up, is never read; anything Gemini draws under the footer hides 
 The reading is `Daily`, has no reset time (the footer shows none) and does not take part in the
 "seen before" rule below.
 
+Gemini asks for its quota at start-up and after a reply, and the footer is drawn again on any change of
+the screen, so a figure read again says nothing new. The hub keeps one per pane and moves its
+`observed_at` only when the figure changes, or to the time of the last reply of the pane's session
+(not when a second Gemini pane is in the same folder, whose chat may be the one linked). The quota is per
+model, so the list shows the most used of the panes' figures that are still under 30 minutes old.
+
 #### 6.5.16 opencode's message
 
 At the free tier's limit opencode 2.5.0 draws in the session `You've used today's free messages.
