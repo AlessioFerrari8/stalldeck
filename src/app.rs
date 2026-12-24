@@ -906,6 +906,9 @@ impl Deck {
                         input.pop();
                         self.mode = Mode::Rename { input };
                     }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.mode = Mode::Rename { input: String::new() };
+                    }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
                         input.push(c);
                         self.mode = Mode::Rename { input };
@@ -2197,6 +2200,9 @@ mod tests {
         for _ in 0..3 {
             d.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         }
+        d.on_key(key('x'));
+        d.on_key(ctrl('u'));
+        assert_eq!(d.mode, Mode::Rename { input: String::new() }, "as the footer says");
         d.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
             d.answer(Ok(ReplyBody::Done)),

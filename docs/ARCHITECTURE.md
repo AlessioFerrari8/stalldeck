@@ -584,7 +584,7 @@ with no free row, with `+N more`, with no sidebar or with no agent pane. It igno
 `Deck::on_key` is a state machine over `Mode`: `Normal`, `Prefix`, `Scroll`, `NewKind`,
 `NewDir`, `Rename`, `SaveLayout`, `Costs`, `Log { sel }`, `Inspect`, `Help` and `Leftovers`.
 `Rename` and `SaveLayout` edit a line: they take characters, Backspace and a paste, which loses
-its line breaks. Only `SaveLayout` has `Ctrl-U`; neither has `Tab`, the arrows or `Ctrl-W`.
+its line breaks, and `Ctrl-U`; neither has `Tab`, the arrows or `Ctrl-W`.
 `Costs`, `Inspect` and `Help` close on any key. `!` opens `Log` with `sel` 0 (the newest) and sets `unread` to 0; an alert
 that arrives while it is open moves `sel` down one, so the highlight stays on the same entry
 (on the oldest, if that one fell off the full log); `↑` `↓`
