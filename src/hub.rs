@@ -1110,13 +1110,15 @@ impl Hub {
     }
 
     /// What the daemon has of each pane whose program says something of itself or has finished unseen, in the
-    /// order of the panes. A program that is gone says nothing.
+    /// order of the panes. What a program that is gone was doing is over with it; what it finished is still there
+    /// to be found.
     pub fn reports(&self) -> Vec<PaneReport> {
         let report = |pane: &Pane| {
-            let watch = self.watches.get(&pane.id).filter(|_| !pane.exited())?;
-            (watch.reports() || watch.finished().is_some()).then(|| PaneReport {
+            let watch = self.watches.get(&pane.id)?;
+            let live = !pane.exited();
+            (live && watch.reports() || watch.finished().is_some()).then(|| PaneReport {
                 pane: pane.id,
-                status: watch.status(),
+                status: watch.status().filter(|_| live),
                 failed: watch.finished().unwrap_or(watch.failed()),
                 finished: watch.finished().is_some(),
             })
@@ -3407,6 +3409,30 @@ mod tests {
         assert!(h.reports().iter().all(|r| r.finished && !r.failed), "{:?}", h.reports());
         h.looked_at(HashSet::from([id]));
         assert!(h.reports().iter().all(|r| !r.finished), "{:?}", h.reports());
+        stop(&mut h);
+    }
+
+    #[test]
+    fn what_a_program_finished_is_still_there_after_it_has_ended() {
+        let mut h = hub();
+        let script = "printf '\\033]7501;state=working\\007\\033]7501;state=done\\007'";
+        let Some(i) = scripted(&mut h, Kind::Shell, script) else {
+            return;
+        };
+        let id = h.panes[i].id;
+        wait_until("it to be done and gone", || {
+            h.hear_programs(Instant::now(), Utc::now());
+            h.panes[i].exited() && !h.log.is_empty()
+        });
+        let report = PaneReport {
+            pane: id,
+            status: None,
+            failed: false,
+            finished: true,
+        };
+        assert_eq!(h.reports(), [report]);
+        h.looked_at(HashSet::from([id]));
+        assert_eq!(h.reports(), [], "seen");
         stop(&mut h);
     }
 

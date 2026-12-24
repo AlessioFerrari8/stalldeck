@@ -99,17 +99,14 @@ fn list(panes: &[PaneMeta], remote: &Remote) -> String {
     }
     let row = |(i, pane): (usize, &PaneMeta)| {
         let project = || project_name(Path::new(&pane.cwd));
+        let report = remote.report(pane.id);
+        let failed = report.is_some_and(|r| r.failed);
         let state = match (pane.exited, pane.exit_code) {
-            (false, _) => {
-                let report = remote.report(pane.id);
-                let failed = report.is_some_and(|r| r.failed);
-                match remote.status(pane.id, pane.busy) {
-                    _ if failed && report.is_some_and(|r| r.finished) => "failed".into(),
-                    _ if report.is_some_and(|r| r.finished) => "done".into(),
-                    Some(Status::Idle) if failed => "failed".into(),
-                    status => status.map_or("running", Status::label).into(),
-                }
-            }
+            _ if report.is_some_and(|r| r.finished) => if failed { "failed" } else { "done" }.into(),
+            (false, _) => match remote.status(pane.id, pane.busy) {
+                Some(Status::Idle) if failed => "failed".into(),
+                status => status.map_or("running", Status::label).into(),
+            },
             (true, Some(code)) => format!("exited ({code})"),
             (true, None) => "exited".into(),
         };
@@ -845,6 +842,14 @@ mod tests {
             finished: true,
         }]));
         assert!(list(&[pane(4)], &remote).contains("done"));
+        let gone = PaneMeta {
+            exited: true,
+            exit_code: Some(0),
+            pid: None,
+            ..pane(4)
+        };
+        let out = list(&[gone], &remote);
+        assert!(out.contains("done") && !out.contains("exited"), "{out}");
     }
 
     #[test]

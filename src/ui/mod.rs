@@ -351,10 +351,11 @@ impl Info {
     /// The mark of the state it is in, and its colour.
     pub fn mark(&self) -> (&'static str, Style) {
         match self.status() {
-            _ if self.exited && self.exit_code.is_some_and(|code| code != 0) => ("×", Style::new().fg(theme::t().bad)),
-            _ if self.exited => ("×", theme::muted()),
+            // Before it is said to have exited: what it came to is what somebody is to find.
             _ if self.finished && self.failed => ("▲", theme::loud(theme::t().bad)),
             _ if self.finished => ("✓", theme::loud(theme::t().good)),
+            _ if self.exited && self.exit_code.is_some_and(|code| code != 0) => ("×", Style::new().fg(theme::t().bad)),
+            _ if self.exited => ("×", theme::muted()),
             Some(status) => theme::status_mark(status),
             None => ("•", theme::muted()),
         }
@@ -363,7 +364,7 @@ impl Info {
     /// The state in a word or two, with times of day in `zone`.
     pub fn state(&self, now: DateTime<Utc>, zone: FixedOffset) -> String {
         match self.status() {
-            _ if self.exited => match self.exit_code {
+            _ if self.exited && !self.finished => match self.exit_code {
                 Some(code) => format!("exited ({code})"),
                 None => "exited".into(),
             },
@@ -963,6 +964,16 @@ mod tests {
             (info(true, false), "✓", "done"),
             (info(true, true), "▲", "failed"),
         ] {
+            assert_eq!((info.mark().0, info.state(Utc::now(), zone).as_str()), (mark, state));
+        }
+        // And of one that ended as it finished, before it is said to have exited.
+        for (failed, mark, state) in [(false, "✓", "done"), (true, "▲", "failed")] {
+            let info = Info {
+                exited: true,
+                exit_code: Some(1),
+                reported: None,
+                ..info(true, failed)
+            };
             assert_eq!((info.mark().0, info.state(Utc::now(), zone).as_str()), (mark, state));
         }
     }
