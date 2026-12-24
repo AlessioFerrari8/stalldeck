@@ -1043,15 +1043,16 @@ impl Hub {
             }
             let seen = self.seen.entry(pane).or_default();
             for reading in readings {
-                let Some(reset) = reading.resets_at else { continue };
-                if stale_repeat(seen, &reading, reset) {
-                    continue;
-                }
-                if !seen.contains(&(agent, reading.window, reset)) {
-                    if seen.len() == SEEN_CAP {
-                        seen.remove(0);
+                if let Some(reset) = reading.resets_at {
+                    if stale_repeat(seen, &reading, reset) {
+                        continue;
                     }
-                    seen.push((agent, reading.window, reset));
+                    if !seen.contains(&(agent, reading.window, reset)) {
+                        if seen.len() == SEEN_CAP {
+                            seen.remove(0);
+                        }
+                        seen.push((agent, reading.window, reset));
+                    }
                 }
                 found.push(reading);
             }
@@ -1059,7 +1060,7 @@ impl Hub {
         for reading in found {
             self.keep_screen(reading);
         }
-        self.screen.retain(|r| r.resets_at.is_some_and(|reset| reset > utc));
+        self.screen.retain(|r| r.survives(utc));
     }
 
     /// When `due_scans` has something to do next, for who does not call it all the time: a screen
@@ -1076,8 +1077,14 @@ impl Hub {
     }
 
     /// Keeps a reading found on a screen. The same one found again keeps its first
-    /// `observed_at`; past `SCREEN_CAP` of one agent kind, the oldest seen goes.
+    /// `observed_at`, but one without a reset time, which only its age puts an end to, is the screen's
+    /// latest word each time: it takes the place of the one before. Past `SCREEN_CAP` of one agent kind,
+    /// the oldest seen goes.
     fn keep_screen(&mut self, reading: Reading) {
+        if reading.resets_at.is_none() {
+            let before = (reading.agent, reading.window, None);
+            self.screen.retain(|r| (r.agent, r.window, r.resets_at) != before);
+        }
         let same = |r: &Reading| {
             Reading {
                 observed_at: reading.observed_at,
@@ -3293,6 +3300,38 @@ mod tests {
         );
         assert_eq!(h.screen.len(), 1, "{:?}", h.screen);
         assert_eq!(h.screen[0].observed_at, first);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_figure_without_a_reset_is_replaced_by_the_next_one_and_ages_out() {
+        let mut h = hub();
+        let footer = |used: u8| format!("printf ' /model    quota\\n pro    {used}%% used\\n'");
+        let script = format!(
+            "{}; read x; printf '\\033[2J\\033[H'; {}; read x; echo; sleep 30",
+            footer(12),
+            footer(40)
+        );
+        let Some(i) = scripted(&mut h, Kind::Gemini, &script) else {
+            return;
+        };
+        let (t0, first) = (Instant::now(), at("2026-12-10T10:00:00Z"));
+        let after = |minutes| first + chrono::TimeDelta::minutes(minutes);
+        let used = |h: &Hub| h.screen.iter().map(|r| (r.used_pct, r.observed_at)).collect::<Vec<_>>();
+        shows(&h, i, "12% used");
+        scanned(&mut h, t0, first);
+        assert_eq!(used(&h), [(12.0, first)]);
+        h.panes[i].write(b"\r");
+        shows(&h, i, "40% used");
+        scanned(&mut h, t0 + Duration::from_secs(2), after(1));
+        assert_eq!(used(&h), [(40.0, after(1))]);
+        // The same figure read again is as new as the reading.
+        h.panes[i].write(b"\r");
+        wait_until("another line", || h.panes[i].rev() != h.scans[&h.panes[i].id].0);
+        scanned(&mut h, t0 + Duration::from_secs(4), after(2));
+        assert_eq!(used(&h), [(40.0, after(2))]);
+        h.scan_screens(t0 + Duration::from_secs(6), after(33), rome());
+        assert!(h.screen.is_empty(), "{:?}", h.screen);
         stop(&mut h);
     }
 

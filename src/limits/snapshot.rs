@@ -123,8 +123,9 @@ impl Reading {
         })
     }
 
-    /// Its window is not over, and its reset is not further ahead than the window is long.
-    fn survives(&self, now: DateTime<Utc>) -> bool {
+    /// Its window is not over, and its reset is not further ahead than the window is long; without a
+    /// reset, it is not older than `NO_RESET_TTL`.
+    pub(crate) fn survives(&self, now: DateTime<Utc>) -> bool {
         match self.resets_at {
             Some(reset) => reset > now && reset - now <= self.window.max_ahead(),
             None => now - self.observed_at <= NO_RESET_TTL,

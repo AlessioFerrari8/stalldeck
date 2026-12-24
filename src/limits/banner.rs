@@ -1,9 +1,10 @@
-//! Limit messages on a pane's screen (spec §6.5.7). Pure: the clock and the local offset are
-//! passed in.
+//! Limit messages on a pane's screen (spec §6.5.7), and the quota in Gemini's footer. Pure: the
+//! clock and the local offset are passed in.
 
 use super::LimitAgent;
 use super::snapshot::{Reading, Source, Window};
 use chrono::{DateTime, Days, FixedOffset, NaiveTime, TimeZone, Utc};
+use unicode_width::UnicodeWidthStr;
 
 /// Claude's hit line: `You've hit your 5-hour limit · resets 9:10pm (Europe/Rome)`.
 const CLAUDE_HIT: &str = "You've hit your ";
@@ -15,6 +16,10 @@ const CODEX_AT: &str = "try again at ";
 /// Gemini's dialog, whose time follows `Access resets at`.
 const GEMINI_HIT: &str = "Usage limit reached for ";
 const GEMINI_AT: &str = "Access resets at ";
+/// The header of the quota in Gemini's footer, and two of the others by which a row is known for the
+/// footer's.
+const QUOTA: &str = "quota";
+const FOOTER_HEADERS: [&str; 2] = ["workspace (/directory)", "/model"];
 /// Claude's line when a limit is over: a hit before it no longer holds.
 const LIMIT_RESET: &str = "Usage limit reset";
 /// A message is read from its row and this many rows after it.
@@ -34,6 +39,7 @@ fn openings(agent: LimitAgent) -> &'static [&'static str] {
 
 /// The readings in a pane's text: at most one per window, from its last occurrence. A figure
 /// read off the screen is source `Screen`, observed `now`; a time without a zone is in `local`.
+/// Gemini's daily quota has no reset time.
 pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffset) -> Vec<Reading> {
     // Every unquoted occurrence, in order: `Some(phrase)` opens a message, `None` is a reset.
     let mut marks: Vec<(usize, Option<&str>)> = openings(agent)
@@ -72,7 +78,59 @@ pub fn scan(agent: LimitAgent, text: &str, now: DateTime<Utc>, local: FixedOffse
             readings.push(reading);
         }
     }
+    if agent == LimitAgent::Gemini
+        && let Some(used) = daily_quota(text)
+    {
+        readings.extend(Reading::new(agent, Window::Daily, used, None, Source::Screen, now));
+    }
     readings
+}
+
+/// What Gemini's footer says is used of the day's quota (spec §6.5.15). The footer is two rows, headers
+/// over figures, and is the last thing Gemini draws: nothing higher up counts, which keeps out a table in
+/// an answer. The quota's figure is told from that of the context, worded alike, by its column.
+fn daily_quota(text: &str) -> Option<f64> {
+    let mut rows = text.rsplit('\n');
+    let (figures, headers) = (rows.next()?, rows.next()?);
+    if !cells(headers).any(|(header, ..)| FOOTER_HEADERS.contains(&header)) {
+        return None;
+    }
+    let (_, start, end) = cells(headers).find(|&(header, ..)| header == QUOTA)?;
+    // The last column is flush right, so that the two end together, and every other starts where its
+    // header does.
+    let flush = cells(headers).last().is_some_and(|(header, ..)| header == QUOTA);
+    let last = cells(figures).last();
+    let under = cells(figures).find(|&cell| cell.1 == start || (flush && cell.2 == end && Some(cell) == last))?;
+    quota_used(under.0)
+}
+
+/// The cells of a row of the footer, which at least two blanks keep apart, each with the screen columns
+/// it starts and ends at.
+fn cells(row: &str) -> impl Iterator<Item = (&str, usize, usize)> {
+    let parts = row.split("  ").scan(0, |at, part| {
+        let from = *at;
+        *at += part.len() + 2;
+        Some((from, part))
+    });
+    parts.filter_map(move |(from, part)| {
+        let cell = part.trim();
+        let start = row[..from + part.len() - part.trim_start().len()].width();
+        (!cell.is_empty()).then(|| (cell, start, start + cell.width()))
+    })
+}
+
+/// `12% used` or `limit reached`, as the footer words them.
+fn quota_used(cell: &str) -> Option<f64> {
+    if cell == "limit reached" {
+        return Some(100.0);
+    }
+    let digits = cell.strip_suffix("% used")?;
+    let used: u8 = digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()?;
+    (used <= 100).then(|| used.into())
 }
 
 /// The rows of the scanned text, walked forward: where the current one starts and whether it
@@ -460,6 +518,84 @@ mod tests {
             assert_eq!(r.used_pct, 96.0);
             assert_eq!(r.resets_at, Some(utc("2026-12-10T14:10:00Z")));
         }
+    }
+
+    /// Gemini's footer as it draws it by default: the workspace on the left, the quota last and so flush
+    /// right, its header and its figure ending in the same column.
+    const FOOTER: &str = " workspace (/directory)      branch      sandbox         /model           quota
+ ~/work/api                  main        no sandbox      gemini-3-pro  12% used";
+
+    /// The same with the quota before another item: header and figure then start in the same column.
+    const FOOTER_WIDE: &str = " workspace (/directory)    /model          context     quota         session
+ ~/work/api                gemini-3-pro    3% used     40% used      1a2b3c4d";
+
+    fn footer(text: &str) -> Option<f32> {
+        let readings = scan(LimitAgent::Gemini, text, now(), local());
+        assert!(readings.len() <= 1, "{readings:?}");
+        let r = readings.first()?;
+        assert_eq!((r.window, r.resets_at, r.source), (Window::Daily, None, Source::Screen));
+        assert_eq!(r.observed_at, now());
+        Some(r.used_pct)
+    }
+
+    #[test]
+    fn the_quota_of_geminis_footer_is_read_by_its_column() {
+        assert_eq!(footer(FOOTER), Some(12.0));
+        assert_eq!(footer(&format!("> hello\n\n│ type here │\n{FOOTER}")), Some(12.0));
+        assert_eq!(footer(FOOTER_WIDE), Some(40.0));
+        assert_eq!(footer(&FOOTER.replace("12% used", " 0% used")), Some(0.0));
+        // As wide as what it takes the place of, to stay flush right.
+        let reached = FOOTER.replace("gemini-3-pro  12% used", "flash    limit reached");
+        assert_eq!(footer(&reached), Some(100.0));
+        // A wide character is one in the text and two on the screen.
+        let wide = FOOTER.replace("~/work/api ", "~/work/日本");
+        assert_eq!(footer(&wide), Some(12.0), "{wide}");
+    }
+
+    #[test]
+    fn what_only_looks_like_the_quota_is_not_read() {
+        // The context column says the same kind of thing.
+        let context = " workspace (/directory)      /model           context
+ ~/work/api                  gemini-3-pro    45% used";
+        assert_eq!(footer(context), None);
+        // A figure that is not under the header: further right, and further left.
+        for moved in ["  12% used", "             12% used"] {
+            assert_eq!(footer(&FOOTER.replace("12% used", moved)), None, "{moved:?}");
+        }
+        assert_eq!(footer(&FOOTER.replace("gemini-3-pro", "flash")), None);
+        assert_eq!(
+            footer(&FOOTER_WIDE.replace("3% used     40% used", "40% used            ")),
+            None
+        );
+        // A table in the agent's answer, with the real footer under it, or nothing.
+        let table = " /model     quota\n pro        99% used";
+        assert_eq!(footer(&format!("{table}\n\n{context}")), None);
+        assert_eq!(footer(&format!("{table}\n done")), None);
+        assert_eq!(
+            footer(&format!("{FOOTER}\n that was the footer")),
+            None,
+            "not the last rows"
+        );
+        // A table with the word and none of the footer's other headers.
+        assert_eq!(footer("   name      quota\n   pro     99% used"), None);
+        for figure in ["101% used", "-1% used", "12.5% used", "% used", "12% left", "12% used!"] {
+            let text = FOOTER.replace("12% used", figure);
+            assert_eq!(footer(&text), None, "{figure}");
+        }
+        assert_eq!(footer(&FOOTER.replace("quota", "Quota")), None);
+        assert_eq!(footer(&FOOTER.replace("quota", "quotas")), None);
+        assert_eq!(footer("quota"), None);
+        assert_eq!(footer(""), None);
+        // Only Gemini draws it.
+        assert!(scan(LimitAgent::Claude, FOOTER, now(), local()).is_empty());
+    }
+
+    #[test]
+    fn a_footer_and_a_hit_are_both_read() {
+        let text = format!("{GEMINI}\n{FOOTER}");
+        let readings = scan(LimitAgent::Gemini, &text, utc("2026-12-10T10:00:00Z"), local());
+        let windows: Vec<_> = readings.iter().map(|r| r.window).collect();
+        assert_eq!(windows, [Window::Quota, Window::Daily]);
     }
 
     #[test]

@@ -285,6 +285,13 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_figure_is_a_percentage_and_not_a_hit() {
+        let mut gemini = unknown(LimitAgent::Gemini);
+        gemini.daily = shown(12.0, SOON).map(|s| Shown { resets_at: None, ..s });
+        assert_eq!(texts(vec![gemini], 2, 29), ["gemini  day 12%"]);
+    }
+
+    #[test]
     fn an_old_figure_has_its_age_and_is_dim() {
         let mut old = claude(62.0, 41.0);
         for shown in [&mut old.five_hour, &mut old.weekly].into_iter().flatten() {
