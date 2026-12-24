@@ -49,3 +49,9 @@ Type "?"
 Sleep 3s
 Escape
 Sleep 1s
+
+# Leave the deck, unseen: demo/run.sh then ends the daemon of the demo, which would outlive the recording.
+Hide
+Ctrl+]
+Type "q"
+Sleep 3s
