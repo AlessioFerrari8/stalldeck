@@ -262,7 +262,8 @@ tap's files; where another user could swap them, Claude is started without the t
 says so. Screens and history are held in the daemon's memory only.
 
 If something removes the socket while the daemon runs, `stalldeck` says so and starts no second
-one. `kill-server` cannot reach it then: send `SIGTERM` to the `stalldeck __daemon` process.
+one. `kill-server` cannot reach it then: end its process with `kill`, which ends its panes too.
+`pgrep -f 'stalldeck __daemon'` finds it, and the message names the command for that one alone.
 
 ## Platforms
 

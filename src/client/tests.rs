@@ -963,7 +963,14 @@ fn a_server_that_never_answers_is_given_up() {
     let limits = Duration::from_millis(100)..Duration::from_secs(5);
     assert!(limits.contains(&waited), "after {waited:?}");
     let dir = daemon.path().parent().unwrap().display();
-    assert_eq!(refused, format!("the daemon does not answer (looked in {dir})"));
+    let said = match platform::has_process_table().then(std::process::id) {
+        Some(n) => format!(
+            "the daemon (process {n}) does not answer: end process {n} to be rid of it, which ends its panes too"
+        ),
+        // A system that does not say who is at the other end.
+        None => "the daemon does not answer".into(),
+    };
+    assert_eq!(refused, format!("{said} (looked in {dir})"));
     daemon.ends();
     assert_eq!(Arc::strong_count(&dirty), 1, "no thread of it is left");
 }

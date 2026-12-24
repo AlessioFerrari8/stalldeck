@@ -104,6 +104,11 @@ impl Conn {
         platform::peer_is_me(&self.0)
     }
 
+    /// The process at the other end, for a user who has to end it. `None` where the system does not say.
+    pub fn peer_pid(&self) -> Option<u32> {
+        platform::peer_pid(&self.0)
+    }
+
     /// Ends what the threads of this connection do with it, whichever handle they hold: a
     /// blocked read or write returns, and the next one fails or finds the end.
     pub fn interrupt(&self) {
@@ -269,5 +274,8 @@ mod tests {
         let (client, daemon) = pair();
         assert!(client.peer_is_me());
         assert!(daemon.peer_is_me());
+        // This test is both of them.
+        let me = platform::has_process_table().then(std::process::id);
+        assert_eq!((client.peer_pid(), daemon.peer_pid()), (me, me));
     }
 }

@@ -102,7 +102,7 @@ impl Link {
             Ok(Ok(HandshakeAnswer::Leaving)) => Ok(Opened::Leaving(socket_id)),
             Ok(Err(e)) => bail!("{} ({looked_in})", end_of(&e)),
             Err(RecvTimeoutError::Disconnected) => bail!("{} ({looked_in})", End::Closed),
-            Err(RecvTimeoutError::Timeout) => Err(no_answer(socket)),
+            Err(RecvTimeoutError::Timeout) => Err(no_answer(socket, link.conn.peer_pid())),
         }
     }
 
@@ -183,9 +183,17 @@ impl Drop for Link {
     }
 }
 
-/// The error for a daemon that listens at `socket` and says nothing.
-pub fn no_answer(socket: &Path) -> anyhow::Error {
-    anyhow!("the daemon does not answer ({})", looked_in(socket))
+/// The error for a daemon that listens at `socket` and says nothing: process `pid`, when that is known. No
+/// command of ours ends one that does not listen to any.
+pub fn no_answer(socket: &Path, pid: Option<u32>) -> anyhow::Error {
+    let looked_in = looked_in(socket);
+    match pid {
+        Some(pid) => anyhow!(
+            "the daemon (process {pid}) does not answer: end process {pid} to be rid of it, which ends its panes too \
+             ({looked_in})"
+        ),
+        None => anyhow!("the daemon does not answer ({looked_in})"),
+    }
 }
 
 /// The thread that reads.

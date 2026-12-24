@@ -554,7 +554,13 @@ fn a_removed_socket_under_a_live_daemon_is_reported() {
         ..patient()
     };
     let refused = autostart(&place(&scene), &mut nothing(&scene), limits).unwrap_err();
-    let gone = format!("a daemon is running but its socket is gone ({})", dir_of(&scene));
+    // As a client started it, whose way to spell it is the only one that finds it.
+    let search = format!("__daemon --socket={}", scene.socket().display());
+    let gone = format!(
+        "a daemon is running but its socket is gone ({}), so nothing can reach it: end its process, and its panes with \
+         it, with kill; pgrep -f '{search}' finds it",
+        dir_of(&scene)
+    );
     assert_eq!(refused.to_string(), gone);
     for command in [&["ls"][..], &["kill-server", "--yes"]] {
         let ran = scene.run(command);
@@ -564,6 +570,27 @@ fn a_removed_socket_under_a_live_daemon_is_reported() {
     assert!(daemon.is_alive() && !scene.socket().exists());
     client.kill_server();
     assert_eq!(daemon.ends(), Some(0));
+}
+
+/// The command in that message is the way to a daemon that nothing else reaches.
+#[cfg(unix)]
+#[test]
+fn a_daemon_without_its_socket_is_found_as_the_message_says() {
+    let scene = Scene::new("d-found");
+    // Started by a client, as the daemon of a user is.
+    let _deck = scene.on_a_terminal(scene.deck(&[]));
+    let client = scene.attach();
+    std::fs::remove_file(scene.socket()).unwrap();
+    let ran = scene.run(&["ls"]);
+    let search = ran
+        .err
+        .split_once("pgrep -f '")
+        .and_then(|(_, rest)| rest.split_once('\''));
+    let (search, _) = search.unwrap_or_else(|| panic!("{ran:?}"));
+    let found = Command::new("pgrep").args(["-f", search]).output().unwrap();
+    client.kill_server();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), format!("{}\n", client.pid));
+    wait_for("the daemon to end", || !common::is_alive(client.pid));
 }
 
 #[test]
@@ -1247,7 +1274,10 @@ fn attach_without_a_daemon_says_so() {
     let scene = Scene::new("d-attach-none");
     let mut deck = OnTerminal::start(scene.deck(&["attach"]));
     assert_eq!(deck.ends(), 1);
-    let said = format!("no daemon is running (looked in {})", dir_of(&scene));
+    let said = format!(
+        "no daemon is running (looked in {}): start one with stalldeck",
+        dir_of(&scene)
+    );
     let printed = String::from_utf8_lossy(&deck.printed()).into_owned();
     assert!(printed.contains(&said), "{printed}");
     let left = std::fs::read_dir(scene.socket().parent().unwrap()).unwrap().count();

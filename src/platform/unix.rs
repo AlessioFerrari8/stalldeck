@@ -172,18 +172,27 @@ pub fn is_safe_dir(path: &Path) -> io::Result<()> {
     if !meta.is_dir() {
         return refuse(path, "it is not a directory");
     }
-    if others_can_swap(meta.mode(), meta.uid(), my_euid()) {
-        return refuse(path, "another user could put a socket of their own there");
+    match why_unsafe(path, meta.mode(), meta.uid(), my_euid()) {
+        Some(why) => refuse(path, why),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// Whether somebody else than `me` and root can replace a file of mine in a directory of `owner` with
-/// this mode. Where many can write, the sticky bit keeps each to their own files, but not the owner.
-fn others_can_swap(mode: u32, owner: u32, me: u32) -> bool {
-    let writable = mode & 0o022 != 0;
-    let sticky = mode & 0o1000 != 0;
-    (writable && !sticky) || (owner != me && owner != 0)
+/// Why somebody else than `me` and root can replace a file of mine in the directory `path` of `owner` with
+/// this mode, and what to do about it. `None` when nobody can. Where many can write, the sticky bit keeps
+/// each to their own files, but not the owner.
+fn why_unsafe(path: &Path, mode: u32, owner: u32, me: u32) -> Option<String> {
+    let (writable, sticky) = (mode & 0o022 != 0, mode & 0o1000 != 0);
+    if owner != me && owner != 0 {
+        Some(format!("it belongs to uid {owner}: choose another directory"))
+    } else if writable && !sticky {
+        let path = path.display();
+        Some(format!(
+            "others can write to it: chmod go-w {path}, or choose another directory"
+        ))
+    } else {
+        None
+    }
 }
 
 fn refuse(path: &Path, why: impl std::fmt::Display) -> io::Result<()> {
@@ -298,6 +307,13 @@ pub fn nobody_listens(path: &Path, e: &io::Error) -> bool {
 pub fn peer_is_me(stream: &Stream) -> bool {
     let peer = stream.peer_creds().ok().and_then(|creds| creds.euid());
     accept_peer(peer, my_euid())
+}
+
+/// The process at the other end of `stream`: for the end of a client, the one that listens. `None` where the
+/// system does not say.
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    let peer = stream.peer_creds().ok()?.pid()?;
+    u32::try_from(peer).ok()
 }
 
 /// Ends the reads and writes on `stream` from another thread: those that are blocked, and every
@@ -929,23 +945,29 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_where_others_can_swap_a_socket_is_refused() {
+    fn a_directory_where_others_can_swap_a_file_is_refused_with_what_to_do() {
         let (me, other) = (1000, 1001);
-        for (mode, owner, swaps) in [
-            (0o700, me, false),
-            (0o755, me, false),
-            (0o775, me, true),
-            (0o777, me, true),
-            (0o702, me, true),
-            (0o1777, me, false),
-            (0o1777, 0, false),
-            (0o755, 0, false),
-            (0o777, 0, true),
-            // Its owner can do anything there.
-            (0o1777, other, true),
-            (0o755, other, true),
+        let (writable, owned) = (Some("chmod go-w /the/dir, or"), Some("it belongs to uid 1001:"));
+        for (mode, owner, why) in [
+            (0o700, me, None),
+            (0o755, me, None),
+            (0o775, me, writable),
+            (0o777, me, writable),
+            (0o702, me, writable),
+            (0o1777, me, None),
+            (0o1777, 0, None),
+            (0o755, 0, None),
+            (0o777, 0, writable),
+            // Its owner can do anything there, whatever its mode.
+            (0o1777, other, owned),
+            (0o777, other, owned),
+            (0o755, other, owned),
         ] {
-            assert_eq!(others_can_swap(mode, owner, me), swaps, "{mode:o} of {owner}");
+            let said = why_unsafe(Path::new("/the/dir"), mode, owner, me);
+            assert_eq!(said.is_some(), why.is_some(), "{mode:o} of {owner}: {said:?}");
+            let said = said.unwrap_or_default();
+            assert!(said.contains(why.unwrap_or_default()), "{mode:o} of {owner}: {said}");
+            assert!(why.is_none() || said.ends_with("choose another directory"), "{said}");
         }
         let dir = crate::platform::testing::TempDir::new("safe-dir");
         super::testing::set_mode(dir.path(), 0o755).unwrap();

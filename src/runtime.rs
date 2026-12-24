@@ -211,8 +211,12 @@ impl Place {
                 return Ok(None);
             }
             if Instant::now() >= until {
-                let dir = dir_of(&self.socket).display();
-                bail!("a daemon is running but its socket is gone ({dir})");
+                let (dir, socket) = (dir_of(&self.socket).display(), self.socket.display());
+                // As `daemon_args` spells it. The lock tells that it is held, not by which process.
+                bail!(
+                    "a daemon is running but its socket is gone ({dir}), so nothing can reach it: end its process, \
+                     and its panes with it, with kill; pgrep -f '__daemon --socket={socket}' finds it"
+                );
             }
             std::thread::sleep(RETRY);
         }
@@ -309,7 +313,7 @@ pub fn running(place: &Place) -> Result<Connected> {
     {
         return Ok(Connected { conn, started: false });
     }
-    bail!(no_daemon(place.socket()))
+    bail!("{}: start one with stalldeck", no_daemon(place.socket()))
 }
 
 /// Takes note of the end of a daemon that this process started, whenever that is: a deck can outlive it, and

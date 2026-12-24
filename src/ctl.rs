@@ -56,9 +56,9 @@ fn open(place: &Place, answer: Duration) -> Result<Option<Link>> {
 fn next(link: &mut Link, place: &Place, until: Instant) -> Result<Incoming> {
     let left = until.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return Err(no_answer(place.socket()));
+        return Err(no_answer(place.socket(), Some(link.pid)));
     }
-    link.recv(left).ok_or_else(|| no_answer(place.socket()))
+    link.recv(left).ok_or_else(|| no_answer(place.socket(), Some(link.pid)))
 }
 
 /// The error for a connection that ended too early.
@@ -434,12 +434,11 @@ mod tests {
             let _ = held.recv();
             drop(conn);
         });
-        let refused = open(&daemon.place, Duration::from_millis(100)).err().unwrap();
-        let dir = daemon.place.socket().parent().unwrap().display();
-        assert_eq!(
-            refused.to_string(),
-            format!("the daemon does not answer (looked in {dir})")
-        );
+        let refused = open(&daemon.place, Duration::from_millis(100))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("does not answer"), "{refused}");
         drop(let_go);
         daemon.done.recv_timeout(SOON).unwrap();
         assert_eq!(ANSWER, Duration::from_secs(5));
@@ -503,10 +502,8 @@ mod tests {
         let dir = at.path().parent().unwrap().display();
         let mut out = Vec::new();
         let refused = kill_server(&place, true, &mut &b""[..], &mut out).unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            format!("a daemon is running but its socket is gone ({dir})")
-        );
+        let gone = format!("a daemon is running but its socket is gone ({dir}), so nothing can reach it");
+        assert!(refused.to_string().starts_with(&gone), "{refused}");
         assert!(out.is_empty());
     }
 
@@ -824,10 +821,9 @@ mod tests {
         };
         assert!(heard > 0, "the bells were received");
         assert!(from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
-        assert!(
-            refused.to_string().starts_with("the daemon does not answer ("),
-            "{refused}"
-        );
+        // The process it named itself in its welcome.
+        let rid = format!("end process {} to be rid of it", link.pid);
+        assert!(refused.to_string().contains(&rid), "{refused}");
         drop(link);
         daemon.done.recv_timeout(SOON).unwrap();
     }
