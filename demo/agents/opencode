@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Demo-only stand-in for opencode: prints what a run looks like and does no work.
+printf '\033[1mopencode\033[0m \033[2m· claude-sonnet-5-5\033[0m\n\n'
+printf '> Write the getting started guide\n\n'
+for step in "Read docs/outline.md" "Write docs/getting-started.md" "Edit docs/index.md" \
+  "Read src/server.rs" "Edit docs/getting-started.md" "Edit docs/getting-started.md"; do
+  sleep 1.6
+  printf '\033[36m✱\033[0m %s\n' "$step"
+done
+printf '\n\033[2mDone. Anything else?\033[0m\n'
+exec sleep 600

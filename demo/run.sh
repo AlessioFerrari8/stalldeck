@@ -26,4 +26,4 @@ export SHELL="$root/demo/agents/demo-shell"
 cargo build --quiet --release --manifest-path "$root/Cargo.toml"
 cd "$tmp/work"
 "$root/target/release/stalldeck" --home "$tmp/home" --no-notify --no-bell \
-  "claude:$tmp/work/api" "claude:$tmp/work/web" "claude:$tmp/work/docs" "shell:$tmp/work" "$@"
+  "claude:$tmp/work/api" "claude:$tmp/work/web" "opencode:$tmp/work/docs" "shell:$tmp/work" "$@"

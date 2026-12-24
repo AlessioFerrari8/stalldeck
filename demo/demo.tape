@@ -5,9 +5,9 @@ Output demo/stalldeck.gif
 Set Shell "bash"
 Set FontSize 14
 Set Width 1360
-Set Height 640
+Set Height 720
 Set Padding 14
-Set Framerate 24
+Set Framerate 20
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 60ms
 
@@ -16,42 +16,36 @@ Type "./demo/run.sh" Enter
 Sleep 3s
 Show
 
-# Three agents at work; the sidebar fills with context, cost and status.
+# Three agents at work: the list shows what each one is doing.
 Sleep 4s
 
 # Look at "web" while "api" stops to ask for a permission: its entry turns amber.
-Ctrl+]
-Type "2"
+Alt+2
 Sleep 8.5s
 
 # Jump to it and approve.
-Ctrl+]
-Type "1"
+Alt+1
 Sleep 2s
 Enter
 Sleep 3s
 
 # Everything at once.
-Ctrl+]
-Type "z"
-Sleep 7s
-Ctrl+]
-Type "z"
+Alt+z
+Sleep 6s
+Alt+z
 Sleep 1s
 
-# Open a new pane, then the help.
-Ctrl+]
-Type "n"
+# A new agent, then the help.
+Alt+n
 Sleep 2s
 Escape
-Ctrl+]
-Type "?"
+Sleep 500ms
+Alt+h
 Sleep 3s
 Escape
 Sleep 1s
 
 # Leave the deck, unseen: demo/run.sh then ends the daemon of the demo, which would outlive the recording.
 Hide
-Ctrl+]
-Type "q"
+Alt+q
 Sleep 3s
