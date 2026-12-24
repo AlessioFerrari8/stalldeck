@@ -73,6 +73,37 @@ stalldeck kill-server   # end the daemon and every pane; asks first if programs 
 
 With a daemon already running, `stalldeck claude:~/api` opens that pane in it and attaches.
 
+## The app
+
+`stalldeck-app` is the same deck in a window of its own, without a terminal around it. For now it runs on
+Wayland only (GNOME is where it was tried).
+
+```sh
+cargo install --path .        # stalldeck: the app starts the daemon through it, so install both
+cargo install --path gui      # stalldeck-app
+stalldeck-app --install       # puts StallDeck among your applications (--uninstall takes it away)
+```
+
+It attaches to the daemon you already have, or starts it, and the two can be open together: the panes are the
+same. Closing the window detaches, like `Alt+Q`. Every key in [Keys](#keys) works, and the window adds these:
+
+| Key | Action |
+|---|---|
+| drag, double click, triple click | select text in a pane, a word, a line |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | copy the selection / paste |
+| middle click | paste what is selected |
+| `Ctrl` `+` / `-` / `0` | larger, smaller, usual text |
+
+It uses the monospace font of your GNOME settings, and asks your shell for its `PATH` once at the start, so
+agents installed in a folder that only `.bashrc` or `.zshrc` names are found from the application grid too.
+`--socket`, `--home`, `--no-notify`, `--prefix` and `--theme` are those of [Flags](#flags);
+`--snapshot deck.png --size 1280x800` writes a picture of the running deck and opens no window.
+
+It draws only what changed, on the processor, and does nothing while nothing changes. Measured on one laptop at
+1440x833: 23 to 27 MB of memory, no processor time in 30 s with an idle shell, about 3 % of one core with an agent
+working in view. Input methods for Chinese, Japanese and Korean are not supported yet, and the terminal bell is
+not played.
+
 ## Keys
 
 The common commands are one chord:
@@ -295,8 +326,8 @@ one. `kill-server` cannot reach it then: end its process with `kill`, which ends
 - **`Esc` and a key typed at once can be read as a chord.** A terminal sends `Alt+J` as `Esc` and `j`,
   so over ssh, or in a tmux with a long `escape-time`, `Esc` then `j` in vim may run the deck's
   command. In tmux, `set -sg escape-time 10` helps.
-- **Selecting text needs Shift.** The deck captures the mouse, so hold Shift to select with
-  your terminal's own selection.
+- **In a terminal, selecting text needs Shift.** The deck captures the mouse, so hold Shift to
+  select with your terminal's own selection. The app selects without it.
 - **Cost is API-equivalent.** It is what the tokens would cost at API list prices; on a
   subscription it is not money you spent. Models without a known price are left out.
 - **The context percentage is an estimate.** The windows are constants per agent: a Claude

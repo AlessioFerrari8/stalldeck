@@ -66,8 +66,23 @@ it is not compared: it chooses which daemon is meant.
 | `limits/` | the dock's data: `snapshot` (a reading and `merge`), `tap`, `launch`, `codex`, `banner`, `collect` |
 | `app.rs` | `Deck`, the client's state machine: modes, keys, dialogs, requests, keys held while the panes change |
 | `ui/` | drawing: `mod` (layout, header, footer), `sidebar`, `pane`, `overlay`, `limits`, `theme` |
-| `main.rs` | flags, signals, terminal setup, the client's event loop, the mouse, the panic hook |
+| `front.rs` | what the terminal and the window share: how a client reaches its daemon, starts it and says why it cannot; the mouse |
+| `main.rs` | flags, signals, terminal setup, the client's event loop, the panic hook |
 | `palette.rs`, `usage/` | for later phases: a ranking of commands and a reader of token usage; nothing calls them yet |
+
+`gui/` is a crate of its own in the same workspace, `stalldeck-app`: the same `Deck` and `ui/`, drawn in a Wayland
+window. ratatui draws into a buffer, `screen.rs` compares it with the cells on the screen and paints those that
+changed. `cargo build` in the root folder leaves it out; `--workspace` takes it in.
+
+| File | Job |
+|---|---|
+| `window.rs` | the window and its events: keys, mouse, size, scale, when to draw next |
+| `screen.rs`, `boxes.rs`, `colour.rs` | cells to pixels; lines, blocks and braille drawn by code; the colours |
+| `fonts.rs` | which fonts (`fc-match`), their metrics, the glyphs already drawn |
+| `keys.rs`, `select.rs`, `clipboard.rs` | winit's keys as the deck's, the selection, copy and paste |
+| `path.rs` | the `PATH` of the user's shell |
+| `notice.rs` | why the window is not connected |
+| `snapshot.rs`, `install.rs` | `--snapshot`; `--install` and `--uninstall` |
 
 ## Threads and shared state
 

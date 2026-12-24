@@ -35,7 +35,7 @@ jobs:
           rustup default stable
 
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --all --check
         working-directory: stalldeck
 
       - name: Clippy
@@ -44,6 +44,40 @@ jobs:
 
       - name: Test
         run: cargo test
+        working-directory: stalldeck
+
+  # stalldeck-app is for Wayland, and `cargo test` in the root folder leaves it out.
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: stalldeck
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AlessioFerrari8/stalltop
+          path: stalltop
+          ssh-key: ${{ secrets.STALLTOP_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy
+          rustup default stable
+
+      - name: Install fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fontconfig fonts-dejavu fonts-noto-cjk fonts-noto-color-emoji
+
+      - name: Clippy
+        run: cargo clippy -p stalldeck-app --all-targets -- -D warnings
+        working-directory: stalldeck
+
+      - name: Test
+        run: cargo test -p stalldeck-app
         working-directory: stalldeck
 
   # The build Windows gets (spec §4.6.8): stalltop off, `NullStats`, the degraded sidebar.
