@@ -245,6 +245,7 @@ fn say_config(args: &mut Args, out: &mut dyn Write) -> Result<bool> {
         bell: Some(!args.no_bell),
         warn_at: Some(shares),
         keys: loaded.config.keys,
+        agents: loaded.config.agents,
     };
     match &loaded.path {
         Some(path) if loaded.there => writeln!(out, "# {}", path.display())?,
@@ -303,9 +304,9 @@ fn look(args: &Args) -> (Palette, Depth) {
     (palette, depth)
 }
 
-/// `kind[:dir][=name]`. What follows the last `=` is a name only when it holds no `/`, so a
+/// `kind[:dir][=name]`, where a kind is a built-in one or one of `agents`, by its name. What follows the last `=` is a name only when it holds no `/`, so a
 /// directory with `=` in it still works (`shell:/a=b/c`).
-fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Option<String>)> {
+fn parse_spec(spec: &str, cwd: &std::path::Path, agents: &[CommandLine]) -> Result<Opening> {
     let (spec, name) = match spec.rsplit_once('=') {
         Some((rest, name)) if !name.is_empty() && !name.contains('/') => (rest, clean_name(name)),
         _ => (spec, None),
@@ -314,28 +315,27 @@ fn parse_spec(spec: &str, cwd: &std::path::Path) -> Result<(Kind, PathBuf, Optio
         Some((k, d)) => (k, Some(d)),
         None => (spec, None),
     };
-    let Some(kind) = Kind::parse(kind) else {
-        bail!("unknown pane `{kind}`: use claude, gemini, codex, agy, opencode or shell");
+    let own = agents.iter().find(|a| a.agent.as_deref() == Some(kind));
+    let (kind, runs) = match (Kind::parse(kind), own) {
+        (Some(built_in), _) => (built_in, None),
+        (None, Some(agent)) => (Kind::Command, Some(agent.clone())),
+        (None, None) => {
+            let mut known = vec!["claude", "gemini", "codex", "agy", "opencode", "shell"];
+            known.extend(agents.iter().filter_map(|a| a.agent.as_deref()));
+            bail!("unknown pane `{kind}`: use one of {}", known.join(", "));
+        }
     };
-    let dir = match dir {
+    let cwd = match dir {
         Some(d) => stalldeck::app::expand_home(d),
         None => cwd.to_path_buf(),
     };
-    Ok((kind, dir, name))
+    Ok(Opening { kind, runs, cwd, name })
 }
 
 /// The panes that the command line asks for, in the order they are typed, and last the command after `--`.
-fn openings(specs: &[String], run: &[String], cwd: &std::path::Path) -> Result<Vec<Opening>> {
-    let mut openings = Vec::new();
-    for spec in specs {
-        let (kind, cwd, name) = parse_spec(spec, cwd)?;
-        openings.push(Opening {
-            kind,
-            runs: None,
-            cwd,
-            name,
-        });
-    }
+fn openings(specs: &[String], run: &[String], cwd: &std::path::Path, agents: &[CommandLine]) -> Result<Vec<Opening>> {
+    let openings: Result<Vec<Opening>> = specs.iter().map(|spec| parse_spec(spec, cwd, agents)).collect();
+    let mut openings = openings?;
     if !run.is_empty() {
         let runs = CommandLine {
             argv: run.to_vec(),
@@ -488,7 +488,7 @@ fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
-    let openings = openings(&args.specs, &args.run, &cwd)?;
+    let openings = openings(&args.specs, &args.run, &cwd, &loaded.config.agents)?;
     let saved = args.layout.as_deref().or(args.last.then_some(layout::LAST));
     if let Some(name) = saved {
         layout::check_name(name)?;
@@ -507,6 +507,7 @@ fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     // All that can go wrong with the daemon does so before the screen changes, and is a plain error.
     let mut deck = Deck::new(prefix, cwd.clone());
     deck.keys = loaded.config.keys;
+    deck.set_agents(loaded.config.agents);
     deck.wrong_config.clone_from(&loaded.error);
     deck.bell = !args.no_bell;
     deck.osc52 = args.osc52;
@@ -874,7 +875,10 @@ mod tests {
     fn specs_take_a_directory_and_a_name() {
         let cwd = Path::new("/work");
         let home = platform::home_dir(&platform::process_env).unwrap();
-        let spec = |s: &str| parse_spec(s, cwd).unwrap();
+        let spec = |s: &str| {
+            let opening = parse_spec(s, cwd, &[]).unwrap();
+            (opening.kind, opening.cwd, opening.name)
+        };
         assert_eq!(
             spec("claude:~/api=review"),
             (Kind::Claude, home.join("api"), Some("review".into()))
@@ -890,7 +894,22 @@ mod tests {
             spec("opencode:/x=name"),
             (Kind::Opencode, PathBuf::from("/x"), Some("name".into()))
         );
-        assert!(parse_spec("vim=x", cwd).is_err());
+        assert!(parse_spec("vim=x", cwd, &[]).is_err());
+
+        // An agent of one's own is named like a built-in one.
+        let aider = CommandLine {
+            argv: vec!["aider".into(), "--model".into()],
+            agent: Some("aider".into()),
+        };
+        let own = std::slice::from_ref(&aider);
+        let opening = parse_spec("aider:/x=fix", cwd, own).unwrap();
+        assert_eq!((opening.kind, opening.runs.as_ref()), (Kind::Command, Some(&aider)));
+        assert_eq!(
+            (opening.cwd, opening.name.as_deref()),
+            (PathBuf::from("/x"), Some("fix"))
+        );
+        let refused = parse_spec("vim", cwd, own).err().map(|e| e.to_string());
+        assert!(refused.is_some_and(|why| why.ends_with("shell, aider")));
     }
 
     #[test]
@@ -898,7 +917,7 @@ mod tests {
         let args = parse(&["shell", "--", "sh", "-c", "npm run dev", "--port=80"]).unwrap();
         assert_eq!(args.run, ["sh", "-c", "npm run dev", "--port=80"]);
         assert_eq!(args.specs, ["shell"]);
-        let openings = openings(&args.specs, &args.run, Path::new("/work")).unwrap();
+        let openings = openings(&args.specs, &args.run, Path::new("/work"), &[]).unwrap();
         assert_eq!(openings.len(), 2);
         assert_eq!(
             (openings[1].kind, openings[1].cwd.as_path()),
@@ -1004,7 +1023,7 @@ mod tests {
             let args = parse(&[kind, "--no-bell", "shell:/a=ls"]).unwrap();
             assert_eq!(args.command, None, "{kind}");
             assert_eq!(args.specs, [kind, "shell:/a=ls"]);
-            assert!(args.specs.iter().all(|s| parse_spec(s, cwd).is_ok()), "{kind}");
+            assert!(args.specs.iter().all(|s| parse_spec(s, cwd, &[]).is_ok()), "{kind}");
         }
         let v2 =
             "--prefix ctrl-b --theme mono --color 16 --no-bell --no-notify --interval 200 --home /h -l work --resume";
@@ -1061,7 +1080,7 @@ mod tests {
         }
         assert_eq!(parse(&["ls", "shell"]).err(), Some(ErrorKind::UnknownArgument));
         let after_a_pane = parse(&["shell", "ls"]).unwrap();
-        assert!(after_a_pane.command.is_none() && parse_spec(&after_a_pane.specs[1], cwd).is_err());
+        assert!(after_a_pane.command.is_none() && parse_spec(&after_a_pane.specs[1], cwd, &[]).is_err());
     }
 
     #[test]

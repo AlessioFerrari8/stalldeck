@@ -115,19 +115,40 @@ fn kind_lines(deck: &Deck) -> Vec<Line<'static>> {
         line
     });
     let cancel = Line::from(Span::styled("Press a key or click. Esc cancels.", theme::muted()));
+    let own = deck.agents().iter().zip(1..).map(|((agent, found), digit)| {
+        let (key, name) = if *found {
+            (theme::loud(theme::t().accent), Style::new())
+        } else {
+            (theme::faint(), theme::faint())
+        };
+        let mut line = Line::from(vec![
+            Span::styled(digit.to_string(), key),
+            Span::styled(format!("   {:<8}", clip(&agent.label(), AGENT_NAME)), name),
+        ]);
+        if !found {
+            line.push_span(Span::styled("  not found", theme::faint()));
+        }
+        line
+    });
+    let after = [Line::raw(""), cancel];
     kinds
-        .chain([kind_line(Kind::Command, true), Line::raw(""), cancel])
+        .chain([kind_line(Kind::Command, true)])
+        .chain(own)
+        .chain(after)
         .collect()
 }
 
 const KINDS_WIDTH: u16 = 34;
+/// The cells of the name of an agent of one's own there, which leave room to say that it was not found.
+const AGENT_NAME: usize = 18;
 
 /// Where the new pane dialog is on a screen of `area`, and in it the row of each kind with its key.
 pub fn new_agent_places(area: Rect, deck: &Deck) -> (Rect, Vec<(KeyCode, Rect)>) {
     let (dialog, inner) = dialog_place(area, KINDS_WIDTH, kind_lines(deck).len() as u16);
     let kinds = Kind::ALL.into_iter().chain([Kind::Command]);
     let keys = kinds.flat_map(|kind| kind_key(kind).chars());
-    (dialog, keys.map(KeyCode::Char).zip(inner.rows()).collect())
+    let own = ('1'..='9').take(deck.agents().len());
+    (dialog, keys.chain(own).map(KeyCode::Char).zip(inner.rows()).collect())
 }
 
 /// Draws the open dialog, if any, over `area`, fading what is under it except `keep` (the
@@ -995,6 +1016,16 @@ pub fn welcome(f: &mut Frame, area: Rect, deck: &Deck) {
     }
     let hint = |k: &str, what: &str| Line::from(vec![key(k), Span::styled(format!("   {what}"), theme::muted())]);
     let chord = |act, what| deck.key_for(act).map(|k| hint(&k, what));
+    for (agent, found) in deck.agents() {
+        let mut line = Line::from(Span::raw(format!("{:<10}", clip(&agent.label(), AGENT_NAME))));
+        if *found {
+            line.push_span(Span::styled(" ✓", Style::new().fg(t.good)));
+        } else {
+            line = line.style(theme::faint());
+            line.push_span(Span::raw(" not found"));
+        }
+        lines.push(line);
+    }
     lines.push(Line::raw(""));
     let last = match deck.last_panes() {
         0 => None,

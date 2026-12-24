@@ -13,6 +13,8 @@ All notable changes to this project are written down here. The format follows
 - A configuration file, `~/.config/stalldeck/config.toml`: every chord and every key after the prefix can be
   changed or switched off, and theme, scrollback, notifications, the shares of a limit that are warned of and the
   default of `--osc52` can be set. Flags beat it. `stalldeck config` says where it is and what applies.
+- Agents of your own in the configuration file (`[[agents]]`: name, command, arguments), offered in the new pane
+  dialog and on the command line like the built-in ones.
 - Copy from a pane: drag with the mouse, without `Shift` (double click for a word, triple for a line), or
   `Ctrl-] v` for a copy mode with the keys. Wrapped lines are joined. In a terminal the text goes to the terminal
   (`OSC 52`) and, on a Wayland session, to `wl-copy`, which GNOME's terminals need.

@@ -1074,6 +1074,9 @@ prefix, the scrollback, the default of `--osc52`, notifications and the shares o
 - **Who reads it.** The client, for what it does itself and for what a daemon is started with: it passes that as
   flags, so a flag beats the file by the usual path. The daemon reads only the limit shares. A file changed
   while a daemon runs counts for the daemon when the next one starts.
+- **Agents of one's own.** `[[agents]]` names a program and its arguments. It is a command (§4.7) that carries
+  its name, so the daemon needs to know nothing of the file, and a layout that holds one asks like any other. A
+  name that a spec already reads as a built-in kind is refused.
 - **Keys.** A name in `[chords]` or `[commands]` gets the keys given and no others; `false` is none. The footer,
   the help, the hints on a pane and the clicks on them are made from the same map. A chord must have Alt or Ctrl,
   or be a function key, and cannot be the prefix. The keys of dialogs and of the modes of a pane are not in it.

@@ -3,8 +3,10 @@
 //! that is wrong counts for nothing: the defaults apply, and the line that is wrong is told.
 
 use crate::app::{Osc52, Prefix};
+use crate::command::CommandLine;
 use crate::keymap::{Act, Key, Keymap, Table};
 use crate::platform;
+use crate::pty::Kind;
 use crate::ui::theme::Palette;
 use clap::ValueEnum;
 use serde::Deserialize;
@@ -20,6 +22,10 @@ pub const FILE: &str = "config.toml";
 const CAP: u64 = 64 << 10;
 /// The most shares of a limit that can be warned of.
 const WARNINGS_MAX: usize = 4;
+/// The most agents of one's own: each has a digit in the new pane dialog.
+pub const AGENTS_MAX: usize = 9;
+/// The longest name of one of them.
+const NAME_MAX: usize = 24;
 
 /// What the file says; `None` where it says nothing.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,6 +42,8 @@ pub struct Config {
     pub warn_at: Option<Vec<u8>>,
     /// The default keys as the file changes them.
     pub keys: Keymap,
+    /// Agents of the user's own, each with its name, in the order of the file.
+    pub agents: Vec<CommandLine>,
 }
 
 /// The file as it was found.
@@ -80,6 +88,17 @@ struct File {
     chords: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
     #[serde(default)]
     commands: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
+    #[serde(default)]
+    agents: Vec<Spanned<Agent>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Agent {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -183,7 +202,39 @@ pub fn parse(text: &str) -> Result<Config, Wrong> {
     };
     choose(&mut config.keys.chords, file.chords, chord, &wrong)?;
     choose(&mut config.keys.commands, file.commands, |_| Ok(()), &wrong)?;
+    for entry in file.agents {
+        let span = entry.span();
+        let agent = own_agent(entry.into_inner(), &config.agents).map_err(|why| wrong(span, why))?;
+        config.agents.push(agent);
+    }
     Ok(config)
+}
+
+/// The agent that `entry` describes, after those in `before`.
+fn own_agent(entry: Agent, before: &[CommandLine]) -> Result<CommandLine, String> {
+    let Agent { name, command, args } = entry;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if name.is_empty() || name.len() > NAME_MAX || !name.chars().all(plain) {
+        return Err(format!(
+            "the name of an agent is 1 to {NAME_MAX} letters, digits, `.`, `_` and `-`"
+        ));
+    }
+    // Both mean something else where a pane is asked for by name.
+    if Kind::parse(&name).is_some() || name == Kind::Command.label() {
+        return Err(format!("`{name}` is a kind of pane already"));
+    }
+    if before.iter().any(|a| a.agent.as_deref() == Some(&name)) {
+        return Err(format!("two agents are called `{name}`"));
+    }
+    if before.len() == AGENTS_MAX {
+        return Err(format!("there can be at most {AGENTS_MAX} agents"));
+    }
+    let agent = CommandLine {
+        argv: [command].into_iter().chain(args).collect(),
+        agent: Some(name),
+    };
+    agent.check().map_err(|e| format!("{e:#}"))?;
+    Ok(agent)
 }
 
 /// Gives the keys of `table` as `named` says, each of them one that `fits`.
@@ -284,6 +335,15 @@ impl Config {
                 };
                 let _ = writeln!(out, "{} = {value}", act.name());
             }
+        }
+        for agent in &self.agents {
+            let (Some(name), Some((command, args))) = (&agent.agent, agent.argv.split_first()) else {
+                continue;
+            };
+            let args: Vec<String> = args.iter().map(|arg| quoted(arg)).collect();
+            let (name, command) = (quoted(name), quoted(command));
+            let _ = writeln!(out, "\n[[agents]]\nname = {name}\ncommand = {command}");
+            let _ = writeln!(out, "args = [{}]", args.join(", "));
         }
         out
     }
@@ -424,5 +484,45 @@ detach = "D"
 
         std::fs::write(&path, vec![b'#'; CAP as usize + 1]).unwrap();
         assert!(load(&env).error.unwrap().contains("at most 64 KiB"));
+    }
+
+    #[test]
+    fn agents_of_ones_own_have_a_name_a_command_and_its_arguments() {
+        let text = "[[agents]]\nname = \"aider\"\ncommand = \"aider\"\nargs = [\"--model\", \"a b\"]\n\
+                    [[agents]]\nname = \"mine\"\ncommand = \"/opt/mine\"\n";
+        let config = parse(text).unwrap();
+        let agents: Vec<_> = config.agents.iter().map(|a| (a.label(), a.argv.clone())).collect();
+        assert_eq!(
+            agents,
+            [
+                ("aider".into(), ["aider", "--model", "a b"].map(String::from).into()),
+                ("mine".into(), vec!["/opt/mine".to_string()]),
+            ]
+        );
+        let said = config.written();
+        assert_eq!(parse(&said).unwrap().agents, config.agents, "{said}");
+
+        let agent = |name: &str| format!("[[agents]]\nname = {name:?}\ncommand = \"x\"\n");
+        for (text, line, said) in [
+            (agent("a b"), 1, "letters"),
+            (agent(""), 1, "letters"),
+            (agent(&"a".repeat(25)), 1, "letters"),
+            (agent("claude"), 1, "kind of pane"),
+            (agent("sh"), 1, "kind of pane"),
+            (agent("command"), 1, "kind of pane"),
+            (format!("{}\n{}", agent("bb"), agent("bb")), 5, "two agents"),
+            ((0..10).map(|n| agent(&format!("a{n}"))).collect(), 28, "at most 9"),
+            ("[[agents]]\nname = \"bb\"\ncommand = \"\"\n".into(), 1, "program"),
+            ("[[agents]]\nname = \"bb\"\n".into(), 1, "command"),
+            (
+                "[[agents]]\nname = \"bb\"\ncommand = \"x\"\nshell = true\n".into(),
+                4,
+                "shell",
+            ),
+        ] {
+            let wrong = parse(&text).expect_err(&text);
+            assert_eq!(wrong.line, line, "{text:?}: {wrong:?}");
+            assert!(wrong.what.contains(said), "{text:?}: {wrong:?}");
+        }
     }
 }

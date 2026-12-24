@@ -71,6 +71,25 @@ The pane is named after the program, shows its exit code when it ends and runs t
 reports of itself (`OSC 7501`, notifications, the bell). A daemon from an older version cannot run a command:
 end it with `stalldeck kill-server`.
 
+### Agents of your own
+
+An agent you use often can have a name. In the [configuration file](#configuration-file):
+
+```toml
+[[agents]]
+name = "aider"
+command = "aider"
+args = ["--model", "sonnet"]   # optional, each word on its own
+```
+
+The new pane dialog then offers it beside the built-in ones, under a digit, and `stalldeck aider:~/api=fix` works
+on the command line. A name has up to 24 letters, digits, `.`, `_` and `-`, and is not that of a built-in kind or
+one of its short forms (`c`, `g`, `x`, `a`, `o`, `s`, `sh`, ...); there can be nine.
+
+It is a [command](#any-command) with a name: no shell, no session to resume, no figures. Like agy, it counts as
+working while it prints, and its bell is an alert. A saved layout keeps its name and its words, so loading one
+asks first, as for any command.
+
 ## Keys
 
 These work at any time, except while a dialog is open:

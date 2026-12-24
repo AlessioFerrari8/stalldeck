@@ -311,6 +311,8 @@ pub struct Deck {
     /// Whether each of `Kind::ALL` can be started: its program is on `PATH`. Read once, at
     /// start; a shell is always available.
     pub available: [bool; 6],
+    /// The agents of the configuration file, each with whether its program was found.
+    agents: Vec<(CommandLine, bool)>,
     /// The variables of this client that the panes it starts get (see [`platform::client_env`]).
     pub env: Vec<(String, String)>,
     /// Alerts that arrived since the log was last opened.
@@ -467,6 +469,7 @@ impl Deck {
             pane_size: (24, 80),
             shown: Vec::new(),
             available,
+            agents: Vec::new(),
             env: Vec::new(),
             unread: 0,
             bell: false,
@@ -1003,6 +1006,33 @@ impl Deck {
             .is_some_and(|i| self.available[i])
     }
 
+    /// The agents of the user's own, each with whether its program was found.
+    pub fn agents(&self) -> &[(CommandLine, bool)] {
+        &self.agents
+    }
+
+    /// Offers these agents beside the built-in ones.
+    pub fn set_agents(&mut self, agents: Vec<CommandLine>) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = |agent: &CommandLine| {
+            agent
+                .argv
+                .first()
+                .is_some_and(|program| platform::on_path(program, &path))
+        };
+        self.agents = agents
+            .into_iter()
+            .map(|a| (found(&a), a))
+            .map(|(f, a)| (a, f))
+            .collect();
+    }
+
+    /// The agent of the user's own that the digit `key` of the new pane dialog stands for.
+    fn own_agent(&self, key: char) -> Option<(CommandLine, bool)> {
+        let place = usize::try_from(key.to_digit(10)?).ok()?.checked_sub(1)?;
+        self.agents.get(place).cloned()
+    }
+
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), Instant::now()));
     }
@@ -1335,6 +1365,16 @@ impl Deck {
                     match self.runs_commands() {
                         Ok(()) => self.mode = Mode::NewCommand { input: String::new() },
                         Err(e) => self.flash(format!("{e:#}")),
+                    }
+                } else if let KeyCode::Char(c) = key.code
+                    && let Some((agent, found)) = self.own_agent(c)
+                {
+                    if !found {
+                        self.flash(format!("{} is not on PATH", agent.label()));
+                    } else if let Err(e) = self.runs_commands() {
+                        self.flash(format!("{e:#}"));
+                    } else {
+                        self.ask_folder(Kind::Command, Some(agent));
                     }
                 } else if let KeyCode::Char(c) = key.code
                     && let Some(kind) = Kind::parse(&c.to_string())
@@ -5112,5 +5152,42 @@ mod tests {
         d.hears(attached());
         assert_eq!(d.current_flash(), Some("configuration: /c/config.toml: line 2: no"));
         assert_eq!(d.remote.log.len(), 1);
+    }
+
+    #[test]
+    fn an_agent_of_ones_own_is_chosen_by_its_digit_and_started_by_its_name() {
+        let mut d = newer(&[1]);
+        let agent = |name: &str, program: &str| CommandLine {
+            argv: vec![program.into(), "--yes".into()],
+            agent: Some(name.into()),
+        };
+        d.set_agents(vec![agent("mine", "/bin/sh"), agent("gone", "/nonexistent/agent")]);
+        d.command(KeyCode::Char('n'));
+        let shown = d.draw(80, 30);
+        assert!(
+            shown.contains("1   mine") && shown.contains("2   gone      not found"),
+            "{shown}"
+        );
+        d.on_key(key('2'));
+        assert_eq!(
+            (d.mode.clone(), d.current_flash()),
+            (Mode::Normal, Some("gone is not on PATH"))
+        );
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('3'));
+        assert_eq!(d.mode, Mode::Normal, "there is no third");
+
+        d.command(KeyCode::Char('n'));
+        d.on_key(key('1'));
+        assert!(d.draw(80, 30).contains("New mine"));
+        enter(&mut d);
+        let (_, req) = d.request();
+        let Request::NewCommand { argv, agent: name, .. } = req else {
+            panic!("{req:?}");
+        };
+        assert_eq!(
+            (argv, name.as_deref()),
+            (vec!["/bin/sh".to_string(), "--yes".into()], Some("mine"))
+        );
     }
 }

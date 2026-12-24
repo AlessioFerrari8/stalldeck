@@ -156,6 +156,10 @@ history = 20000
 [limits]
 warn_at = [70, 90]
 
+[[agents]]             # offered in the new pane dialog
+name = "aider"
+command = "aider"
+
 [chords]
 new = "alt+t"
 close = false          # switched off
