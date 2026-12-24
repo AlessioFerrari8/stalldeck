@@ -7,6 +7,7 @@ use crate::daemon::{Config, Daemon, Deadlines, Report};
 use crate::frame::{Attrs, Frame, Rgbish, Row, Run};
 use crate::hub::testing::{context_update, needs_you_update, stats, wait_until};
 use crate::hub::{Hub, LOG_CAP, LogLevel, View};
+use crate::limits::LimitAgent;
 use crate::model::{Agent, Status};
 use crate::platform::testing::{self, Endpoint, endpoint, in_thread};
 use crate::platform::{self, SocketId};
@@ -1339,6 +1340,48 @@ fn limits_of_a_newer_daemon_that_cannot_be_read_show_nothing_and_the_link_goes_o
         [2, 0, 0],
         "figures that cannot be read leave none, not the old ones"
     );
+    drop(link);
+    daemon.ends();
+}
+
+/// A daemon of protocol 2.1 knows no limits of agy or opencode: the client names them itself, by their
+/// panes.
+#[test]
+fn a_daemon_of_2_1_is_read_and_its_missing_agents_have_no_data() {
+    let daemon = scripted(|conn| {
+        let hello: Hello = decode(&read_frame(&conn, PRE_WELCOME_MAX).unwrap()).unwrap();
+        assert_eq!(hello.proto, PROTO_MAJOR);
+        let welcome = HandshakeAnswer::Welcome {
+            proto: PROTO_MAJOR,
+            minor: 1,
+            daemon: "0".into(),
+            pid: 4242,
+        };
+        write_frame(&conn, &welcome).unwrap();
+        let kinds = [WireKind::Opencode, WireKind::Claude, WireKind::Shell, WireKind::Agy];
+        let panes = kinds.iter().zip(1..).map(|(&kind, id)| PaneMeta { kind, ..meta(id) });
+        write_frame(&conn, &DaemonMsg::Panes(panes.collect())).unwrap();
+        write_frame(&conn, &DaemonMsg::Limits(crate::proto::tests::limits().for_minor(1))).unwrap();
+        write_frame(&conn, &DaemonMsg::Bell).unwrap();
+        hang_up(&conn);
+    });
+    let mut link = attach(daemon.path());
+    assert_eq!(link.minor, 1);
+    let mut remote = Remote::new();
+    loop {
+        let incoming = link.recv(SOON).expect("something comes");
+        assert!(!matches!(incoming, Incoming::End(_)), "{incoming:?}");
+        if remote.take(incoming) == Some(Effect::Bell) {
+            break;
+        }
+    }
+    let view = remote.limits_at(crate::proto::tests::at(0));
+    let agents: Vec<_> = view.agents.iter().map(|a| a.agent).collect();
+    use LimitAgent::{Agy, Claude, Gemini, Opencode};
+    // The sample's Gemini has no pane here and is kept as it was sent.
+    assert_eq!(agents, [Claude, Gemini, Agy, Opencode]);
+    assert!(view.agents[0].five_hour.is_some() || view.agents[0].weekly.is_some());
+    assert_eq!((view.agents[2].five_hour, view.agents[3].quota), (None, None));
     drop(link);
     daemon.ends();
 }

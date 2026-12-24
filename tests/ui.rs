@@ -1160,14 +1160,19 @@ fn the_limits_shrink_and_go_before_an_entry_does() {
 }
 
 #[test]
-fn without_a_figure_nothing_is_said_of_the_limits() {
+fn an_agent_with_no_figure_says_no_data() {
     let expired = |window| reading(LimitAgent::Claude, window, 62.0, mins(-1), Source::StatusLine, mins(10));
     for readings in [vec![], vec![expired(Window::FiveHour), expired(Window::Weekly)]] {
-        let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini], readings);
+        let mut d = deck_with_limits(&[Kind::Claude, Kind::Gemini, Kind::Agy, Kind::Shell], readings);
         let rows = list_rows(&mut d, 120, 30);
-        let new = rows.iter().position(|row| row == "+ New agent").unwrap();
-        assert!(rows[new + 1..].iter().all(String::is_empty), "{rows:?}");
+        let limits = ["claude  no data", "gemini  no data", "agy     no data"];
+        assert_eq!(rows[rows.len() - 3..], limits);
     }
+    // Shells have no limits.
+    let mut d = deck_with_limits(&[Kind::Shell], vec![]);
+    let rows = list_rows(&mut d, 120, 30);
+    let new = rows.iter().position(|row| row == "+ New agent").unwrap();
+    assert!(rows[new + 1..].iter().all(String::is_empty), "{rows:?}");
 }
 
 #[test]

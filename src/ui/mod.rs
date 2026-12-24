@@ -184,7 +184,7 @@ fn lay_out_list(frames: &mut Frames, list: Rect, deck: &Deck) {
         ..list
     };
     // A blank row and one of limits, where there are any to show.
-    let spare = if limits::any(&deck.remote.limits) { 2 } else { 0 };
+    let spare = if deck.remote.limit_agents().is_empty() { 0 } else { 2 };
     let n = deck.remote.panes.len();
     (frames.entries, frames.more) = entries(room, n, deck.focus, deck.list_first, spare);
     let last = frames

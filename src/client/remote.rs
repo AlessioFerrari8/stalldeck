@@ -7,14 +7,14 @@
 use super::{End, Incoming};
 use crate::frame::{Frame, Row};
 use crate::hub::{self, LOG_CAP, LedgerEntry, LogEntry, View, plain};
-use crate::limits::{AgentLimits, LimitsView, Shown};
+use crate::limits::{AgentLimits, LimitAgent, LimitsView, Shown};
 use crate::model::{PaneState, Session, Snapshot, Status};
 use crate::proto::{
     ClientMsg, DaemonMsg, DaemonOpts, FrameMsg, PRE_WELCOME_MAX, PaneId, PaneMeta, ReplyBody, Request, StatsView,
 };
 use crate::stats::{self, Update};
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 /// What the deck has to react to. Everything else is there to be read whenever it draws.
@@ -232,6 +232,14 @@ impl Remote {
         self.log.len().checked_sub(sel + 1).and_then(|i| self.log.get(i))
     }
 
+    /// The agents the limits dock names, in its order: those with a pane open, which a daemon of an earlier
+    /// protocol does not all list, and those the daemon sent figures of.
+    pub fn limit_agents(&self) -> Vec<LimitAgent> {
+        let panes = self.panes.iter().filter_map(|p| LimitAgent::of(p.state.kind));
+        let sent = self.limits.agents.iter().map(|a| a.agent);
+        panes.chain(sent).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// The figures of the limits dock at `now`: without those of a window that has ended since the daemon
     /// sent them. It sends new ones only when it looks at them again.
     pub fn limits_at(&self, now: DateTime<Utc>) -> LimitsView {
@@ -243,8 +251,20 @@ impl Remote {
             quota: holds(a.quota),
             daily: holds(a.daily),
         };
+        let sent = |of: LimitAgent| self.limits.agents.iter().find(|a| a.agent == of);
+        let nothing = |of: LimitAgent| AgentLimits {
+            agent: of,
+            five_hour: None,
+            weekly: None,
+            quota: None,
+            daily: None,
+        };
         LimitsView {
-            agents: self.limits.agents.iter().map(agent).collect(),
+            agents: self
+                .limit_agents()
+                .into_iter()
+                .map(|of| sent(of).map_or_else(|| nothing(of), agent))
+                .collect(),
         }
     }
 

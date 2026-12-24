@@ -11,8 +11,8 @@ use ratatui::text::{Line, Span};
 /// From this percentage on, when a window ends says more than how full the other one is.
 const NEARLY: u32 = 85;
 
-/// The lines, `rows` at most and each at most `width` cells wide: one for each agent that has said something of
-/// its limits, or one for all of them where there is no room for that. None while nothing is known.
+/// The lines, `rows` at most and each at most `width` cells wide: one for each agent of `view`, which says
+/// `no data` where nothing is known of it, or one for all of them where there is no room for that.
 pub fn dock_lines(
     view: &LimitsView,
     rows: usize,
@@ -22,15 +22,15 @@ pub fn dock_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let cx = Ctx { now, zone, theme };
-    let known: Vec<&AgentLimits> = view.agents.iter().filter(|a| most_used(a).is_some()).collect();
-    if known.is_empty() || rows == 0 {
+    let agents: Vec<&AgentLimits> = view.agents.iter().collect();
+    if agents.is_empty() || rows == 0 {
         return Vec::new();
     }
-    if known.len() > rows {
-        return cx.one_line(known, width).into_iter().collect();
+    if agents.len() > rows {
+        return cx.one_line(agents, width).into_iter().collect();
     }
-    let names = known.iter().map(|a| a.agent.label().len()).max().unwrap_or(0);
-    let lines = known.iter().filter_map(|a| {
+    let names = agents.iter().map(|a| a.agent.label().len()).max().unwrap_or(0);
+    let lines = agents.iter().filter_map(|a| {
         let name = Span::styled(format!("{:<names$}  ", a.agent.label()), cx.muted());
         let room = width.saturating_sub(name.width());
         let mut spans = first_that_fits(cx.agent(a), room)?.spans;
@@ -38,11 +38,6 @@ pub fn dock_lines(
         Some(Line::from(spans))
     });
     lines.collect()
-}
-
-/// Whether anything is known that [`dock_lines`] would say.
-pub fn any(view: &LimitsView) -> bool {
-    view.agents.iter().any(|a| most_used(a).is_some())
 }
 
 /// The first of `lines` that has no more than `width` cells: they go from the one that says most to the
@@ -91,7 +86,7 @@ impl Ctx<'_> {
     /// What can be said of `agent`, from the most to the least.
     fn agent(&self, agent: &AgentLimits) -> Vec<Vec<Span<'static>>> {
         let Some((label, most)) = most_used(agent) else {
-            return Vec::new();
+            return vec![vec![Span::styled("no data", self.muted())]];
         };
         let with = |mut spans: Vec<Span<'static>>, more: String| {
             spans.push(Span::styled(more, self.muted()));
@@ -127,10 +122,11 @@ impl Ctx<'_> {
         lines
     }
 
-    /// One line for `agents` in `width` cells: closer together where that is what it takes, then without the
-    /// least used of them.
+    /// One line for `agents` in `width` cells: closer together where that is what it takes, then without those
+    /// of which nothing is known, then without the least used of them.
     fn one_line(&self, mut agents: Vec<&AgentLimits>, width: usize) -> Option<Line<'static>> {
-        let used = |a: &AgentLimits| most_used(a).map_or(0, |(_, most)| Self::pct(&most));
+        // `None` is the least.
+        let used = |a: &AgentLimits| most_used(a).map(|(_, most)| Self::pct(&most));
         while !agents.is_empty() {
             let lines = [" · ", "  "].map(|apart| self.all(&agents, apart));
             if let Some(line) = first_that_fits(lines.into(), width) {
@@ -142,15 +138,18 @@ impl Ctx<'_> {
         None
     }
 
-    /// `cl 62% · cx 12%`: the highest of each, with `apart` between two.
+    /// `cl 62% · cx 12% · ge –`: the highest of each, with `apart` between two.
     fn all(&self, agents: &[&AgentLimits], apart: &'static str) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
-        for (agent, (_, most)) in agents.iter().filter_map(|a| Some((a.agent, most_used(a)?))) {
+        for agent in agents {
             if !spans.is_empty() {
                 spans.push(Span::styled(apart, Style::new().fg(self.theme.faint)));
             }
-            spans.push(Span::styled(format!("{} ", short_name(agent)), self.muted()));
-            spans.push(self.figure(&most));
+            spans.push(Span::styled(format!("{} ", short_name(agent.agent)), self.muted()));
+            spans.push(match most_used(agent) {
+                Some((_, most)) => self.figure(&most),
+                None => Span::styled("–", self.muted()),
+            });
         }
         spans
     }
@@ -245,14 +244,24 @@ mod tests {
             .collect()
     }
 
+    fn unknown(of: LimitAgent) -> AgentLimits {
+        agent(of, None, None, None)
+    }
+
     #[test]
-    fn nothing_is_said_when_nothing_is_known() {
+    fn every_agent_is_named_and_one_with_no_figure_says_no_data() {
         assert!(texts(vec![], 9, 29).is_empty());
-        let unknown = agent(LimitAgent::Claude, None, None, None);
-        assert!(texts(vec![unknown], 9, 29).is_empty());
         let codex = agent(LimitAgent::Codex, shown(12.0, SOON), None, None);
-        assert_eq!(texts(vec![unknown, codex], 9, 29), ["codex  5h 12% · resets 1h40m"]);
-        assert!(texts(vec![codex], 0, 29).is_empty(), "no room");
+        let three = || vec![unknown(LimitAgent::Claude), codex, unknown(LimitAgent::Opencode)];
+        assert_eq!(
+            texts(three(), 9, 29),
+            ["claude    no data", "codex     5h 12% · 1h40m", "opencode  no data"]
+        );
+        assert!(texts(three(), 0, 29).is_empty(), "no room");
+        // In one line a dash stands for no data, and those agents are the first to go.
+        assert_eq!(texts(three(), 1, 29), ["cl – · cx 12% · oc –"]);
+        assert_eq!(texts(three(), 1, 14), ["cx 12% · oc –"]);
+        assert_eq!(texts(three(), 1, 6), ["cx 12%"]);
     }
 
     #[test]
