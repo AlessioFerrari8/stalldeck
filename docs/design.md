@@ -1057,8 +1057,9 @@ A list is at most 100 words and 16 KiB.
 - **A layout asks first.** Its file says which programs run, and anything that runs as the user can write it. So
   `LoadLayout` of a layout with commands opens nothing and answers `Confirm(commands)`. The client shows every word
   of every command, and `LoadConfirmed { .., commands }` opens the layout only if the file still asks for exactly
-  those: what runs is what was read. A client too old to show them is refused. `y` counts only once the last
-  line of the list has been drawn, and what was typed while the question was on its way is dropped.
+  those: what runs is what was read. A client too old to show them is refused. `y` counts only once every
+  line of the list has been drawn: a page goes no further than what has been, and a new width starts over. What was
+  typed while the question was on its way is dropped.
   A command opened by name (`Alt+N r`, `stalldeck --`) is not asked about: the user has just typed it.
 
 ### 4.8 The configuration file

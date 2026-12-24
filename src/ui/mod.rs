@@ -509,12 +509,16 @@ pub fn render_at(f: &mut Frame, deck: &mut Deck, now: DateTime<Utc>, zone: Fixed
     {
         *listed = overlay::leftovers_listed(f.area(), left.len());
     }
-    // And so are the commands of a layout, which `y` runs once their end has been drawn.
+    // And so are the commands of a layout, which `y` runs once all of them have been drawn.
     if let Mode::Confirm {
-        commands, first, read, ..
+        commands,
+        first,
+        seen,
+        read,
+        ..
     } = &mut deck.mode
     {
-        overlay::see_commands(f.area(), commands, first, read);
+        overlay::see_commands(f.area(), commands, first, seen, read);
     }
     // The footer of this frame asks about the clipboard: the next key can answer.
     if deck.lost.is_none() {

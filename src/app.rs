@@ -82,12 +82,14 @@ pub enum Mode {
         input: String,
     },
     /// Asking before a layout runs `commands` of its own. `first` is the first line of the list that is shown,
-    /// and `read` once its last one has been on the screen: only then does `y` count.
+    /// `seen` how many lines from its top have been on the screen, after the width they were wrapped to, and
+    /// `read` once that is all of them: only then does `y` count.
     Confirm {
         name: String,
         resume: bool,
         commands: Vec<LayoutCommandView>,
         first: usize,
+        seen: (u16, usize),
         read: bool,
     },
     /// Typing the name to save the deck's layout under.
@@ -307,7 +309,7 @@ enum Typed {
 /// The key of the new pane dialog that asks for a command to run.
 pub const COMMAND_KEY: char = 'r';
 
-/// How many lines of the commands of a layout a page is.
+/// How many lines of the commands of a layout a page is at most: the drawing keeps it from skipping any.
 const CONFIRM_PAGE: usize = 8;
 
 /// The longest reason for a lost connection, in characters.
@@ -919,6 +921,7 @@ impl Deck {
                     resume,
                     commands,
                     first: 0,
+                    seen: (0, 0),
                     read: false,
                 };
             }
@@ -1212,12 +1215,13 @@ impl Deck {
             commands,
             first,
             read,
+            ..
         } = &mut self.mode
         else {
             return;
         };
         match key.code {
-            // The drawing keeps it from going past the last line.
+            // The drawing keeps it from going past the last line, and past what has not been seen.
             KeyCode::Down => *first = first.saturating_add(1),
             KeyCode::Up => *first = first.saturating_sub(1),
             KeyCode::PageDown => *first = first.saturating_add(CONFIRM_PAGE),
@@ -5167,6 +5171,43 @@ mod tests {
         assert!(shown.contains("step 29") && !shown.contains("more lines"), "{shown}");
         d.on_key(key('y'));
         assert!(matches!(d.request().1, Request::LoadConfirmed { .. }));
+    }
+
+    /// Also on a screen so low that a page is more than it shows, and with several keys between two frames.
+    #[test]
+    fn a_yes_counts_only_once_every_command_has_been_on_the_screen() {
+        for (height, presses) in [(10, 1), (10, 3), (13, 1), (8, 2)] {
+            let mut d = asked_to_run(8);
+            let mut seen = d.draw(110, height);
+            for _ in 0..40 {
+                d.on_key(key('y'));
+                if !d.asks_to_run() {
+                    break;
+                }
+                for _ in 0..presses {
+                    d.on_key(KeyCode::PageDown.into());
+                }
+                seen += &d.draw(110, height);
+            }
+            assert!(!d.asks_to_run(), "it is read to the end in the end: {height} {presses}");
+            for i in 0..8 {
+                assert!(seen.contains(&format!("'step {i}'")), "{height} {presses} {i}: {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn commands_that_are_wrapped_anew_are_read_from_the_top() {
+        let mut d = asked_to_run(8);
+        d.draw(110, 10);
+        for _ in 0..2 {
+            d.on_key(KeyCode::PageDown.into());
+            d.draw(110, 10);
+        }
+        let shown = d.draw(90, 10);
+        assert!(shown.contains("step 4"), "the same width of the list: {shown}");
+        let shown = d.draw(24, 10);
+        assert!(shown.contains("step 0") && !shown.contains("step 4"), "{shown}");
     }
 
     #[test]

@@ -359,12 +359,27 @@ fn command_list(area: Rect, commands: &[LayoutCommandView]) -> (Vec<Line<'static
     (lines, width, shown)
 }
 
-/// Keeps the view of the list of `commands` within it, and notes when its end is on the screen of `area`: from
-/// then on the question can be answered with yes.
-pub(super) fn see_commands(area: Rect, commands: &[LayoutCommandView], first: &mut usize, read: &mut bool) {
-    let (lines, _, shown) = command_list(area, commands);
-    *first = (*first).min(lines.len().saturating_sub(shown));
-    *read |= shown > 0 && *first + shown >= lines.len();
+/// Keeps the view of the list of `commands` within it, and notes in `seen` how far down it has been on the screen
+/// of `area`, as a width and a number of lines. Until all of it has been, the view goes no further than that, so
+/// that no line is skipped; from then on the question can be answered with yes.
+pub(super) fn see_commands(
+    area: Rect,
+    commands: &[LayoutCommandView],
+    first: &mut usize,
+    seen: &mut (u16, usize),
+    read: &mut bool,
+) {
+    let (lines, width, shown) = command_list(area, commands);
+    // Lines that are wrapped anew are other lines.
+    if seen.0 != width {
+        *seen = (width, 0);
+    }
+    let end = lines.len().saturating_sub(shown);
+    *first = (*first).min(if *read { end } else { end.min(seen.1) });
+    if shown > 0 {
+        seen.1 = seen.1.max(*first + shown);
+        *read |= seen.1 >= lines.len();
+    }
 }
 
 /// Asks before the layout `name` runs `commands`.
