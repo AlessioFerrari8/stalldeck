@@ -2,6 +2,7 @@
 //! gathers what the agents report about their limits from the tap files, the Codex logs (where
 //! stalltop is built) and the sessions' own status.
 
+use super::agy;
 #[cfg(stalltop)]
 use super::codex::CodexReader;
 use super::snapshot::{Reading, Source, Window};
@@ -11,11 +12,13 @@ use chrono::{DateTime, Utc};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-/// Reads every reported figure once per poll. Each reader keeps what it already parsed, so a
-/// poll reads only the files that changed.
+/// Reads every reported figure once per poll. The readers of many files keep what they already
+/// parsed, so a poll reads only those that changed.
 pub struct Collector {
     /// Claude's tap files; none without a limits directory.
     tap: Option<TapReader>,
+    /// The limits directory, for agy's file.
+    limits: Option<PathBuf>,
     /// Codex's session logs, read with stalltop's pieces (spec §6.5.6).
     #[cfg(stalltop)]
     codex: CodexReader,
@@ -30,7 +33,8 @@ impl Collector {
         #[cfg(not(stalltop))]
         let _ = home;
         Collector {
-            tap: limits_dir.map(|dir| TapReader::new(&dir)),
+            tap: limits_dir.as_deref().map(TapReader::new),
+            limits: limits_dir,
             #[cfg(stalltop)]
             codex: CodexReader::new(&stalltop::providers::Roots::resolve(home), home),
             #[cfg(test)]
@@ -48,6 +52,9 @@ impl Collector {
         let mut out = Vec::new();
         if let Some(tap) = &mut self.tap {
             out.extend(tap.read(now));
+        }
+        if let Some(limits) = &self.limits {
+            out.extend(agy::read_quota(limits, now));
         }
         #[cfg(stalltop)]
         out.extend(self.codex.read(now));
@@ -162,6 +169,26 @@ mod tests {
         assert!(got.iter().any(|r| r.window == Window::Weekly && r.used_pct == 41.0));
         // Without a limits directory there is no tap to read.
         assert!(empty(&dir).read(&[], now).is_empty());
+    }
+
+    #[test]
+    fn agys_quota_is_read() {
+        let dir = TempDir::new("collect-agy");
+        let now = Utc::now();
+        let limits = dir.path().join("limits");
+        crate::runtime::ensure_dir(&limits).unwrap();
+        let quota = agy::Quota {
+            weekly: Some(agy::Win {
+                used_pct: 7.0,
+                resets_at: None,
+            }),
+            ..agy::Quota::default()
+        };
+        agy::write_quota(&limits, &quota, now).unwrap();
+        let mut c = Collector::new(Some(&dir.path().join("home")), Some(limits));
+        let got = c.read(&[], now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].agent, got[0].window), (LimitAgent::Agy, Window::Weekly));
     }
 
     #[cfg(stalltop)]

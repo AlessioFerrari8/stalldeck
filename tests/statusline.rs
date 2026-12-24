@@ -98,6 +98,21 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn agys_payload_becomes_its_quota_file() {
+    let (_base, dir) = scratch("statusline-agy", "700");
+    let input = br#"{"model":{"id":"gemini-3-pro"},"email":"who@example.com",
+        "quota":{"gemini-5h":{"remaining_fraction":0.4}}}"#;
+    let (out, _) = tap(input, |cmd| {
+        cmd.args(["__statusline", "--agy"]).arg(&dir);
+    });
+    silent(&out);
+    let text = std::fs::read_to_string(dir.join("agy/quota.json")).unwrap();
+    assert!(text.contains("\"used_pct\":60.0"), "{text}");
+    assert!(!text.contains("example"), "{text}");
+    assert!(files(&dir).is_empty(), "nothing of Claude's");
+}
+
+#[test]
 fn payload_becomes_a_state_file() {
     let (_dir_temp, dir) = scratch("payload", "700");
     let (out, _) = with_dir(DOCS.as_bytes(), &dir);

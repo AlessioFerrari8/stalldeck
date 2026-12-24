@@ -1,22 +1,29 @@
-//! Launching Claude with the tap (spec §6.5.5): a Claude pane gets `--settings <file>` first,
-//! a private settings file whose status line runs `stalldeck __statusline <limits dir>`,
-//! unless the user's own status line, the user's own `--settings` or `STALLDECK_CLAUDE_TAP`
-//! says otherwise. Nothing here touches the pane's environment.
+//! Launching Claude and agy with the tap (spec §6.5.5 and §6.5.14): their panes get
+//! `--settings <file>` first, a private settings file whose status line runs
+//! `stalldeck __statusline [--agy] <limits dir>`, unless the user's own status line, the user's own
+//! `--settings` or `STALLDECK_CLAUDE_TAP` (`STALLDECK_AGY_TAP`) says otherwise. Nothing here touches
+//! the pane's environment.
 
+use super::tap::Tapped;
 use crate::platform::{self, Env};
 use crate::pty::Kind;
 use crate::runtime;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The settings file, in the limits directory.
+/// Claude's settings file, in the limits directory.
 pub const SETTINGS: &str = "claude-settings.json";
+/// agy's.
+pub const AGY_SETTINGS: &str = "agy-settings.json";
 /// The most of a user's settings file that is read; a larger one counts as absent.
 const MAX_SETTINGS: u64 = 1 << 20;
 /// The note of a pane left untapped for the user's own status line.
 pub const STATUS_LINE_SET: &str = "limits: your Claude status line is set, tap skipped";
-/// The variable that picks the mode.
+/// The same for agy.
+pub const AGY_STATUS_LINE_SET: &str = "limits: your agy status line is set, tap skipped";
+/// The variables that pick the mode.
 const MODE_VAR: &str = "STALLDECK_CLAUDE_TAP";
+const AGY_MODE_VAR: &str = "STALLDECK_AGY_TAP";
 
 /// When to tap: `auto` leaves a user's own status line alone, `always` replaces it in
 /// stalldeck's panes, `never` never taps.
@@ -28,9 +35,9 @@ pub enum TapMode {
 }
 
 impl TapMode {
-    /// The mode `value` names (unset or empty is `auto`). Anything else is `auto` too, with a
-    /// note that says so.
-    pub fn parse(value: Option<&str>) -> (TapMode, Option<String>) {
+    /// The mode `value` of the variable `var` names (unset or empty is `auto`). Anything else is
+    /// `auto` too, with a note that says so.
+    pub fn parse(var: &str, value: Option<&str>) -> (TapMode, Option<String>) {
         match value.map(str::trim) {
             None | Some("") => (TapMode::Auto, None),
             Some(v) if v.eq_ignore_ascii_case("auto") => (TapMode::Auto, None),
@@ -38,15 +45,13 @@ impl TapMode {
             Some(v) if v.eq_ignore_ascii_case("never") => (TapMode::Never, None),
             Some(v) => (
                 TapMode::Auto,
-                Some(format!(
-                    "limits: {MODE_VAR}={v:?} is not auto, always or never; auto used"
-                )),
+                Some(format!("limits: {var}={v:?} is not auto, always or never; auto used")),
             ),
         }
     }
 }
 
-/// What the deck needs to tap a Claude pane.
+/// What the deck needs to tap a Claude or an agy pane.
 #[derive(Clone, Debug)]
 pub struct TapSetup {
     /// `false` leaves every launch as it is.
@@ -60,6 +65,9 @@ pub struct TapSetup {
     pub mode: TapMode,
     /// Claude's configuration directory, where the user's `settings.json` is.
     pub claude_root: PathBuf,
+    pub agy_mode: TapMode,
+    /// The user's settings file of agy.
+    pub agy_settings: PathBuf,
 }
 
 impl TapSetup {
@@ -72,11 +80,14 @@ impl TapSetup {
             in_runtime_dir: false,
             mode: TapMode::Auto,
             claude_root: PathBuf::new(),
+            agy_mode: TapMode::Auto,
+            agy_settings: PathBuf::new(),
         }
     }
 
-    /// The tap of this process: its own executable, `STALLDECK_CLAUDE_TAP`, the limits
-    /// directory and the Claude root (`home` is `--home`). The notes say what was not usable.
+    /// The tap of this process: its own executable, `STALLDECK_CLAUDE_TAP`, `STALLDECK_AGY_TAP`, the
+    /// limits directory and where the two agents' settings are (`home` is `--home`). The notes say what
+    /// was not usable.
     pub fn from_env(home: Option<&Path>) -> (Self, Vec<String>) {
         let cwd = std::env::current_dir().unwrap_or_default();
         Self::from_parts(&platform::process_env, home, &cwd, std::env::current_exe())
@@ -84,9 +95,12 @@ impl TapSetup {
 
     fn from_parts(env: Env, home: Option<&Path>, cwd: &Path, exe: io::Result<PathBuf>) -> (Self, Vec<String>) {
         let mut notes = Vec::new();
-        let value = env(MODE_VAR).map(|v| v.to_string_lossy().into_owned());
-        let (mode, note) = TapMode::parse(value.as_deref());
-        notes.extend(note);
+        let [mode, agy_mode] = [MODE_VAR, AGY_MODE_VAR].map(|var| {
+            let value = env(var).map(|v| v.to_string_lossy().into_owned());
+            let (mode, note) = TapMode::parse(var, value.as_deref());
+            notes.extend(note);
+            mode
+        });
         let chosen = env("STALLDECK_LIMITS_DIR").filter(|v| !v.is_empty());
         let in_runtime_dir = chosen.is_none();
         let limits_dir = match chosen {
@@ -112,6 +126,8 @@ impl TapSetup {
             in_runtime_dir,
             mode,
             claude_root: claude_root(env, home),
+            agy_mode,
+            agy_settings: agy_settings(env, home),
         };
         (setup, notes)
     }
@@ -124,21 +140,31 @@ pub struct Plan {
     pub note: Option<String>,
 }
 
-/// The arguments `kind` starts with in `cwd`, given `args`: for a Claude pane `--settings
-/// <file>` comes first, when the tap applies; any failure leaves `args` as they are, with a
-/// note.
+/// The arguments `kind` starts with in `cwd`, given `args`: for a Claude or an agy pane
+/// `--settings <file>` comes first, when the tap applies; any failure leaves `args` as they are,
+/// with a note.
 pub fn plan(setup: &TapSetup, kind: Kind, cwd: &Path, args: &[String]) -> Plan {
     let unchanged = |note: Option<String>| Plan {
         args: args.to_vec(),
         note,
     };
-    if !setup.enabled || kind != Kind::Claude || setup.mode == TapMode::Never || has_settings_flag(args) {
+    let (of, mode, flags): (Tapped, TapMode, &[&str]) = match kind {
+        Kind::Claude => (Tapped::Claude, setup.mode, &["--settings"]),
+        // agy reads a flag with one dash as well as with two.
+        Kind::Agy => (Tapped::Agy, setup.agy_mode, &["--settings", "-settings"]),
+        _ => return unchanged(None),
+    };
+    if !setup.enabled || mode == TapMode::Never || has_flag(args, flags) {
         return unchanged(None);
     }
-    if setup.mode == TapMode::Auto && user_status_line(setup, cwd) {
-        return unchanged(Some(STATUS_LINE_SET.into()));
+    if mode == TapMode::Auto && user_status_line(setup, of, cwd) {
+        let note = match of {
+            Tapped::Claude => STATUS_LINE_SET,
+            Tapped::Agy => AGY_STATUS_LINE_SET,
+        };
+        return unchanged(Some(note.into()));
     }
-    match write_settings(setup) {
+    match write_settings(setup, of) {
         Ok(file) => {
             let mut tapped = vec!["--settings".to_string(), file];
             tapped.extend_from_slice(args);
@@ -151,19 +177,28 @@ pub fn plan(setup: &TapSetup, kind: Kind, cwd: &Path, args: &[String]) -> Plan {
     }
 }
 
-/// Whether the user passed settings of their own: `--settings X` or `--settings=X`.
-fn has_settings_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--settings" || a.starts_with("--settings="))
+/// Whether the user passed settings of their own, by one of `flags`: `--settings X` or `--settings=X`.
+fn has_flag(args: &[String], flags: &[&str]) -> bool {
+    let is = |arg: &str, flag: &str| {
+        arg.strip_prefix(flag)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    };
+    args.iter().any(|a| flags.iter().any(|flag| is(a, flag)))
 }
 
-/// Whether a settings file Claude reads for a pane in `cwd` sets a status line: the Claude
-/// root's, then the project's two. The root's may be a link the user made (home-manager,
-/// stow) and is followed; a project's, which may be hostile, never is.
-fn user_status_line(setup: &TapSetup, cwd: &Path) -> bool {
-    let project = cwd.join(".claude");
-    has_status_line(&setup.claude_root.join("settings.json"), true)
-        || has_status_line(&project.join("settings.json"), false)
-        || has_status_line(&project.join("settings.local.json"), false)
+/// Whether a settings file the agent reads for a pane in `cwd` sets a status line: for Claude the
+/// root's, then the project's two; agy has the user's alone. The user's may be a link they made
+/// (home-manager, stow) and is followed; a project's, which may be hostile, never is.
+fn user_status_line(setup: &TapSetup, of: Tapped, cwd: &Path) -> bool {
+    match of {
+        Tapped::Claude => {
+            let project = cwd.join(".claude");
+            has_status_line(&setup.claude_root.join("settings.json"), true)
+                || has_status_line(&project.join("settings.json"), false)
+                || has_status_line(&project.join("settings.local.json"), false)
+        }
+        Tapped::Agy => has_status_line(&setup.agy_settings, true),
+    }
 }
 
 /// Whether `file` has the key `statusLine` at its top. It is read only as a small regular
@@ -190,7 +225,7 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// Writes the settings file in a checked limits directory and gives its path.
-fn write_settings(setup: &TapSetup) -> io::Result<String> {
+fn write_settings(setup: &TapSetup, of: Tapped) -> io::Result<String> {
     let text = |p: &Path| {
         p.to_str()
             .map(str::to_owned)
@@ -201,9 +236,21 @@ fn write_settings(setup: &TapSetup) -> io::Result<String> {
         ready_parent(parent, setup.in_runtime_dir)?;
     }
     runtime::ensure_dir(&setup.limits_dir)?;
-    let command = format!("{} __statusline {}", sh_quote(&exe), sh_quote(&dir));
-    let body = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
-    let file = setup.limits_dir.join(SETTINGS);
+    let (exe, dir) = (sh_quote(&exe), sh_quote(&dir));
+    let (name, body) = match of {
+        Tapped::Claude => {
+            let command = format!("{exe} __statusline {dir}");
+            let line = serde_json::json!({ "type": "command", "command": command });
+            (SETTINGS, serde_json::json!({ "statusLine": line }))
+        }
+        Tapped::Agy => {
+            let command = format!("{exe} __statusline --agy {dir}");
+            // Under agy's own line, which stays: the tap prints nothing.
+            let line = serde_json::json!({ "type": "command", "command": command, "stack_with_default": true });
+            (AGY_SETTINGS, serde_json::json!({ "statusLine": line }))
+        }
+    };
+    let file = setup.limits_dir.join(name);
     platform::write_private(&file, body.to_string().as_bytes())
         .map_err(|e| io::Error::new(e.kind(), format!("cannot write {}: {e}", file.display())))?;
     text(&file)
@@ -239,6 +286,13 @@ pub fn claude_root(env: Env, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The user's settings file of agy: under `<home>` when `home` is given, else under `$HOME`.
+fn agy_settings(env: Env, home: Option<&Path>) -> PathBuf {
+    let home = home.map(Path::to_path_buf).or_else(|| platform::home_dir(env));
+    let home = home.unwrap_or_else(|| PathBuf::from("."));
+    home.join(".gemini/antigravity-cli/settings.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +317,8 @@ mod tests {
             in_runtime_dir: false,
             mode: TapMode::Auto,
             claude_root: base.path().join("root"),
+            agy_mode: TapMode::Auto,
+            agy_settings: base.path().join("agy.json"),
         }
     }
 
@@ -282,6 +338,66 @@ mod tests {
     }
 
     const USER_LINE: &str = r#"{"statusLine":{"type":"command","command":"my-line"}}"#;
+
+    #[test]
+    fn agy_gets_its_status_line_for_the_session() {
+        let base = TempDir::new("launch-agy");
+        let setup = setup(&base);
+        let p = plan(&setup, Kind::Agy, &project(&base), &s(&["--continue"]));
+        let file = setup.limits_dir.join(AGY_SETTINGS);
+        assert_eq!(p.args, s(&["--settings", &file.to_string_lossy(), "--continue"]));
+        assert_eq!(p.note, None);
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let line = &json["statusLine"];
+        assert_eq!(
+            (&line["type"], &line["stack_with_default"]),
+            (&"command".into(), &true.into())
+        );
+        let command = line["command"].as_str().unwrap();
+        let dir = setup.limits_dir.display();
+        assert_eq!(
+            command,
+            format!("'/opt/stalldeck/bin/stalldeck' __statusline --agy '{dir}'")
+        );
+    }
+
+    #[test]
+    fn an_agy_status_line_of_the_users_own_is_left_alone() {
+        let base = TempDir::new("launch-agy-own");
+        let mut setup = setup(&base);
+        std::fs::write(&setup.agy_settings, USER_LINE).unwrap();
+        let p = plan(&setup, Kind::Agy, &project(&base), &[]);
+        assert_eq!((p.args, p.note.as_deref()), (vec![], Some(AGY_STATUS_LINE_SET)));
+        // It is nothing to Claude, nor is Claude's to agy.
+        assert_eq!(plan(&setup, Kind::Claude, &project(&base), &[]).note, None);
+        setup.agy_mode = TapMode::Always;
+        assert_eq!(plan(&setup, Kind::Agy, &project(&base), &[]).args.len(), 2);
+        std::fs::write(&setup.agy_settings, r#"{"colorScheme":"dark"}"#).unwrap();
+        std::fs::write(setup.claude_root.join("settings.json"), USER_LINE).unwrap();
+        setup.agy_mode = TapMode::Auto;
+        assert_eq!(plan(&setup, Kind::Agy, &project(&base), &[]).args.len(), 2);
+    }
+
+    #[test]
+    fn agy_is_left_as_it_is_with_settings_of_the_users_or_when_told() {
+        let base = TempDir::new("launch-agy-off");
+        let mut setup = setup(&base);
+        for own in [
+            &["--settings", "x"][..],
+            &["--settings=x"],
+            &["-settings", "x"],
+            &["-settings={}"],
+        ] {
+            let p = plan(&setup, Kind::Agy, &project(&base), &s(own));
+            assert_eq!((p.args, p.note), (s(own), None));
+        }
+        setup.agy_mode = TapMode::Never;
+        assert_eq!(plan(&setup, Kind::Agy, &project(&base), &[]).args, Vec::<String>::new());
+        assert_eq!(
+            plan(&setup, Kind::Opencode, &project(&base), &[]).args,
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn settings_come_first_then_the_resume_args() {
@@ -543,12 +659,12 @@ mod tests {
 
     #[test]
     fn an_unknown_mode_means_auto_with_a_note() {
-        assert_eq!(TapMode::parse(None), (TapMode::Auto, None));
-        assert_eq!(TapMode::parse(Some("")), (TapMode::Auto, None));
-        assert_eq!(TapMode::parse(Some("auto")), (TapMode::Auto, None));
-        assert_eq!(TapMode::parse(Some("always")), (TapMode::Always, None));
-        assert_eq!(TapMode::parse(Some("never")), (TapMode::Never, None));
-        let (mode, note) = TapMode::parse(Some("sometimes"));
+        assert_eq!(TapMode::parse(MODE_VAR, None), (TapMode::Auto, None));
+        assert_eq!(TapMode::parse(MODE_VAR, Some("")), (TapMode::Auto, None));
+        assert_eq!(TapMode::parse(MODE_VAR, Some("auto")), (TapMode::Auto, None));
+        assert_eq!(TapMode::parse(MODE_VAR, Some("always")), (TapMode::Always, None));
+        assert_eq!(TapMode::parse(MODE_VAR, Some("never")), (TapMode::Never, None));
+        let (mode, note) = TapMode::parse(MODE_VAR, Some("sometimes"));
         assert_eq!(mode, TapMode::Auto);
         let note = note.unwrap();
         assert!(note.starts_with("limits: "), "{note}");

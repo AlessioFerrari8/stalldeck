@@ -15,6 +15,7 @@ use stalldeck::daemon::process::{self, Flags};
 use stalldeck::front::{GOODBYE, TURN, Typed, Way, on_mouse};
 use stalldeck::hub::clean_name;
 use stalldeck::layout;
+use stalldeck::limits::tap::Tapped;
 use stalldeck::platform::{self, Tty, TtyWatch};
 use stalldeck::proto::{self, TermCaps};
 use stalldeck::pty::Kind;
@@ -336,19 +337,25 @@ impl LatePanics {
     }
 }
 
-/// `stalldeck __statusline [LIMITS_DIR]`, which Claude's status line runs: before clap and
-/// before the terminal check. It exits 0 and prints nothing, whatever happens, a panic
+/// `stalldeck __statusline [--agy] [LIMITS_DIR]`, which Claude's status line, or agy's, runs: before
+/// clap and before the terminal check. It exits 0 and prints nothing, whatever happens, a panic
 /// included.
-fn statusline(dir: Option<PathBuf>) -> ! {
+fn statusline(of: Tapped, dir: Option<PathBuf>) -> ! {
     std::panic::set_hook(Box::new(|_| {}));
-    let _ = std::panic::catch_unwind(|| stalldeck::limits::tap::run_statusline(dir));
+    let _ = std::panic::catch_unwind(|| stalldeck::limits::tap::run_statusline(of, dir));
     std::process::exit(0)
 }
 
 fn main() -> Result<ExitCode> {
     let mut raw = std::env::args_os().skip(1);
     if raw.next().is_some_and(|a| a == "__statusline") {
-        statusline(raw.next().map(PathBuf::from));
+        let mut next = raw.next();
+        let mut of = Tapped::Claude;
+        if next.as_ref().is_some_and(|a| a == "--agy") {
+            of = Tapped::Agy;
+            next = raw.next();
+        }
+        statusline(of, next.map(PathBuf::from));
     }
     let args = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
     run_command(&args)

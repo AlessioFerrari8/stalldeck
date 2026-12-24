@@ -3,6 +3,7 @@
 //! and the two windows are kept; nothing of the payload's paths or model leaves this module.
 
 use super::LimitAgent;
+use super::agy;
 use super::snapshot::{Reading, Source, Window};
 use crate::platform;
 use crate::runtime::ensure_dir;
@@ -20,7 +21,7 @@ pub const MAX_PAYLOAD: usize = 1 << 20;
 /// The longest session id kept.
 const MAX_SESSION: usize = 64;
 /// A state file larger than this is not read.
-const MAX_STATE: u64 = 64 * 1024;
+pub(super) const MAX_STATE: u64 = 64 * 1024;
 /// A state file whose figure is older than this is removed.
 const SWEEP_AFTER: TimeDelta = TimeDelta::hours(24);
 /// A temporary this old is a dead writer's, not a live one's.
@@ -122,12 +123,19 @@ pub fn parse_payload(bytes: &[u8]) -> Result<Capture, TapError> {
     })
 }
 
-/// What `stalldeck __statusline [LIMITS_DIR]` does, and nothing else: reads the payload from
+/// Whose status line runs the tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tapped {
+    Claude,
+    Agy,
+}
+
+/// What `stalldeck __statusline [--agy] [LIMITS_DIR]` does, and nothing else: reads the payload from
 /// stdin (the rest of an oversized one stays unread), and writes its state file under the
 /// limits directory: `dir`, else `STALLDECK_LIMITS_DIR`, else `<runtime dir>/limits`. It
-/// prints nothing and returns nothing: Claude's status line must never see an error, and a
+/// prints nothing and returns nothing: an agent's status line must never see an error, and a
 /// directory that is not private (or cannot be found) is not used.
-pub fn run_statusline(dir: Option<PathBuf>) {
+pub fn run_statusline(of: Tapped, dir: Option<PathBuf>) {
     // Debug builds only: lets a test prove that a panic here is silent and exits 0.
     #[cfg(debug_assertions)]
     if platform::process_env("STALLDECK_TEST_PANIC").is_some() {
@@ -136,7 +144,8 @@ pub fn run_statusline(dir: Option<PathBuf>) {
     let Ok(bytes) = read_payload(&mut io::stdin().lock()) else {
         return;
     };
-    let Ok(cap) = parse_payload(&bytes) else {
+    let now = Utc::now();
+    let Some(keep) = kept(of, &bytes) else {
         return;
     };
     let dir = match dir.or_else(|| {
@@ -157,7 +166,24 @@ pub fn run_statusline(dir: Option<PathBuf>) {
     if ensure_dir(&dir).is_err() {
         return;
     }
-    let _ = write_state(&dir, &cap, Utc::now());
+    let _ = keep(&dir, now);
+}
+
+/// What writes down, under the limits directory, what is kept of a payload; None for one that leaves
+/// everything as it is.
+type Keep = Box<dyn FnOnce(&Path, DateTime<Utc>) -> io::Result<()>>;
+
+fn kept(of: Tapped, payload: &[u8]) -> Option<Keep> {
+    match of {
+        Tapped::Claude => {
+            let cap = parse_payload(payload).ok()?;
+            Some(Box::new(move |dir, now| write_state(dir, &cap, now)))
+        }
+        Tapped::Agy => {
+            let quota = agy::parse_quota(payload)?;
+            Some(Box::new(move |dir, now| agy::write_quota(dir, &quota, now)))
+        }
+    }
 }
 
 /// The state file's content.
@@ -177,8 +203,6 @@ pub fn write_state(dir: &Path, cap: &Capture, now: DateTime<Utc>) -> io::Result<
     if !valid_session(&cap.session) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, TapError::BadSession));
     }
-    let sub = dir.join(SUBDIR);
-    ensure_dir(&sub)?;
     let state = State {
         v: VERSION,
         session: cap.session.clone(),
@@ -187,11 +211,17 @@ pub fn write_state(dir: &Path, cap: &Capture, now: DateTime<Utc>) -> io::Result<
         seven_day: cap.seven_day,
     };
     let body = serde_json::to_vec(&state).map_err(io::Error::other)?;
-    let tmp = sub.join(format!(".{}.tmp", cap.session));
+    write_replacing(&dir.join(SUBDIR), &cap.session, &body)
+}
+
+/// Puts `body` in `<sub>/<name>.json` through a private temporary and a rename, making `sub` private.
+pub(super) fn write_replacing(sub: &Path, name: &str, body: &[u8]) -> io::Result<()> {
+    ensure_dir(sub)?;
+    let tmp = sub.join(format!(".{name}.tmp"));
     let mut file = create_tmp(&tmp)?;
-    let written = file.write_all(&body).and_then(|()| file.flush());
+    let written = file.write_all(body).and_then(|()| file.flush());
     drop(file);
-    let done = written.and_then(|()| fs::rename(&tmp, sub.join(format!("{}.json", cap.session))));
+    let done = written.and_then(|()| fs::rename(&tmp, sub.join(format!("{name}.json"))));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }

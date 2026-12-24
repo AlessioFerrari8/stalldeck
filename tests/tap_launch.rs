@@ -78,6 +78,35 @@ fn claude_gets_the_tap_and_the_tap_writes_the_state_file() {
 }
 
 #[test]
+fn agy_gets_the_tap_and_the_tap_writes_its_quota() {
+    let scene = scene("tap-launch-agy");
+    let fake = std::fs::read_to_string(scene.path("bin/claude")).unwrap();
+    write_program(&scene.path("bin/agy"), fake.trim_start_matches("#!/bin/sh\n"));
+    let deck = start(&scene, Path::new("/nonexistent"), &["agy"]);
+    let args_file = scene.path("args");
+    wait_for("the fake agy to start", || args_file.exists());
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    drop(deck);
+    let limits = scene.path("run/stalldeck/limits");
+    let settings = limits.join("agy-settings.json");
+    assert_eq!(args, format!("--settings\n{}\n", settings.display()));
+
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    let command = json["statusLine"]["command"].as_str().unwrap().to_string();
+    let mut tap = Command::new("sh")
+        .args(["-c", &command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let payload = br#"{"model":{"id":"claude-sonnet-4-6"},"quota":{"3p-weekly":{"remaining_fraction":0.9}}}"#;
+    tap.stdin.take().unwrap().write_all(payload).unwrap();
+    assert!(tap.wait().unwrap().success());
+    let text = std::fs::read_to_string(limits.join("agy/quota.json")).unwrap();
+    assert!(text.contains("\"weekly\":{\"used_pct\""), "{text}");
+}
+
+#[test]
 fn a_user_status_line_is_left_alone() {
     let scene = scene("tap-launch-user");
     let home = scene.path("home");

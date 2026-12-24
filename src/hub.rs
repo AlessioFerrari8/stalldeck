@@ -2769,6 +2769,8 @@ mod tests {
             in_runtime_dir: false,
             mode: launch::TapMode::Auto,
             claude_root: base.path().join("root"),
+            agy_mode: launch::TapMode::Auto,
+            agy_settings: base.path().join("agy.json"),
         }
     }
 
