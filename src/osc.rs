@@ -3,11 +3,16 @@
 //!
 //! The scan reads beside the parser and in step with it: it says where each sequence ends, so that what
 //! stalldeck answers goes out at its place among the parser's own replies. It keeps nothing of the sequences it
-//! is not after, and no more than [`SEQUENCE_MAX`] bytes of one it is.
+//! is not after, and no more than [`SEQUENCE_MAX`] bytes of one it is. It also counts every `OSC`, for the
+//! parser keeps the whole of one until it ends: past [`PARSER_MAX`] the parser is to be given no more of it.
 
 /// The longest sequence that is read, from `ESC ]` to what ends it: the limit of `OSC 7501`, taken for the
 /// others too. A longer one is dropped whole.
 pub const SEQUENCE_MAX: usize = 4096;
+
+/// The most of one `OSC`, of any number, that the parser is given: room for the largest clipboard that is
+/// taken, which is 64 KiB and a third more in base64.
+pub const PARSER_MAX: usize = 128 * 1024;
 
 /// The `OSC` numbers that are read: a program's state (`7501`), its notifications (`9`, `99`, `777`) and the
 /// start of a shell's prompt (`133`).
@@ -20,6 +25,12 @@ pub enum Found {
     Osc { code: u16, body: Vec<u8>, bel: bool },
     /// `ESC c`, a full reset of the terminal.
     Reset,
+    /// An `OSC` has gone past [`PARSER_MAX`]: what comes of it until [`Found::Resume`] is not for the parser.
+    /// Says whether it is one that sets the clipboard.
+    Overlong { clipboard: bool },
+    /// That string has ended, with the bytes read so far. With `escape` it was an `ESC`, which the parser has
+    /// not had and which starts what comes next.
+    Resume { escape: bool },
 }
 
 /// Follows a program's output across reads.
@@ -28,6 +39,9 @@ pub struct Scanner {
     state: State,
     /// Of an `OSC` that may be one of ours: what has come of it, without `ESC ]`.
     held: Vec<u8>,
+    /// Bytes of the `OSC` under way, and whether it sets the clipboard.
+    length: usize,
+    clipboard: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +58,8 @@ enum State {
     Ignored,
     /// After an `ESC` within an `OSC`, which is held or not.
     OscEscape { held: bool },
+    /// In an `OSC` that the parser has been made to give up.
+    Overlong,
 }
 
 const BEL: u8 = 0x07;
@@ -52,6 +68,11 @@ const SUB: u8 = 0x1a;
 const ESC: u8 = 0x1b;
 
 impl Scanner {
+    /// Whether the next bytes belong to a string that the parser is not to be given.
+    pub fn skipping(&self) -> bool {
+        self.state == State::Overlong
+    }
+
     /// Reads `bytes` up to the end of the first sequence of interest. Returns how many bytes were read, and what
     /// ended there: all of them and `None` when nothing did.
     pub fn step(&mut self, bytes: &[u8]) -> (usize, Option<Found>) {
@@ -76,18 +97,40 @@ impl Scanner {
 
     /// One byte that is not plain output, read as the parser beside reads it.
     fn byte(&mut self, byte: u8) -> Option<Found> {
+        if matches!(self.state, State::Osc | State::Ignored) && !matches!(byte, BEL | CAN | SUB | ESC) {
+            self.length += 1;
+            if self.length > PARSER_MAX {
+                self.drop_held(State::Overlong);
+                return Some(Found::Overlong {
+                    clipboard: self.clipboard,
+                });
+            }
+        }
         match (self.state, byte) {
             (State::Ground, _) => {}
+            (State::Overlong, BEL | CAN | SUB) => {
+                self.state = State::Ground;
+                return Some(Found::Resume { escape: false });
+            }
+            (State::Overlong, ESC) => {
+                self.state = State::Escape;
+                return Some(Found::Resume { escape: true });
+            }
+            (State::Overlong, _) => {}
             (_, CAN | SUB) => self.drop_held(State::Ground),
-            (State::Escape, b']') => self.drop_held(State::Osc),
+            (State::Escape, b']') => {
+                (self.length, self.clipboard) = (0, false);
+                self.drop_held(State::Osc);
+            }
             (State::Escape, b'c') => {
                 self.state = State::Ground;
                 return Some(Found::Reset);
             }
             (State::Escape | State::Intermediate, 0x20..=0x2f) => self.state = State::Intermediate,
             (State::Escape | State::Intermediate, ESC) => self.state = State::Escape,
-            // A control within a sequence is carried out, and the sequence goes on.
-            (State::Escape | State::Intermediate, 0..=0x1f) => {}
+            // A control within a sequence is carried out, and the sequence goes on. What the parser does not know
+            // there, `DEL` and all that is not ASCII, it passes over.
+            (State::Escape | State::Intermediate, 0..=0x1f | 0x7f..) => {}
             (State::Escape | State::Intermediate, _) => self.state = State::Ground,
             (State::Osc, BEL) => return self.end(true),
             (State::Ignored, BEL) => self.drop_held(State::Ground),
@@ -109,6 +152,7 @@ impl Scanner {
     /// Keeps a byte of an `OSC`, while it can still be one of ours.
     fn hold(&mut self, byte: u8) {
         if byte == b';' && !self.held.contains(&b';') && code(&self.held).is_none() {
+            self.clipboard = self.held == b"52";
             return self.drop_held(State::Ignored);
         }
         // With `ESC ]` and what ends it.
@@ -222,6 +266,37 @@ mod tests {
         let mut scanner = Scanner::default();
         assert_eq!(found(&mut scanner, sequence(SEQUENCE_MAX + 1).as_bytes(), 7), []);
         assert_eq!(found(&mut scanner, b"\x1b]9;next\x07", 7), [osc(9, "next", true)]);
+    }
+
+    #[test]
+    fn a_string_past_what_the_parser_may_hold_is_given_up_and_its_end_told() {
+        for (number, clipboard) in [("52", true), ("0", false), ("7501", false)] {
+            let mut bytes = format!("\x1b]{number};").into_bytes();
+            bytes.resize(bytes.len() + 2 * PARSER_MAX, b'x');
+            bytes.extend(b"\x07\x1b]9;next\x07\x1b]0;");
+            bytes.resize(bytes.len() + 2 * PARSER_MAX, b'x');
+            bytes.extend(b"\x1b\\");
+            let want = [
+                Found::Overlong { clipboard },
+                Found::Resume { escape: false },
+                osc(9, "next", true),
+                Found::Overlong { clipboard: false },
+                Found::Resume { escape: true },
+            ];
+            assert_eq!(found(&mut Scanner::default(), &bytes, 4096), want, "{number}");
+        }
+    }
+
+    #[test]
+    fn what_the_parser_ignores_after_an_escape_is_ignored_here_too() {
+        // Or a string could begin that nobody counts.
+        for bytes in [&b"\x1b\x7f]9;x\x07"[..], b"\x1b\xc3\xa9]9;x\x07"] {
+            assert_eq!(
+                found(&mut Scanner::default(), bytes, 1),
+                [osc(9, "x", true)],
+                "{bytes:?}"
+            );
+        }
     }
 
     #[test]

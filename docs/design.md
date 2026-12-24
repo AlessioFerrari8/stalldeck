@@ -265,7 +265,8 @@ question. "Looking" is the focused
 pane of a client that has said what it shows and has not said `Looking(false)` since; typing is looking. The mark
 goes when somebody looks or the agent works again, and is out of sight while it asks. The daemon keeps it, so that it holds with no client.
 
-All of it comes from untrusted output, which `cat` of a file is: every sequence is at most 4096 bytes, texts are
+All of it comes from untrusted output, which `cat` of a file is: every sequence read here is at most 4096 bytes, the
+emulator's parser is given at most 128 KiB of any `OSC` (it keeps all of one until it ends), texts are
 cut and stripped of controls and of characters that turn text around, alerts are limited per pane (3 at once, then
 one in 10 s, for questions and for notifications each), and nothing but the answer to the query is written back. A
 question that the limit held back is raised when it allows one again, if the pane still asks it: who has left by then

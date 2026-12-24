@@ -437,8 +437,11 @@ impl Emulator {
             while !rest.is_empty() {
                 // The parser is given no more than up to what is found, so that the answer to it follows the
                 // parser's own to what came before.
+                let skipped = e.scanner.skipping();
                 let (read, found) = e.scanner.step(rest);
-                e.proc.advance(&mut Host(&mut e.term), &rest[..read]);
+                if !skipped {
+                    e.advance(&rest[..read]);
+                }
                 rest = &rest[read..];
                 if let Some(found) = found {
                     e.found(found);
@@ -448,9 +451,30 @@ impl Emulator {
         self.drain_events();
     }
 
+    fn advance(&mut self, bytes: &[u8]) {
+        self.proc.advance(&mut Host(&mut self.term), bytes);
+    }
+
     fn found(&mut self, found: Found) {
         match found {
             Found::Reset => self.records.clear(),
+            // The parser keeps all of a string until it ends, which this one may never do: it is ended here.
+            // `CAN` has the parser act on what it has, and the `!` sees to it that nothing comes of that: no
+            // base64 ends so.
+            Found::Overlong { clipboard } => {
+                self.advance(b"!\x18");
+                if clipboard {
+                    self.news.add(News {
+                        copies_dropped: 1,
+                        ..News::default()
+                    });
+                }
+            }
+            Found::Resume { escape } => {
+                if escape {
+                    self.advance(b"\x1b");
+                }
+            }
             Found::Osc { code: 7501, body, bel } if reported::is_query(&body) => {
                 self.drain_events();
                 let end = if bel { "\x07" } else { "\x1b\\" };
@@ -1201,6 +1225,37 @@ mod tests {
         let mut emu = Emulator::new(2, 10, 0);
         emu.feed(b"\x1b]7501;state=working\x07\x1b]133;C;cmd=make\x07");
         assert_eq!(state(&emu.take_news()), [Some(Working)]);
+    }
+
+    #[test]
+    fn a_string_longer_than_the_parser_may_hold_is_cut_off_where_it_is() {
+        let mut emu = Emulator::new(2, 20, 0);
+        emu.feed(b"\x1b]52;c;");
+        for _ in 0..50 {
+            emu.feed(&[b'A'; 4096]);
+        }
+        // Said before it ends, which it may never do.
+        let news = emu.take_news();
+        assert_eq!((news.copy, news.copies_dropped), (None, 1));
+        // The rest of it is not for the screen, nor its end for the bell.
+        emu.feed(b"AAAA\x07ok");
+        assert_eq!(emu.scan_text(0), "ok");
+        assert!(!emu.take_bell());
+        assert_eq!(emu.take_news(), News::default());
+    }
+
+    #[test]
+    fn what_follows_a_string_that_was_cut_off_is_read_as_ever() {
+        for (end, shown) in [("\x1b\\", "ok"), ("\x1b[31mok", "ok"), ("\x18ok", "ok")] {
+            let mut emu = Emulator::new(2, 20, 0);
+            emu.feed(b"\x1b]0;");
+            emu.feed(&vec![b'x'; 200 * 1024]);
+            emu.feed(end.as_bytes());
+            if !end.ends_with(shown) {
+                emu.feed(shown.as_bytes());
+            }
+            assert_eq!(emu.scan_text(0), shown, "{end:?}");
+        }
     }
 
     #[test]
