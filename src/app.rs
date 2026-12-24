@@ -1826,6 +1826,12 @@ impl Deck {
         self.keys.chord(key) == Some(Act::Close)
     }
 
+    /// Whether the keymap has something on `key` where the deck is now, which a window is then not to keep.
+    pub fn takes(&self, key: &KeyEvent) -> bool {
+        let after_prefix = self.mode == Mode::Prefix && self.keys.commands.chord_of(key).is_some();
+        after_prefix || self.keys.chords.chord_of(key).is_some()
+    }
+
     /// What names the keys of `act`: its chord, else the prefix and its key. None when it has neither.
     pub fn key_for(&self, act: Act) -> Option<String> {
         let after_prefix = || Some(format!("{} {}", self.prefix.label(), self.keys.commands.label(act)?));
@@ -5262,6 +5268,15 @@ mod tests {
     fn typed_to_the_pane(d: &mut Deck) -> usize {
         let sent = d.take_outgoing();
         sent.iter().filter(|msg| matches!(msg, ClientMsg::Key { .. })).count()
+    }
+
+    #[test]
+    fn a_window_is_told_which_keys_the_keymap_has() {
+        let mut d = configured(&[1], "[chords]\ngrid = \"ctrl+0\"\n[commands]\nhelp = \"ctrl+=\"\n");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert!(d.takes(&ctrl('0')) && !d.takes(&ctrl('=')) && !d.takes(&ctrl('-')));
+        d.mode = Mode::Prefix;
+        assert!(d.takes(&ctrl('=')) && !d.takes(&ctrl('-')));
     }
 
     #[test]

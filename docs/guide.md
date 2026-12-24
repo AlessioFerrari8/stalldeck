@@ -548,7 +548,9 @@ A key is a character (`n`, `R`, `?`) or `up`, `down`, `left`, `right`, `enter`, 
 it (`alt+shift+r` is `alt+R`). A chord needs `alt` or `ctrl`, or is a function key: anything else is typed to the
 pane. `alt+y` cannot be one: it answers a [program that asks for the clipboard](#copying-from-a-program). After the
 prefix a chord is typed to the pane, and so is the prefix: a key in `[commands]` can be neither, and a `--prefix` that
-is a key of the file is refused. The terminal, or the desktop, may keep some keys for itself.
+is a key of the file is refused. The terminal, or the desktop, may keep some keys for itself: `stalldeck-app` keeps
+`ctrl+shift+c`, `ctrl+shift+v`, `ctrl++`, `ctrl+=`, `ctrl+-` and `ctrl+0` for copying, pasting and the size of the
+text, but for those that the file gives to something.
 
 The footer and the help show the keys as you have them. The keys inside dialogs, scroll mode, search and copy mode
 are fixed.

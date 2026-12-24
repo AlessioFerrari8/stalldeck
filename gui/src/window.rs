@@ -681,7 +681,8 @@ impl ApplicationHandler<News> for App {
                 if event.state != ElementState::Pressed || is_synthetic {
                     return;
                 }
-                match keys::press(&event.logical_key, event.text.as_deref(), self.held) {
+                let taken = |key: &_| self.deck.takes(key);
+                match keys::press(&event.logical_key, event.text.as_deref(), self.held, taken) {
                     Press::Window(shortcut) => self.shortcut(shortcut),
                     Press::Deck(keys) => {
                         for key in keys {

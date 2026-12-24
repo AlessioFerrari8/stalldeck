@@ -26,18 +26,28 @@ pub enum Shortcut {
 /// What pressing `key` means with `held` down. `text` is what the press types: with AltGr, after a dead key or
 /// at the end of a compose sequence it is another character than the key's own. AltGr is not among the
 /// modifiers: the layout has used it up.
-pub fn press(key: &Key, text: Option<&str>, held: ModifiersState) -> Press {
-    let (ctrl, alt, shift) = (held.control_key(), held.alt_key(), held.shift_key());
+///
+/// `taken` says whether the deck has something of its own on a key: one of the configuration file beats the
+/// window's chord.
+pub fn press(key: &Key, text: Option<&str>, held: ModifiersState, taken: impl Fn(&KeyEvent) -> bool) -> Press {
     // Those of the desktop, which it did not want.
     if held.super_key() {
         return Press::Deck(Vec::new());
     }
-    if ctrl
-        && !alt
-        && let Some(shortcut) = shortcut(key, shift)
+    let keys = terminal_keys(key, text, held);
+    if held.control_key()
+        && !held.alt_key()
+        && !keys.iter().any(taken)
+        && let Some(shortcut) = shortcut(key, held.shift_key())
     {
         return Press::Window(shortcut);
     }
+    Press::Deck(keys)
+}
+
+/// The keys a terminal would say for this press.
+fn terminal_keys(key: &Key, text: Option<&str>, held: ModifiersState) -> Vec<KeyEvent> {
+    let (ctrl, alt, shift) = (held.control_key(), held.alt_key(), held.shift_key());
     let typed = |text: &str, modifiers: KeyModifiers| {
         let keys = text.chars().filter(|c| !c.is_control()).map(|c| {
             // As a terminal says it: Shift is told of capitals only, the rest has it in the character.
@@ -48,7 +58,7 @@ pub fn press(key: &Key, text: Option<&str>, held: ModifiersState) -> Press {
             };
             KeyEvent::new(KeyCode::Char(c), modifiers | shift)
         });
-        Press::Deck(keys.collect())
+        keys.collect()
     };
     let mut modifiers = KeyModifiers::NONE;
     modifiers.set(KeyModifiers::CONTROL, ctrl);
@@ -57,21 +67,18 @@ pub fn press(key: &Key, text: Option<&str>, held: ModifiersState) -> Press {
         // Also a space, which after a dead key types that key's mark.
         Key::Character(_) | Key::Named(NamedKey::Space) if !ctrl && !alt => typed(text.unwrap_or_default(), modifiers),
         Key::Named(NamedKey::Space) => typed(" ", modifiers),
-        Key::Character(c) if alt && !ctrl => {
-            // With Caps Lock `Alt+N` is still `Alt+N`, and only Shift makes `Alt+R` the other one.
+        Key::Character(c) => {
+            // With Caps Lock `Alt+N` is still `Alt+N` and `Ctrl+G` still `Ctrl+G`: only Shift makes the other one.
             let c = if shift { c.to_uppercase() } else { c.to_lowercase() };
             typed(&c, modifiers)
         }
-        Key::Character(c) => typed(c, modifiers),
-        Key::Named(NamedKey::Tab) if shift => {
-            Press::Deck(vec![KeyEvent::new(KeyCode::BackTab, modifiers | KeyModifiers::SHIFT)])
-        }
+        Key::Named(NamedKey::Tab) if shift => vec![KeyEvent::new(KeyCode::BackTab, modifiers | KeyModifiers::SHIFT)],
         Key::Named(named) => {
             modifiers.set(KeyModifiers::SHIFT, shift);
             let code = code(*named);
-            Press::Deck(code.map(|code| KeyEvent::new(code, modifiers)).into_iter().collect())
+            code.map(|code| KeyEvent::new(code, modifiers)).into_iter().collect()
         }
-        _ => Press::Deck(Vec::new()),
+        _ => Vec::new(),
     }
 }
 
@@ -139,7 +146,7 @@ mod tests {
 
     /// What the program in the pane gets.
     fn bytes(key: &Key, text: Option<&str>, held: ModifiersState) -> Vec<u8> {
-        match press(key, text, held) {
+        match press(key, text, held, |_| false) {
             Press::Deck(keys) => keys.into_iter().flat_map(|key| encode(key, false)).collect(),
             other => panic!("{other:?}"),
         }
@@ -174,7 +181,7 @@ mod tests {
     #[test]
     fn the_prefix_is_found_on_an_italian_keyboard() {
         // There `]` needs AltGr, which the layout has used up.
-        let Press::Deck(keys) = press(&character("]"), Some("]"), CTRL) else {
+        let Press::Deck(keys) = press(&character("]"), Some("]"), CTRL, |_| false) else {
             panic!("it is for the deck");
         };
         assert!(Prefix(']').matches(&keys[0]));
@@ -182,7 +189,7 @@ mod tests {
 
     #[test]
     fn caps_lock_does_not_change_a_chord() {
-        let of = |c: &str, held| match press(&character(c), Some(c), held) {
+        let of = |c: &str, held| match press(&character(c), Some(c), held, |_| false) {
             Press::Deck(keys) => (keys[0].code, keys[0].modifiers),
             other => panic!("{other:?}"),
         };
@@ -215,7 +222,7 @@ mod tests {
     /// A window knows that Shift is down, which Enter from most terminals does not say.
     #[test]
     fn shift_enter_is_a_new_line_for_an_agent() {
-        let Press::Deck(keys) = press(&Key::Named(NamedKey::Enter), Some("\r"), SHIFT) else {
+        let Press::Deck(keys) = press(&Key::Named(NamedKey::Enter), Some("\r"), SHIFT, |_| false) else {
             panic!("it is for the deck");
         };
         assert_eq!(to_program(keys[0], Modes::default(), true), b"\n");
@@ -228,7 +235,7 @@ mod tests {
 
     #[test]
     fn the_window_keeps_its_own_chords() {
-        let of = |c: &str, held| press(&character(c), None, held);
+        let of = |c: &str, held| press(&character(c), None, held, |_| false);
         assert_eq!(of("C", CTRL | SHIFT), Press::Window(Shortcut::Copy));
         assert_eq!(of("V", CTRL | SHIFT), Press::Window(Shortcut::Paste));
         assert_eq!(of("+", CTRL), Press::Window(Shortcut::Larger));
@@ -237,5 +244,31 @@ mod tests {
         assert_eq!(of("0", CTRL), Press::Window(Shortcut::Usual));
         assert_eq!(bytes(&character("v"), None, CTRL), [0x16]);
         assert!(bytes(&character("l"), None, ModifiersState::SUPER).is_empty());
+    }
+
+    #[test]
+    fn a_chord_of_the_file_is_not_taken_by_the_window() {
+        let text = "[chords]\nnew = [\"ctrl+0\", \"ctrl+=\", \"ctrl+shift+v\", \"ctrl+g\"]\n";
+        let keys = stalldeck::config::parse(text).unwrap().keys;
+        let pressed = |c: &str, held| press(&character(c), None, held, |key| keys.chord(key).is_some());
+        // `G` without Shift and `v` with it are what Caps Lock makes of them.
+        for (c, held) in [
+            ("0", CTRL),
+            ("=", CTRL),
+            ("V", CTRL | SHIFT),
+            ("v", CTRL | SHIFT),
+            ("g", CTRL),
+            ("G", CTRL),
+        ] {
+            let Press::Deck(sent) = pressed(c, held) else {
+                panic!("{c} is for the deck");
+            };
+            assert!(sent.iter().any(|key| keys.chord(key).is_some()), "{c}: {sent:?}");
+        }
+        assert_eq!(
+            pressed("-", CTRL),
+            Press::Window(Shortcut::Smaller),
+            "no key of the file"
+        );
     }
 }
