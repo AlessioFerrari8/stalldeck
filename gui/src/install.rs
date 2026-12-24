@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 pub const APP_ID: &str = "stalldeck";
 const ICON: &str = include_str!("../stalldeck.svg");
 
-/// The two files in the folder `data` for the user's data.
-fn files(data: &Path) -> [PathBuf; 2] {
+/// Where the icon can be, in the folder `data` for the user's data: among the themed icons, by the name of
+/// the window; in stalldeck's own folder when that one cannot be written, as when something once made it for
+/// root.
+fn icons(data: &Path) -> [PathBuf; 2] {
     [
-        data.join(format!("applications/{APP_ID}.desktop")),
         data.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg")),
+        data.join(format!("{APP_ID}/{APP_ID}.svg")),
     ]
+}
+
+fn entry_file(data: &Path) -> PathBuf {
+    data.join(format!("applications/{APP_ID}.desktop"))
 }
 
 /// Puts StallDeck among the applications, or takes it away.
@@ -40,30 +46,48 @@ pub fn run(install: bool) -> Result<()> {
     Ok(())
 }
 
+/// Writes the icon and the entry that names it, and returns where they are, the entry first.
 fn add(data: &Path, exe: &Path) -> Result<[PathBuf; 2]> {
-    let files = files(data);
-    for (file, content) in files.iter().zip([entry(exe)?, ICON.into()]) {
-        let dir = file.parent().unwrap_or(data);
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;
-        std::fs::write(file, content).with_context(|| format!("cannot write {}", file.display()))?;
-    }
-    Ok(files)
+    let [themed, own] = icons(data);
+    let (icon, named) = match write(&themed, ICON) {
+        Ok(()) => (themed, APP_ID.into()),
+        Err(_) => {
+            write(&own, ICON)?;
+            // Found by its path, then.
+            let path = own.to_str().context("your data folder has a name that is not UTF-8")?;
+            let named = path.replace('\\', "\\\\");
+            (own, named)
+        }
+    };
+    let file = entry_file(data);
+    write(&file, &entry(exe, &named)?)?;
+    Ok([file, icon])
 }
 
-/// Removes what is there of the two, and returns that.
+fn write(file: &Path, content: &str) -> Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    }
+    std::fs::write(file, content).with_context(|| format!("cannot write {}", file.display()))
+}
+
+/// Removes what is there of them, and returns that.
 fn remove(data: &Path) -> Result<Vec<PathBuf>> {
+    use std::io::ErrorKind;
     let mut removed = Vec::new();
-    for file in files(data) {
+    for file in std::iter::once(entry_file(data)).chain(icons(data)) {
         match std::fs::remove_file(&file) {
             Ok(()) => removed.push(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(e) => return Err(e).with_context(|| format!("cannot remove {}", file.display())),
         }
     }
+    // Stalldeck's folder goes only when nothing else is in it.
+    let _ = std::fs::remove_dir(data.join(APP_ID));
     Ok(removed)
 }
 
-fn entry(exe: &Path) -> Result<String> {
+fn entry(exe: &Path, icon: &str) -> Result<String> {
     let exe = exe
         .to_str()
         .context("this program is in a folder whose name is not UTF-8")?;
@@ -74,7 +98,7 @@ fn entry(exe: &Path) -> Result<String> {
          GenericName=AI agent deck\n\
          Comment=Run several AI coding agents side by side\n\
          Exec={}\n\
-         Icon={APP_ID}\n\
+         Icon={icon}\n\
          Terminal=false\n\
          Categories=Development;\n\
          Keywords=claude;opencode;agy;codex;gemini;terminal;agents;\n\
@@ -118,6 +142,20 @@ mod tests {
         assert_eq!(remove(&data).unwrap(), [entry.clone(), icon.clone()]);
         assert!(!entry.exists() && !icon.exists());
         assert!(remove(&data).unwrap().is_empty(), "nothing is left to remove");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn an_icon_folder_that_cannot_be_written_is_gone_round() {
+        let data = std::env::temp_dir().join(format!("stalldeck-app-noicons-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        // A file where a folder should be: nothing can be made under it, whoever runs this.
+        std::fs::write(data.join("icons"), "").unwrap();
+        let [entry, icon] = add(&data, Path::new("/opt/stalldeck-app")).unwrap();
+        assert_eq!(icon, data.join("stalldeck/stalldeck.svg"));
+        let text = std::fs::read_to_string(&entry).unwrap();
+        assert!(text.contains(&format!("\nIcon={}\n", icon.display())), "{text}");
+        assert_eq!(remove(&data).unwrap(), [entry.clone(), icon.clone()]);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
