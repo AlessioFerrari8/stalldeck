@@ -485,6 +485,11 @@ fn main() -> Result<ExitCode> {
 /// The deck, on this terminal. With `starts` a daemon is started when there is none.
 fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     let loaded = settle(args);
+    // Printed before the screen is taken, where it stays to be read; the deck has it in its alert log. And
+    // before anything is refused: an agent of one's own is unknown while the file that names it does not count.
+    if let Some(why) = &loaded.error {
+        eprintln!("stalldeck: {why}");
+    }
     let start = &args.start;
     let prefix =
         Prefix::parse(&args.prefix).with_context(|| format!("bad --prefix `{}`: try ctrl-b or ctrl-]", args.prefix))?;
@@ -555,10 +560,6 @@ fn deck(args: &mut Args, starts: bool) -> Result<ExitCode> {
     ) {
         link.detach(GOODBYE);
         return Err(e);
-    }
-    if let Some(why) = loaded.error {
-        // Printed before the screen is taken, where it stays to be read; the deck has it in its alert log.
-        eprintln!("stalldeck: {why}");
     }
     if !left_out.is_empty() {
         // Never the values, which can be secrets.

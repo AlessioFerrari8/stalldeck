@@ -1454,6 +1454,21 @@ fn a_wrong_configuration_file_says_its_line_and_the_deck_starts_with_the_default
     assert_eq!(options_of(&scene).history, 5000);
 }
 
+/// The agent is in the file and the file does not count: without its line, the refusal would deny the agent.
+#[cfg(unix)]
+#[test]
+fn a_wrong_configuration_file_is_told_also_when_the_command_line_is_refused() {
+    let scene = Scene::new("d-config-refused");
+    configure(
+        &scene,
+        "[chords]\nfly = \"alt+f\"\n\n[[agents]]\nname = \"mine\"\ncommand = \"true\"\n",
+    );
+    let said = scene.run(&["--no-notify", "mine"]);
+    assert_eq!(said.code, Some(1), "{said:?}");
+    assert!(said.err.contains("config.toml: line 2: "), "{said:?}");
+    assert!(said.err.contains("unknown pane `mine`"), "{said:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn autostart_forwards_the_start_up_flags() {
