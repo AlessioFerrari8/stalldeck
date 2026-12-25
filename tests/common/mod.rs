@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -293,7 +293,10 @@ impl Scene {
     }
 
     pub fn start_as(&self, mut cmd: Command) -> Daemon<'_> {
-        let child = cmd.spawn().unwrap();
+        let child = {
+            let _nobody_opens = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+            cmd.spawn().unwrap()
+        };
         let daemon = Daemon { scene: self, child };
         wait_for("the daemon to listen", || Conn::connect(self.socket()).is_ok());
         daemon
@@ -362,9 +365,17 @@ const SIZE: PtySize = PtySize {
     pixel_height: 0,
 };
 
+/// Held while a terminal is opened, and while a daemon is started. A new terminal is kept from the programs
+/// started later only a moment after it is there: a daemon that another test starts in between would have it
+/// open to its end.
+static OPENING: Mutex<()> = Mutex::new(());
+
 impl OnTerminal {
     pub fn start(cmd: CommandBuilder) -> OnTerminal {
-        let pty = native_pty_system().openpty(SIZE).unwrap();
+        let pty = {
+            let _nobody_starts = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+            native_pty_system().openpty(SIZE).unwrap()
+        };
         let child = pty.slave.spawn_command(cmd).unwrap();
         drop(pty.slave);
         let (printed, closing) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
